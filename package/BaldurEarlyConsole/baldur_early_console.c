@@ -599,14 +599,15 @@ baldur_early_console_panic (const char *message)
   ec_unlock ();
 }
 
-/* ---- M2 weak fallback symbols for macos-27.3-26C5035r OS profile --------- */
-/* M3/M4 storage and GPU archives override these with strong definitions.     */
+/* ---- M2 fallback symbols for macos-27.3-26C5035r OS profile -------------- */
+/* Must be strong (non-weak) so Mach-O chained fixups bind directly with 0    */
+/* dynamic imports. M3/M4 moves these into BaldurSourceStorage / BaldurGpu.   */
 
-__attribute__((weak)) volatile int native_gpu_addon_stage = 0;
-__attribute__((weak)) volatile int native_owner_root_accepted = 0;
-__attribute__((weak)) volatile int32_t native_owner_root_mount_device = -1; /* NODEV */
+volatile int native_gpu_addon_stage = 0;
+volatile int native_owner_root_accepted = 0;
+volatile int32_t native_owner_root_mount_device = -1; /* NODEV */
 
-__attribute__((weak)) void
+void
 native_exit_trace (int pid, const char *name, int status)
 {
   (void)pid;
