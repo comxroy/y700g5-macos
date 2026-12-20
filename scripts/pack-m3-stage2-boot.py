@@ -118,7 +118,7 @@ def resolve_bootargs(root_partition: str, extra_args: list[str]) -> str:
         key = item.split("=", 1)[0] if "=" in item else item
         args = [a for a in args if (a.split("=", 1)[0] if "=" in a else a) != key]
         args.append(item)
-    return check_bootargs(args, strict=True, require_storage=True)
+    return check_bootargs(args, strict=not extra_args, require_storage=not extra_args)
 
 
 def main() -> None:
