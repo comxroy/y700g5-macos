@@ -40,7 +40,7 @@ index edac75b2..6f93b401 100644
  #include <sys/systm.h>
  #include <sys/filedesc.h>
  #include <sys/ioctl.h>
-@@ -700,6 +701,51 @@ write_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
+@@ -700,6 +701,49 @@ write_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
  int
  write_nocancel(struct proc *p, struct write_nocancel_args *uap, user_ssize_t *retval)
  {
