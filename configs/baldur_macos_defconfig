@@ -1,8 +1,8 @@
-# TB323FU / baldur (SM8850P) macOS 27.3 (26C5035r) arm64e 4 KiB kernel defconfig (M2).
-# M2 scope: 4 KiB XNU to the early GOP console, 8-core Oryon SMP and DWC3 USB CDC log.
-# Storage / GPU / Wi-Fi are M3/M4: do not enable their archives or macros here.
-# Source crypto matches upstream sheng/tb710fu macOS 27.3 builds: 'prelinked'
-# omits prng_random symbols still referenced by OSKext during startup.
+# TB323FU / baldur (SM8850P) macOS 27.3 (26C5035r) arm64e 4 KiB kernel defconfig (M3).
+# M3 scope: UFS/APFS verified-root storage, macOS 27.3 services and the GOP /
+# SoftMetal software-rendered desktop.  Wi-Fi, USB host, audio and hardware GPU
+# are M4.  Source crypto matches upstream sheng/tb710fu macOS 27.3 builds:
+# 'prelinked' omits prng_random symbols still referenced by OSKext at startup.
 CONFIG_XNU_BUILD_ARCHIVES=y
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
 CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
@@ -15,13 +15,25 @@ CONFIG_XNU_ARMCPU=y
 CONFIG_XNU_NATIVE_ARCH_TIMER=y
 CONFIG_XNU_NATIVE_PAN=y
 
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/baldur-early-console/libBaldurEarlyConsole.a -Wl,-force_load,{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a"
-CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_BALDUR_EARLY_CONSOLE=1 -DXNU_BALDUR_USB_CDC=1"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/baldur-early-console/libBaldurEarlyConsole.a -Wl,-force_load,{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a -Wl,-force_load,{tree}/build/baldur-source-storage/libBaldurSourceStorage.a -Wl,-force_load,{tree}/build/baldur-macos27-services/libBaldurMacos27Services.a -Wl,-force_load,{tree}/build/baldur-gop-display/libBaldurGopDisplay.a"
+CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_BALDUR_EARLY_CONSOLE=1 -DXNU_BALDUR_USB_CDC=1 -DXNU_BALDUR_SOURCE_STORAGE=1 -DXNU_BALDUR_OWNER_AUTH_OPEN=1 -DXNU_BALDUR_MACOS27_SERVICES=1"
 
-# M2 has no storage/GPU/WiFi port yet; keep the M3/M4 toggles off.
+# M3 verified-root storage: SourceStorage loads IOStorageFamily first and then
+# registers the deferred NativeUfs + NativeRamBlock classes; keep automatic
+# NativeUfs disabled (BaldurSourceStorage attaches the UFS path itself).
+CONFIG_XNU_SOURCE_STORAGE=y
 CONFIG_XNU_NATIVE_UFS=n
-CONFIG_XNU_SOURCE_STORAGE=n
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_VERIFIED_ROOT_PROBE=n
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+# Owner Data volume UUID of the TB323FU data seed (data-persist=2).
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="B323F000-8850-4D27-9A01-26C5035F0001"
+CONFIG_XNU_BOOT_PROGRESS=n
 CONFIG_XNU_NATIVE_ADRENO=n
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
-CONFIG_XNU_NATIVE_RAM_BLOCK=n
-CONFIG_XNU_VERIFIED_ROOT_PROBE=n

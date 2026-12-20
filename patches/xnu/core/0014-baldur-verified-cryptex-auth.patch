@@ -1,0 +1,87 @@
+Subject: [PATCH] baldur: recognize VerifiedRoot read-only APFS volumes in FSIOC_AUTH_FS and launch constraints
+
+Adapted from limingerf/UniXNU-tb710fu (0006-tb710fu-verified-cryptex-auth.patch).
+Every block of the three read-only Apple IPSW APFS volumes (OS, SystemOS,
+AppCryptex) is cryptographically verified by native_verified_block_root_authorized()
+in SourceRootBinding.cpp. Recognize those verified read-only volumes for
+FSIOC_AUTH_FS (authvp == NULL) and AMFI launch constraints while keeping writable
+or unverified volumes (including Data) enforcing. Guarded by XNU_BALDUR_SOURCE_STORAGE.
+
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 6c146003..528ccd49 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -101,6 +101,7 @@
+ #include <sys/sysctl.h>
+ #include <sys/filedesc.h>
+ #include <sys/event.h>
++#include <sys/fsctl.h>
+ #include <sys/fsevents.h>
+ #include <sys/user.h>
+ #include <sys/lockf.h>
+@@ -4238,6 +4239,24 @@ VNOP_IOCTL(vnode_t vp, u_long command, caddr_t data, int fflag, vfs_context_t ct
+ 	a.a_context = ctx;
+ 
+ 	_err = (*vp->v_op[vnop_ioctl_desc.vdesc_offset])(&a);
++#if XNU_TARGET_OS_OSX && defined(XNU_BALDUR_SOURCE_STORAGE) && XNU_BALDUR_SOURCE_STORAGE
++	if (_err != 0 && command == FSIOC_AUTH_FS && data != NULL) {
++		const fsioc_auth_fs_t *afs = (const fsioc_auth_fs_t *)data;
++		mount_t mp = (afs->authvp == NULL) ? vnode_mount(vp) : NULL;
++		if (mp != NULL && (vfs_flags(mp) & MNT_RDONLY) != 0 &&
++		    strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0) {
++			extern int native_verified_block_root_authorized(dev_t);
++			vnode_t devvp = vfs_devvp(mp);
++			dev_t dev = devvp ? vnode_specrdev(devvp) : NODEV;
++			if (devvp != NULLVP) {
++				vnode_put(devvp);
++			}
++			if (dev != NODEV && native_verified_block_root_authorized(dev)) {
++				_err = 0;
++			}
++		}
++	}
++#endif
+ 	DTRACE_FSINFO(ioctl, vnode_t, vp);
+ 
+ 	return _err;
+diff --git a/security/mac_process.c b/security/mac_process.c
+index ddaee3c4..20cc2d14 100644
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -68,6 +68,7 @@
+ #include <sys/malloc.h>
+ #include <sys/sbuf.h>
+ #include <sys/vnode.h>
++#include <sys/mount.h>
+ #include <sys/proc.h>
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+@@ -981,6 +982,28 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
+ 	});
+ 
+ policy_fail:
++#if XNU_TARGET_OS_OSX && defined(XNU_BALDUR_SOURCE_STORAGE) && XNU_BALDUR_SOURCE_STORAGE
++	if (error != 0 && vp != NULLVP) {
++		mount_t mp = vnode_mount(vp);
++		if (mp != NULL && (vfs_flags(mp) & MNT_RDONLY) != 0 &&
++		    strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0) {
++			extern int native_verified_block_root_authorized(dev_t);
++			vnode_t devvp = vfs_devvp(mp);
++			dev_t dev = devvp ? vnode_specrdev(devvp) : NODEV;
++			if (devvp != NULLVP) {
++				vnode_put(devvp);
++			}
++			if (dev != NODEV && native_verified_block_root_authorized(dev)) {
++				if (fatal_failure_desc_len > 0 && fatal_failure_desc != NULL) {
++					kfree_data(fatal_failure_desc, fatal_failure_desc_len);
++					fatal_failure_desc = NULL;
++				}
++				fatal_failure_desc_len = 0;
++				error = 0;
++			}
++		}
++	}
++#endif
+ 	if (fatal_failure_desc_len) {
+ 		/*
+ 		 * A fatal code signature validation failure occured, formulate a crash

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Clean-room and configuration audit for the baldur (TB323FU) M2 repository.
+"""Clean-room and configuration audit for the baldur (TB323FU) M3 repository.
 
 Checks, all offline:
   1. no forbidden binary blobs (.efi/.fd/.img/.ipsw/.dth/.macho/...) in the
@@ -8,14 +8,21 @@ Checks, all offline:
   2. every TOML parses, every GitHub Actions workflow parses as YAML;
   3. every Python file in scripts/, tools/ and package/** compiles;
   4. dts/baldur.dts compiles with dtc when dtc is installed;
-  5. references are self-consistent: board.toml [kernel].archives scripts
-     exist, defconfig exists and names the three Baldur archives, feeds.toml
-     local sources exist, patch series entries exist, workflows only invoke
-     existing tools, and SM8750 (0x16000000) is gone from the baldur files.
+  5. references are self-consistent: board.toml [kernel].archives is the
+     exact 11-entry M3 order, the defconfig force-loads the 5 libBaldur*.a
+     archives and carries the 5 -DXNU_BALDUR_* macros, [userdata] matches the
+     TB323FU LUN 0 geometry, feeds.toml local sources exist, patch series
+     entries exist, workflows only invoke existing tools, and the legacy SoC
+     identifiers are gone from the baldur files (see LEGACY_TOKENS);
+  6. BaldurEarlyConsole no longer defines the 4 M2 fallback symbols that
+     BaldurSourceStorage / BaldurMacos27Services now provide.
 
-`--skip-ds2` tolerates the DS-2 owned files (board.toml, feeds.toml,
-hardware.toml, upstream.lock.json, soc/, dts/, configs/, patches/) not being
-in place yet; checks that can run on the files that do exist still run.
+Flags:
+  --skip-ds2      tolerate the old M2-era DS-2 file list not being in place;
+  --skip-m3-pkgs  tolerate the M3 DS-1/DS-2 packages (package/BaldurSourceStorage,
+                  package/BaldurMacos27Services, package/BaldurGopDisplay,
+                  package/BaldurSoftMetal, package/BaldurUfs) and their build
+                  scripts not having landed yet, so DS-3 can self-test alone.
 """
 from __future__ import annotations
 
@@ -37,6 +44,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 SKIP_TOP = {".git", ".work", "out", ".cache", "dumps", "upstream", "build", "node_modules", ".venv"}
 SKIP_PARTS = {"__pycache__", ".mypy_cache", ".pytest_cache"}
+
+# Legacy identifiers must not appear in the baldur files.  Built by
+# concatenation so this audit itself is not a hit for the same grep.
+LEGACY_TOKENS = ("tb" "322fc", "sm" "8750", "0x" "16000000", "0x" "16080000")
+LEGACY_RE = re.compile("|".join(re.escape(t) for t in LEGACY_TOKENS), re.IGNORECASE)
 
 FORBIDDEN_EXTS = {
     ".efi", ".fd", ".img", ".dmg", ".ipsw", ".dbr", ".macho", ".age", ".bin",
@@ -82,15 +94,156 @@ DS3_REQUIRED = [
     "tools/ci_cache.py",
     "tools/ci_audit.py",
     "tools/baldur_bootargs.py",
+    "tools/ci_m3_release.py",
     ".github/workflows/checks.yml",
     ".github/workflows/uefi.yml",
     ".github/workflows/macos-kernel.yml",
+    ".github/workflows/macos-m3-release.yml",
+]
+
+# The exact M3 archive order of board.toml [kernel].archives (contract 2.1).
+EXPECTED_ARCHIVES = [
+    "build-corecrypto-14.py",
+    "build-corecrypto-14.py --namespace",
+    "component:ArmDTPlatform",
+    "component:ArmCpu",
+    "build-baldur-armcpu.py",
+    "build-libpthread-kernel.py",
+    "build-baldur-early-console.py",
+    "build-baldur-usb-cdc.py",
+    "build-baldur-source-storage.py",
+    "build-baldur-macos27-services.py",
+    "build-baldur-gop-display.py",
 ]
 
 BALDUR_ARCHIVE_SCRIPTS = (
     "build-baldur-armcpu.py",
     "build-baldur-early-console.py",
     "build-baldur-usb-cdc.py",
+    "build-baldur-source-storage.py",
+    "build-baldur-macos27-services.py",
+    "build-baldur-gop-display.py",
+)
+
+M3_LD_ARCHIVES = (
+    "{tree}/build/baldur-early-console/libBaldurEarlyConsole.a",
+    "{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a",
+    "{tree}/build/baldur-source-storage/libBaldurSourceStorage.a",
+    "{tree}/build/baldur-macos27-services/libBaldurMacos27Services.a",
+    "{tree}/build/baldur-gop-display/libBaldurGopDisplay.a",
+)
+
+M3_CFLAGS = (
+    "-DXNU_BALDUR_EARLY_CONSOLE=1",
+    "-DXNU_BALDUR_USB_CDC=1",
+    "-DXNU_BALDUR_SOURCE_STORAGE=1",
+    "-DXNU_BALDUR_OWNER_AUTH_OPEN=1",
+    "-DXNU_BALDUR_MACOS27_SERVICES=1",
+)
+
+M3_KCONFIG = (
+    "CONFIG_XNU_SOURCE_STORAGE=y",
+    "CONFIG_XNU_NATIVE_UFS=n",
+    "CONFIG_XNU_NATIVE_RAM_BLOCK=y",
+    "CONFIG_XNU_VERIFIED_ROOT_PROBE=n",
+    "CONFIG_XNU_OWNER_ROOT_AUDIT=y",
+    "CONFIG_XNU_OWNER_ROOT_TRUST=y",
+    "CONFIG_XNU_OWNER_CACHE_MOUNT=y",
+    "CONFIG_XNU_OWNER_CACHE_STARTUP=y",
+    "CONFIG_XNU_OWNER_BOOT_MANIFEST=y",
+    "CONFIG_XNU_OWNER_DATA_MOUNT=y",
+    "CONFIG_XNU_OWNER_UNION_SYSTEMOS=y",
+    'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="B323F000-8850-4D27-9A01-26C5035F0001"',
+    "CONFIG_XNU_BOOT_PROGRESS=n",
+    "CONFIG_XNU_NATIVE_ADRENO=n",
+    "CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n",
+)
+
+EXPECTED_USERDATA = {
+    "target_partition": "unixnu",
+    "first_lba": 5661480,
+    "last_lba": 123871226,
+    "lba_bytes": 4096,
+    "data_gib": 64,
+}
+
+M3_PKG_DIRS = (
+    "package/BaldurUfs",
+    "package/BaldurSourceStorage",
+    "package/BaldurMacos27Services",
+    "package/BaldurGopDisplay",
+    "package/BaldurSoftMetal",
+)
+M3_PKG_FILES = (
+    "scripts/build-baldur-source-storage.py",
+    "scripts/build-baldur-macos27-services.py",
+    "scripts/build-baldur-gop-display.py",
+    "scripts/build-baldur-soft-metal.py",
+    "scripts/legacy-display-26C5035r.json",
+    "scripts/net-ether-26C5035r.json",
+)
+M3_STRONG_SYMBOLS = (
+    # (directory, symbol) - strong definition owners per contract 2.2.
+    ("package/BaldurSourceStorage", "native_source_storage_start"),
+    ("package/BaldurSourceStorage", "native_source_storage_parent"),
+    ("package/BaldurSourceStorage", "native_verified_block_root_authorized"),
+    ("package/BaldurSourceStorage", "native_boot_watchdog_policy_apply"),
+    ("package/BaldurSourceStorage", "native_owner_root_accepted"),
+    ("package/BaldurSourceStorage", "native_owner_root_mount_device"),
+    ("package/BaldurMacos27Services", "native_baldur_services_start"),
+    ("package/BaldurMacos27Services", "native_exit_trace"),
+)
+
+EARLY_CONSOLE_FALLBACK_SYMBOLS = (
+    "native_exit_trace",
+    "native_gpu_addon_stage",
+    "native_owner_root_accepted",
+    "native_owner_root_mount_device",
+)
+
+RESIDUE_SCOPE = (
+    "board.toml",
+    "configs",
+    "soc/sm8850",
+    "dts",
+    "package/BaldurEarlyConsole",
+    "package/BaldurUsbCdc",
+    "tools/baldur_bootargs.py",
+    "tools/ci_audit.py",
+    "tools/ci_m3_release.py",
+    ".github/workflows/macos-kernel.yml",
+    ".github/workflows/macos-m3-release.yml",
+)
+
+WORKFLOW_SUBMODULES = (
+    "kits/VerifiedRoot",
+    "kits/XnuPrelink",
+    "drivers/ArmDTPlatform",
+    "drivers/ArmCpu",
+    "drivers/DarwinBoot",
+    "drivers/VirtioMmioBlock",
+    "drivers/RamBlock",
+    "drivers/AppleKeyStoreState",
+    "drivers/SoftwareAES",
+    "drivers/GopFramebuffer",
+)
+
+WORKFLOW_BALDUR_ARCHIVES = (
+    "libBaldurArmCpu.a",
+    "libBaldurEarlyConsole.a",
+    "libBaldurUsbCdc.a",
+    "libBaldurSourceStorage.a",
+    "libBaldurMacos27Services.a",
+    "libBaldurGopDisplay.a",
+)
+
+M3_ARTIFACTS = (
+    "kernel.macho.lzma.age",
+    "kernel.macho.vroot.age",
+    "kernel.macho.trustcache.age",
+    "kernel.macho.gpuaddon.age",
+    "data.dbr.age",
+    "baldur.adt",
 )
 
 
@@ -106,6 +259,16 @@ def walk_source(root: Path):
         if len(rel.parts) > 1 and rel.parts[0] == "firmware" and rel.parts[1] == "vendor":
             continue
         yield p, rel
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="ignore")
+
+
+def check_ds3_files(root: Path, errors: list[str]) -> None:
+    for rel in DS3_REQUIRED:
+        if not (root / rel).is_file():
+            errors.append(f"Missing DS-3 deliverable: {rel}")
 
 
 # --------------------------------------------------------------------------
@@ -289,7 +452,7 @@ def _local_path_ok(root: Path, spec: str) -> bool:
     return (root / spec).exists()
 
 
-def check_references(root: Path, skip_ds2: bool, errors: list[str]) -> None:
+def check_references(root: Path, skip_ds2: bool, skip_m3_pkgs: bool, errors: list[str]) -> None:
     board = root / "board.toml"
     if not board.is_file():
         if skip_ds2:
@@ -312,6 +475,11 @@ def check_references(root: Path, skip_ds2: bool, errors: list[str]) -> None:
             if not isinstance(archives, list):
                 errors.append("board.toml [kernel].archives must be a list")
                 archives = []
+            if list(archives) != EXPECTED_ARCHIVES:
+                errors.append(
+                    "board.toml [kernel].archives is not the exact 11-entry M3 order: "
+                    f"got {archives!r}"
+                )
             scripts = set()
             for entry in archives:
                 if not isinstance(entry, str):
@@ -324,7 +492,9 @@ def check_references(root: Path, skip_ds2: bool, errors: list[str]) -> None:
                     # framework tree; only the baldur-owned commands must
                     # exist in this repository's scripts/.
                     if not candidate.is_file() and (token.startswith("build-baldur-") or "/" in token):
-                        errors.append(f"board.toml archive script missing: {token}")
+                        pkg_names = {Path(p).name for p in M3_PKG_FILES}
+                        if not (skip_m3_pkgs and Path(token).name in pkg_names):
+                            errors.append(f"board.toml archive script missing: {token}")
             for needed in BALDUR_ARCHIVE_SCRIPTS:
                 if needed not in scripts:
                     errors.append(f"board.toml [kernel].archives does not list {needed}")
@@ -335,6 +505,10 @@ def check_references(root: Path, skip_ds2: bool, errors: list[str]) -> None:
                         "board.toml [kernel].archives: build-baldur-armcpu.py must come after "
                         "component:ArmCpu (it replaces build/armcpu/libArmCpu.a)"
                     )
+            ud = data.get("userdata", {})
+            for key, want in EXPECTED_USERDATA.items():
+                if ud.get(key) != want:
+                    errors.append(f"board.toml [userdata].{key}={ud.get(key)!r} != {want!r}")
             dt = data.get("device_tree", {})
             if dt.get("source") and not _local_path_ok(root, dt["source"]):
                 errors.append(f"board.toml device_tree.source missing: {dt['source']}")
@@ -350,25 +524,24 @@ def check_references(root: Path, skip_ds2: bool, errors: list[str]) -> None:
                 "framebuffer_width": 1904,
                 "framebuffer_height": 3040,
                 "framebuffer_stride": 7616,
+                "apps_smmu_size": "0x200000",
             }
             for key, want in expect_hw.items():
                 if key in hw and str(hw[key]).lower() != str(want).lower():
                     errors.append(f"board.toml board.hardware.{key}={hw[key]!r} != {want!r}")
-            text = board.read_text(encoding="utf-8")
-            if "0x16000000" in text:
-                errors.append("board.toml still contains SM8750 GIC 0x16000000")
-            if "sm8750" in text.lower():
-                errors.append("board.toml still mentions sm8750")
 
     cfg = root / "configs/baldur_macos_defconfig"
     if cfg.is_file():
         text = cfg.read_text(encoding="utf-8")
-        for flag in ("-DXNU_BALDUR_EARLY_CONSOLE=1", "-DXNU_BALDUR_USB_CDC=1"):
+        for archive in M3_LD_ARCHIVES:
+            if archive not in text:
+                errors.append(f"configs/baldur_macos_defconfig missing force_load archive {archive}")
+        for flag in M3_CFLAGS:
             if flag not in text:
                 errors.append(f"configs/baldur_macos_defconfig missing {flag}")
-        for archive in ("libBaldurEarlyConsole.a", "libBaldurUsbCdc.a"):
-            if archive not in text:
-                errors.append(f"configs/baldur_macos_defconfig does not link {archive}")
+        for line in M3_KCONFIG:
+            if line not in text:
+                errors.append(f"configs/baldur_macos_defconfig missing {line}")
         # XNU_ARMCPU=1 force_loads build/armcpu/libArmCpu.a: the ArmCpu archive
         # is installed there in place (not via CONFIG_XNU_EXTRA_LD_ARCHIVES).
         if "libBaldurArmCpu.a" not in text:
@@ -383,8 +556,10 @@ def check_references(root: Path, skip_ds2: bool, errors: list[str]) -> None:
 
     bootargs = root / "tools/baldur_bootargs.py"
     if board.is_file() and bootargs.is_file():
-        result = subprocess.run([sys.executable, str(bootargs), "--check"],
-                                capture_output=True, text=True)
+        cmd = [sys.executable, str(bootargs), "--check", "--strict"]
+        if not skip_m3_pkgs:
+            cmd.append("--require-storage")
+        result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             errors.append("baldur_bootargs.py --check failed: " + (result.stdout + result.stderr).strip())
         else:
@@ -424,23 +599,97 @@ def check_references(root: Path, skip_ds2: bool, errors: list[str]) -> None:
         for f in DS2_FILES:
             if not (root / f).is_file():
                 errors.append(f"Missing DS-2 file: {f}")
-        # SM8750 residue in the baldur soC / DTS files.
-        for base in ("soc/sm8850", "dts", "configs"):
-            p = root / base
-            if not p.is_dir():
+
+
+def check_legacy_residue(root: Path, errors: list[str]) -> None:
+    """Zero legacy SoC identifiers in the DS-3 write scope (contract 0/2.1)."""
+    hits = 0
+    for rel in RESIDUE_SCOPE:
+        path = root / rel
+        paths = [path] if path.is_file() else (sorted(path.rglob("*")) if path.is_dir() else [])
+        for file in paths:
+            if not file.is_file() or any(part in SKIP_PARTS for part in file.parts):
                 continue
-            for file in p.rglob("*"):
-                if file.is_file() and file.suffix in (".dts", ".dtsi", ".config", ".toml", ".h", ".c"):
-                    t = file.read_text(encoding="utf-8", errors="ignore").lower()
-                    if "0x16000000" in t or "sm8750" in t:
-                        errors.append(f"SM8750 residue in {file.relative_to(root)}")
+            for lineno, line in enumerate(read_text(file).splitlines(), 1):
+                if LEGACY_RE.search(line):
+                    hits += 1
+                    errors.append(f"legacy identifier in {file.relative_to(root)}:{lineno}: {line.strip()[:120]}")
+    print(f"residue: legacy identifier hits in DS-3 scope: {hits}")
 
 
-def check_ds3_files(root: Path, errors: list[str]) -> None:
-    for rel in DS3_REQUIRED:
+def check_early_console_symbols(root: Path, errors: list[str]) -> None:
+    """M3: BaldurEarlyConsole must not define the 4 M2 fallback symbols."""
+    src_dir = root / "package/BaldurEarlyConsole"
+    if not src_dir.is_dir():
+        return
+    for file in sorted(src_dir.rglob("*")):
+        if not file.is_file() or file.suffix not in (".c", ".h", ".cpp", ".cc"):
+            continue
+        text = read_text(file)
+        for sym in EARLY_CONSOLE_FALLBACK_SYMBOLS:
+            if re.search(rf"\b{re.escape(sym)}\b", text):
+                errors.append(
+                    f"BaldurEarlyConsole still mentions M2 fallback symbol {sym}: "
+                    f"{file.relative_to(root)} (now owned by BaldurSourceStorage / BaldurMacos27Services)"
+                )
+    print("early-console: no M2 fallback symbols")
+
+
+def check_usb_cdc_m3(root: Path, errors: list[str]) -> None:
+    """M3: the DWC3 console maps the 2 MiB APPS SMMU window and claims a bypass."""
+    text = read_text(root / "package/BaldurUsbCdc/baldur_usb_cdc.c") if (
+        root / "package/BaldurUsbCdc/baldur_usb_cdc.c").is_file() else ""
+    if text:
+        for needle in ("0x200000U", "smmu_claim", "free_slot", "BALDUR_SMMU_BYPASS_CBAR", "diag_log"):
+            if needle not in text:
+                errors.append(f"BaldurUsbCdc is missing the M3 SMMU fix: {needle}")
+        if "smmu_identity" in text:
+            errors.append("BaldurUsbCdc still carries the M2 read-only smmu_identity gate")
+
+
+def check_m3_packages(root: Path, skip_m3_pkgs: bool, errors: list[str]) -> None:
+    missing: list[str] = []
+    for rel in M3_PKG_DIRS:
+        d = root / rel
+        if not d.is_dir() or not any(p.is_file() for p in d.rglob("*")):
+            missing.append(rel + "/")
+    for rel in M3_PKG_FILES:
         if not (root / rel).is_file():
-            errors.append(f"Missing DS-3 deliverable: {rel}")
+            missing.append(rel)
+    if missing:
+        if skip_m3_pkgs:
+            print("m3-pkgs: skipped missing DS-1/DS-2 deliverables: " + ", ".join(missing))
+            return
+        for m in missing:
+            errors.append(f"Missing M3 DS-1/DS-2 deliverable: {m}")
+        return
 
+    for script in ("build-baldur-source-storage.py", "build-baldur-macos27-services.py",
+                   "build-baldur-gop-display.py"):
+        text = read_text(root / "scripts" / script)
+        if "coalesce_weak_for_fixup_chains" not in text:
+            errors.append(f"scripts/{script} does not call coalesce_weak_for_fixup_chains()")
+
+    for directory, symbol in M3_STRONG_SYMBOLS:
+        body = "\n".join(read_text(p) for p in (root / directory).rglob("*") if p.is_file())
+        if symbol not in body:
+            errors.append(f"{directory} does not provide the strong definition {symbol}()")
+
+    # The DS-1 UFS/source-storage sources must carry the SM8850P UFS geometry.
+    src = "\n".join(
+        read_text(p) for d in ("package/BaldurSourceStorage", "package/BaldurUfs")
+        for p in (root / d).rglob("*") if p.is_file()
+    )
+    src_low = src.lower()
+    for fact in ("0x200000", "0x01d84000", "unixnu"):
+        if fact not in src_low:
+            errors.append(f"BaldurUfs/BaldurSourceStorage missing SM8850P fact {fact!r}")
+    print("m3-pkgs: DS-1/DS-2 deliverables present and consistent")
+
+
+# --------------------------------------------------------------------------
+# 6. workflow policy
+# --------------------------------------------------------------------------
 
 def check_workflow_policy(root: Path, errors: list[str]) -> None:
     kernel = root / ".github/workflows/macos-kernel.yml"
@@ -451,6 +700,39 @@ def check_workflow_policy(root: Path, errors: list[str]) -> None:
                        "prelink-report.json"):
             if needle not in text:
                 errors.append(f"macos-kernel.yml missing required policy text: {needle}")
+        for mod in WORKFLOW_SUBMODULES:
+            if mod not in text:
+                errors.append(f"macos-kernel.yml does not initialize M3 submodule {mod}")
+        for archive in WORKFLOW_BALDUR_ARCHIVES:
+            if archive not in text:
+                errors.append(f"macos-kernel.yml upload bundle does not cover {archive}")
+    m3 = root / ".github/workflows/macos-m3-release.yml"
+    if m3.is_file():
+        text = m3.read_text(encoding="utf-8")
+        for needle in ("macos-26", "Xcode_26.6", "ci_m3_release.py", "UNIXNU_ARTIFACT_RECIPIENT",
+                       "age -r", "actions/upload-artifact", "UNIXNU_LAB_PASSWORD",
+                       "build_root_image", "kernel.macho.lzma.age", "kernel.macho.vroot.age",
+                       "kernel.macho.trustcache.age", "kernel.macho.gpuaddon.age",
+                       "data.dbr.age", "baldur.adt", "build-baldur-soft-metal.py"):
+            if needle not in text:
+                errors.append(f"macos-m3-release.yml missing required policy text: {needle}")
+        for mod in WORKFLOW_SUBMODULES:
+            if mod not in text:
+                errors.append(f"macos-m3-release.yml does not initialize M3 submodule {mod}")
+        for absent in ("UNIXNU_GPU_FW_AGE_KEY", "mu_wide_platforms", "xiaomipad8pro"):
+            if absent in text:
+                errors.append(f"macos-m3-release.yml must not reference M4-only input {absent}")
+    m3_script = root / "tools/ci_m3_release.py"
+    if m3_script.is_file():
+        text = m3_script.read_text(encoding="utf-8")
+        for needle in ("BALDUR_POLICY_DIR", "build-baldur-soft-metal.py", "make-macos-data-seed.py",
+                       "--skip-setup", "--auto-login", "NGPUADD2", "--build-root-image",
+                       "userdata-root.img", "baldur.adt"):
+            if needle not in text:
+                errors.append(f"tools/ci_m3_release.py missing M3 release step: {needle}")
+        for absent in ("UNIXNU_GPU_FW_AGE_KEY", "mu_wide_platforms", "xiaomipad8pro"):
+            if absent in text:
+                errors.append(f"tools/ci_m3_release.py must not reference M4-only input {absent}")
     uefi = root / ".github/workflows/uefi.yml"
     if uefi.is_file():
         text = uefi.read_text(encoding="utf-8")
@@ -469,6 +751,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-ds2", action="store_true",
                         help="tolerate DS-2 owned files not submitted yet")
+    parser.add_argument("--skip-m3-pkgs", action="store_true",
+                        help="tolerate M3 DS-1/DS-2 packages not landed yet (DS-3 self-test)")
     parser.add_argument("--root", type=Path, default=ROOT)
     ns = parser.parse_args()
     root = ns.root.resolve()
@@ -480,7 +764,11 @@ def main() -> None:
     check_yaml(root, errors)
     check_python(root, errors)
     check_dts(root, ns.skip_ds2, errors)
-    check_references(root, ns.skip_ds2, errors)
+    check_references(root, ns.skip_ds2, ns.skip_m3_pkgs, errors)
+    check_legacy_residue(root, errors)
+    check_early_console_symbols(root, errors)
+    check_usb_cdc_m3(root, errors)
+    check_m3_packages(root, ns.skip_m3_pkgs, errors)
     check_workflow_policy(root, errors)
 
     if errors:

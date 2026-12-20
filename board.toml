@@ -39,6 +39,9 @@ archives = [
   "build-libpthread-kernel.py",
   "build-baldur-early-console.py",
   "build-baldur-usb-cdc.py",
+  "build-baldur-source-storage.py",
+  "build-baldur-macos27-services.py",
+  "build-baldur-gop-display.py",
 ]
 
 [package.defconfig]
@@ -82,6 +85,17 @@ framebuffer_stride = 7616
 framebuffer_format = "a8r8g8b8"
 vol_up_gpio = 101
 
+# TB323FU LUN 0 GPT partition geometry (4 KiB logical blocks).  The default
+# target is the dedicated 64 GiB "unixnu" partition; override at build time
+# via BALDUR_ROOT_PARTITION / BALDUR_ROOT_PARTITION_LBA and at boot via
+# baldur-root-partition=<name>.  Stage 1 boot writes nothing to disk.
+[userdata]
+target_partition = "unixnu"
+first_lba = 5661480
+last_lba = 123871226
+lba_bytes = 4096
+data_gib = 64
+
 [payload]
 volume = "BALDUR"
 size_mib = 80
@@ -101,6 +115,35 @@ kernel_args = [
   "no-lc=1",
   "baldur-early-console=1",
   "baldur-usb-cdc=1",
+  "native-source-storage=1",
+  "native-ufs-root=1",
+  "baldur-root-partition=unixnu",
+  "data-persist=2",
+  "apfs-boot-shim=1",
+  "aks=1",
+  "aks-sls=3",
+  "acm_fastsim=1",
+  "kc-segment-release=0",
+  "baldur-gop=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-pm=1",
+  "offline-legacy-phase=4",
+  "offline-legacy-register=1",
+  "offline-legacy-cpu-present=1",
+  "fb-half=2",
+  "fb-bgra=1",
+  "gpu-metal=1",
+  "gpu-addon=1",
+  "gpu-bundle-system=1",
+  "vsync=60",
+  "vsync-fixed=1",
+  "ml-timeout-sched-preemption=0",
+  "sched_preemption_disable_debug_mode=0",
+  "ml-timeout-interrupt-masked=0",
+  "interrupt-masked-debug-mode=0",
 ]
 
 [payload.adt]

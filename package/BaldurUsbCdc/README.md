@@ -8,7 +8,7 @@ IOKit, interrupts or allocation.
 Built as `libBaldurUsbCdc.a` by `scripts/build-baldur-usb-cdc.py` at
 `{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a`.
 
-## Hardware (M2 contract section 1)
+## Hardware (M3 contract section 1)
 
 | Field | Value |
 | --- | --- |
@@ -27,8 +27,11 @@ manufacturer `Baldur Lab`.
   from Asahi Linux m1n1 (see `LICENSE.m1n1`). It owns descriptors, the event
   ring, bulk-IN/OUT endpoints and the 16 KiB TX queue.
 * `baldur_usb_cdc.c` — the SM8850P glue: GCC/clock sanity, DWC3 map,
-  QSCRATCH VBUS override, read-only SMMUv2 identity check for stream 0x40,
-  a 256 KiB console ring, and the polling engine.
+  QSCRATCH VBUS override, the SMMUv2 bypass claim for stream 0x40 (first
+  free SMR slot + a free context bank left in S1_TRANS_S2_BYPASS with
+  VA64, since ABL hands the SID off unmatched), a 256 KiB console ring,
+  and the polling engine.  A one-line GCC/SMMU/DWC3 ID diagnostic is
+  printed on every init.
 * A 1 ms kernel thread (`baldur_usb_cdc_thread_start`) services events once
   `kernel_bootstrap_thread` runs; before that, `baldur_usb_cdc_putc` pumps a
   small budget on every newline from the boot CPU and on the CNTFRQ-based

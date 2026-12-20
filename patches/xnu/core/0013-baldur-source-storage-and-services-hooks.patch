@@ -1,0 +1,115 @@
+Subject: [PATCH] baldur: hook SourceStorage, Macos27Services, and watchdogd critical-exit policy
+
+Wires SourceStorage (native_source_storage_start) and Macos27Services
+(native_baldur_services_start) in bsd_init after vfsinit; calls
+native_boot_watchdog_policy_apply() in kern_exec after the owner Data mounts;
+suppresses the watchdogd critical-exit panic when disable-watchdogd=1; and gates
+native_owner_root_authenticated_open on XNU_BALDUR_OWNER_AUTH_OPEN.
+bsd_init.c's owner-root trust globals (native_owner_root_accepted,
+native_owner_root_mount_device) are strong definitions in
+BaldurSourceStorage/SourceRootBinding.cpp when XNU_BALDUR_SOURCE_STORAGE is set.
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 5bc65a1e..6d832061 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -794,6 +794,14 @@ bsd_init(void)
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
++#if defined(XNU_BALDUR_SOURCE_STORAGE) && XNU_BALDUR_SOURCE_STORAGE
++	extern void native_source_storage_start(void);
++	native_source_storage_start();
++#endif
++#if defined(XNU_BALDUR_MACOS27_SERVICES) && XNU_BALDUR_MACOS27_SERVICES
++	extern void native_baldur_services_start(void);
++	native_baldur_services_start();
++#endif
+ #if DEVELOPMENT || DEBUG
+ 	native_apfs_load_probe();
+ 	native_mobile_graphics_load_probe();
+@@ -1248,11 +1256,20 @@ volatile int native_owner_root_trust_enabled = 1;
+ #else
+ volatile int native_owner_root_trust_enabled = 0;
+ #endif
++#if defined(XNU_BALDUR_SOURCE_STORAGE) && XNU_BALDUR_SOURCE_STORAGE
++/* Strong C definitions live in BaldurSourceStorage/SourceRootBinding.cpp. */
++extern volatile int native_owner_root_accepted;
++#else
+ volatile int native_owner_root_accepted = 0;
++#endif
+ volatile int native_owner_root_apple_autherr = -1;
+ volatile int native_owner_root_decision = -1;
+ volatile int native_owner_root_readonly = -1;
++#if defined(XNU_BALDUR_SOURCE_STORAGE) && XNU_BALDUR_SOURCE_STORAGE
++extern volatile dev_t native_owner_root_mount_device;
++#else
+ volatile dev_t native_owner_root_mount_device = NODEV;
++#endif
+ volatile dev_t native_owner_root_selected_device = NODEV;
+ void native_owner_root_accepted_checkpoint(int, int);
+ __attribute__((noinline)) void
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 517dd4f8..58843fce 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10054,6 +10054,12 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (!error) native_owner_macos_addon_sbin(p, scratch);
+ 	if (!error) native_owner_macos_boot_shims(p, scratch);
+ 	if (!error) native_gpu_addon_release();
++#if defined(XNU_BALDUR_MACOS27_SERVICES) && XNU_BALDUR_MACOS27_SERVICES
++	{
++		extern int native_boot_watchdog_policy_apply(proc_t, user_addr_t);
++		if (!error) (void)native_boot_watchdog_policy_apply(p, scratch);
++	}
++#endif
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 98380e15..27cbb800 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1866,6 +1866,20 @@ proc_should_trigger_panic(proc_t p, int rv)
+ 		return true;
+ 	}
+ 
++#if defined(XNU_BALDUR_MACOS27_SERVICES) && XNU_BALDUR_MACOS27_SERVICES
++	{
++		static int disable_watchdogd = -1;
++		if (disable_watchdogd < 0) {
++			unsigned int enabled = 0;
++			disable_watchdogd = (PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled)) && enabled == 1u) ? 1 : 0;
++		}
++		if (disable_watchdogd == 1 && strcmp(p->p_name, "watchdogd") == 0) {
++			printf("BALDUR boot-policy: watchdogd critical exit suppressed (rv=0x%x)\n", rv);
++			return false;
++		}
++	}
++#endif
++
+ 	if (panic_on_crash_disabled) {
+ 		printf("panic-on-crash disabled via boot-arg\n");
+ 		return false;
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index b81a7f93..e8311161 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -5420,7 +5420,7 @@ openat_dprotected_internal(vfs_context_t ctx, user_addr_t path, int flags, int m
+ 	return error;
+ }
+ 
+-#if XNU_TARGET_OS_OSX   /* owner root globals: bsd_init (XNU_OWNER_ROOT_TRUST is passed to bsd_init.o only) */
++#if XNU_TARGET_OS_OSX && defined(XNU_BALDUR_OWNER_AUTH_OPEN) && XNU_BALDUR_OWNER_AUTH_OPEN   /* owner root globals: bsd_init (XNU_OWNER_ROOT_TRUST is passed to bsd_init.o only) */
+ /*
+  * An authenticated open (openat_authenticated_np, kernelmanagerd realizing a driver extension, among others) asks the file system to
+  * prove the file comes from a sealed volume (FSIOC_AUTH_FS); APFS answers EAUTH for the owner-verified root, which has no Apple seal.
+@@ -5475,7 +5475,7 @@ openat_dprotected_np(__unused proc_t p, struct openat_dprotected_np_args *uap, i
+ 
+ 	int error = openat_dprotected_internal(vfs_context_current(), uap->path, uap->flags, uap->mode,
+ 	    uap->class, uap->dpflags, uap->fd, uap->authfd, UIO_USERSPACE, retval);
+-#if XNU_TARGET_OS_OSX   /* owner root globals: bsd_init (XNU_OWNER_ROOT_TRUST is passed to bsd_init.o only) */
++#if XNU_TARGET_OS_OSX && defined(XNU_BALDUR_OWNER_AUTH_OPEN) && XNU_BALDUR_OWNER_AUTH_OPEN   /* owner root globals: bsd_init (XNU_OWNER_ROOT_TRUST is passed to bsd_init.o only) */
+ 	if (error == EAUTH && (uap->dpflags & O_DP_AUTHENTICATE)) {
+ 		error = native_owner_root_authenticated_open(uap, retval);
+ 	}

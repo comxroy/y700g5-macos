@@ -10,7 +10,7 @@
  *   format a8r8g8b8 (32-bit XRGB, pixel = 0x00RRGGBB)
  *
  * Writes to a Device-nGnRnE mapping of this 23 MiB surface stall the CPU for
- * tens of milliseconds per line (the same pitfall as tb322fc's GOP path).
+ * tens of milliseconds per line (the same pitfall as the previous port's GOP path).
  * The console therefore maps the whole aperture through
  * ml_io_map_wcomb() (VM_WIMG_WCOMB, write-combined, outer-shareable) and
  * only ever writes 64-bit pixel pairs, ending each update with `dsb sy`.
@@ -597,20 +597,4 @@ baldur_early_console_panic (const char *message)
            BALDUR_EC_PANIC_FG, BALDUR_EC_PANIC_BG);
   ec_dsb ();
   ec_unlock ();
-}
-
-/* ---- M2 fallback symbols for macos-27.3-26C5035r OS profile -------------- */
-/* Must be strong (non-weak) so Mach-O chained fixups bind directly with 0    */
-/* dynamic imports. M3/M4 moves these into BaldurSourceStorage / BaldurGpu.   */
-
-volatile int native_gpu_addon_stage = 0;
-volatile int native_owner_root_accepted = 0;
-volatile int32_t native_owner_root_mount_device = -1; /* NODEV */
-
-void
-native_exit_trace (int pid, const char *name, int status)
-{
-  (void)pid;
-  (void)name;
-  (void)status;
 }

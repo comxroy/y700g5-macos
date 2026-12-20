@@ -1,0 +1,193 @@
+name: Baldur macOS 27.3 M3 Encrypted Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      root_partition:
+        description: Target LUN 0 GPT partition name for unixnu-root.img (e.g. unixnu)
+        type: string
+        default: unixnu
+      data_gib:
+        description: Writable APFS Data seed capacity in GiB
+        type: string
+        default: '64'
+      build_root_image:
+        description: Also generate and encrypt userdata-root.img (OS + SystemOS + App + *.vroot, 1 GiB age chunks)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baldur-macos-m3-release
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  UNIXNU_IPSW_JOBS: 16
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - name: Check out y700g5-macos
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned UniXNU commit from upstream.lock.json
+        id: pins
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re
+          with open("upstream.lock.json", encoding="utf-8") as f:
+              lock = json.load(f)
+          entry = lock.get("unixnu") or {}
+          if not isinstance(entry, dict) or not entry.get("commit"):
+              raise SystemExit("upstream.lock.json must pin unixnu.commit")
+          repo = entry.get("repository") or "https://github.com/UniXNU/UniXNU.git"
+          repo = re.sub(r"^https?://github\.com/", "", repo).removesuffix(".git")
+          print("unixnu_repo=" + repo)
+          print("unixnu_commit=" + entry["commit"])
+          PY
+
+      - name: Check out pinned UniXNU/UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pins.outputs.unixnu_repo }}
+          ref: ${{ steps.pins.outputs.unixnu_commit }}
+          path: .work/UniXNU
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Verify device secrets and age public recipient
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if [[ ! $UNIXNU_UNIQUE_CHIP_ID =~ ^[0-9a-fA-F]{16}$ ||
+                $UNIXNU_UNIQUE_CHIP_ID == 0000000000000000 ||
+                ! $ARTIFACT_RECIPIENT =~ ^age1[0-9a-z]+$ ]]; then
+            printf 'Configure secret UNIXNU_UNIQUE_CHIP_ID and var UNIXNU_ARTIFACT_RECIPIENT (age1...).\n' >&2
+            exit 1
+          fi
+
+      - name: Install host build tools
+        run: |
+          brew install llvm lld mtools dtc unifdef age zstd
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          {
+            echo "CI_XCODE_VERSION=$(xcodebuild -version | tr '\n' ' ' | sed 's/  */ /g')"
+            echo "CI_MACOS_SDK=$(xcrun --sdk macosx --show-sdk-version)"
+            echo "CI_IPHONEOS_SDK=$(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "CI_HOST=$(sw_vers -productVersion)-$(uname -m)"
+          } >> "$GITHUB_ENV"
+
+      - name: Initialize UniXNU submodules
+        run: |
+          git -C .work/UniXNU submodule update --init --depth 1 -- \
+            kits/VerifiedRoot kits/XnuPrelink \
+            drivers/ArmDTPlatform drivers/ArmCpu drivers/DarwinBoot \
+            drivers/VirtioMmioBlock drivers/RamBlock \
+            drivers/AppleKeyStoreState drivers/SoftwareAES \
+            drivers/GopFramebuffer
+
+      - name: Compute content-addressed XNU cache keys
+        id: cache-key
+        run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
+
+      - name: Restore pinned feeds cache
+        id: restore-feeds
+        uses: actions/cache/restore@v4
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+
+      - name: Restore compiled XNU object cache
+        id: restore-xnu
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/build/xnu/ios-obj
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/xnu-work
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/fakeroot
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/sources
+            .work/UniXNU/out/baldur/*/baldur_macos/.ci-cache
+          key: ${{ steps.cache-key.outputs.xnu-key }}
+
+      - name: Adopt cached XNU objects and refresh device scripts
+        run: python3 tools/ci_cache.py adopt --key "${{ steps.cache-key.outputs.xnu-key }}"
+
+      - name: Build Stage-2 M3 release (kernel prelink, build-baldur-soft-metal.py, data.dbr, ADT)
+        id: build
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [[ "${{ inputs.build_root_image }}" == "true" ]]; then
+            extra+=(--build-root-image)
+          fi
+          python3 tools/ci_m3_release.py \
+            --root-partition "${{ inputs.root_partition }}" \
+            --data-gib "${{ inputs.data_gib }}" \
+            --out out/release \
+            --jobs 4 \
+            ${extra[@]+"${extra[@]}"}
+
+      - name: Record XNU cache state
+        run: python3 tools/ci_cache.py record --key "${{ steps.cache-key.outputs.xnu-key }}"
+
+      - name: Save XNU object cache
+        if: success() && steps.restore-xnu.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/build/xnu/ios-obj
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/xnu-work
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/fakeroot
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/sources
+            .work/UniXNU/out/baldur/*/baldur_macos/.ci-cache
+          key: ${{ steps.cache-key.outputs.xnu-key }}
+
+      - name: Save feeds cache
+        if: success() && steps.restore-feeds.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+
+      - name: Encrypt Stage-2 artifacts with age (zero plaintext Apple binary upload)
+        id: package
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/kernel.macho.lzma.age out/release/kernel.macho.lzma
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/kernel.macho.vroot.age out/release/kernel.macho.vroot
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/kernel.macho.trustcache.age out/release/kernel.macho.trustcache
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/kernel.macho.gpuaddon.age out/release/kernel.macho.gpuaddon
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/data.dbr.age out/release/data.dbr
+          cp out/release/baldur.adt artifacts/baldur.adt
+          if [[ -f out/release/userdata-root.img ]]; then
+            zstd -T0 -3 -c out/release/userdata-root.img \
+              | age -r "$ARTIFACT_RECIPIENT" \
+              | split -b 1024m -a 3 - artifacts/userdata-root.img.zst.age.part-
+          fi
+          (cd artifacts && shasum -a 256 * > SHA256SUMS)
+          ls -lh artifacts/
+
+      - name: Upload Stage-2 encrypted artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: baldur-macos27-m3-stage2-${{ github.run_id }}
+          path: artifacts/
+          retention-days: 14
