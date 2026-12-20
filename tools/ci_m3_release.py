@@ -247,21 +247,29 @@ def stage_softmetal_into_seed(
                 run(["sudo", "-n", "chmod", "-R", "go-w,a+rX", str(dst_bundle)])
                 run(["sudo", "-n", "chmod", "755", str(dst_bundle / "Contents/MacOS/NativeSoftMetal")])
 
-                # Prevent Core Animation backdrop assert on software Metal.
+                # Prevent Core Animation backdrop assert on software Metal across
+                # root (loginwindow), _windowserver (UID 88), and admin (UID 501).
                 rt_plist = tmp / "com.apple.universalaccess.plist"
                 rt_plist.write_bytes(plistlib.dumps({"reduceTransparency": True}, fmt=plistlib.FMT_XML))
-                for rel_dir in (
-                    "Library/Managed Preferences",
-                    "Library/Managed Preferences/admin",
-                    "Library/Preferences",
-                ):
+                ax_plist = tmp / "com.apple.Accessibility.plist"
+                ax_plist.write_bytes(plistlib.dumps({"ReduceTransparency": True}, fmt=plistlib.FMT_XML))
+                pref_targets = (
+                    ("Library/Managed Preferences", "0:0"),
+                    ("Library/Managed Preferences/admin", "0:0"),
+                    ("Library/Managed Preferences/_windowserver", "0:0"),
+                    ("Library/Preferences", "0:0"),
+                    ("private/var/root/Library/Preferences", "0:0"),
+                    ("Users/admin/Library/Preferences", "501:20"),
+                )
+                for rel_dir, owner in pref_targets:
                     target_dir = mnt / rel_dir
                     run(["sudo", "-n", "mkdir", "-p", str(target_dir)])
-                    dst_plist = target_dir / "com.apple.universalaccess.plist"
-                    run(["sudo", "-n", "cp", str(rt_plist), str(dst_plist)])
-                    run(["sudo", "-n", "xattr", "-c", str(dst_plist)])
-                    run(["sudo", "-n", "chown", "0:0", str(dst_plist)])
-                    run(["sudo", "-n", "chmod", "644", str(dst_plist)])
+                    for src_p in (rt_plist, ax_plist):
+                        dst_plist = target_dir / src_p.name
+                        run(["sudo", "-n", "cp", str(src_p), str(dst_plist)])
+                        run(["sudo", "-n", "xattr", "-c", str(dst_plist)])
+                        run(["sudo", "-n", "chown", owner, str(dst_plist)])
+                        run(["sudo", "-n", "chmod", "644", str(dst_plist)])
             finally:
                 run(["sudo", "-n", "diskutil", "unmount", str(mnt)])
         finally:

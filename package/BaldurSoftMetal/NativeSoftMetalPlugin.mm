@@ -271,6 +271,41 @@ static bool isFramebufferForce(const char *name)
     return !strcmp(name, "CA_FORCE_FP16_FRAMEBUFFER") || !strcmp(name, "CA_FORCE_CIF10_FRAMEBUFFER");
 }
 
+static bool containsToken(const char *haystack, const char *needle)
+{
+    return haystack && needle && strstr(haystack, needle) != nullptr;
+}
+
+static void backdropPolicy(OptionName nameFn, SetOption setFn, GetOption getFn)
+{
+    if (!bootArgValue("soft-metal-nobackdrop", 1)) return;
+    CFPreferencesSetAppValue(CFSTR("reduceTransparency"), kCFBooleanTrue, CFSTR("com.apple.universalaccess"));
+    CFPreferencesSetAppValue(CFSTR("ReduceTransparency"), kCFBooleanTrue, CFSTR("com.apple.Accessibility"));
+    if (!nameFn || !setFn || !getFn) return;
+    static bool surveyed;
+    if (surveyed) return;
+    surveyed = true;
+    for (unsigned id = 0; id < kMaxOption; id++) {
+        const char *opt = nameFn(id);
+        if (!opt) continue;
+        if (containsToken(opt, "BACKDROP") || containsToken(opt, "GLASS") ||
+            containsToken(opt, "VIBRAN") || containsToken(opt, "INVALID") ||
+            containsToken(opt, "ROI")) {
+            bool cur = getFn(id);
+            report("CA opt %u %.60s=%d", id, opt, cur ? 1 : 0);
+            if ((containsToken(opt, "DISABLE_BACKDROP") || containsToken(opt, "NO_BACKDROP") ||
+                 containsToken(opt, "DISABLE_GLASS") || containsToken(opt, "DISABLE_VIBRAN")) && !cur) {
+                setFn(id, true);
+                report("CA opt %u %.60s -> 1", id, opt);
+            } else if ((containsToken(opt, "ENABLE_BACKDROP") || containsToken(opt, "FORCE_BACKDROP") ||
+                        containsToken(opt, "ENABLE_GLASS") || containsToken(opt, "FORCE_GLASS")) && cur) {
+                setFn(id, false);
+                report("CA opt %u %.60s -> 0", id, opt);
+            }
+        }
+    }
+}
+
 // Lists each option that is on (once), and with CLEAR turns the framebuffer-forcing ones off again.
 static void coreAnimationOptions(const char *when, bool clear)
 {
@@ -283,6 +318,7 @@ static void coreAnimationOptions(const char *when, bool clear)
         missing = true;
         return;
     }
+    backdropPolicy(name, set, get);
     for (unsigned id = 0; id < kMaxOption; id++) {
         const char *option = name(id);
         if (!option || !get(id)) continue;

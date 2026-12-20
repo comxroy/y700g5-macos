@@ -200,10 +200,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          files=(artifacts/boot/* artifacts/root/*)
           tag="m3-stage2-${{ github.run_id }}"
           gh release create "$tag" \
             --repo "$GITHUB_REPOSITORY" \
             --prerelease \
             --title "Baldur macOS 27.3 M3 Stage-2 (${{ github.run_id }})" \
             --notes "Age-encrypted Stage-2 SoftMetal desktop artifacts for TB323FU (baldur). Zero plaintext Apple binaries." \
-            artifacts/boot/* artifacts/root/*
+            "${files[@]}"
