@@ -73,11 +73,11 @@ jobs:
       - name: Initialize UniXNU submodules
         run: |
           git -C .work/UniXNU submodule update --init --depth 1 -- \
-            kits/VerifiedRoot kits/XnuPrelink \
+            kits/VerifiedRoot kits/XnuPrelink kits/AdrenoPM4 \
             drivers/ArmDTPlatform drivers/ArmCpu drivers/DarwinBoot \
             drivers/VirtioMmioBlock drivers/RamBlock \
             drivers/AppleKeyStoreState drivers/SoftwareAES \
-            drivers/GopFramebuffer
+            drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal
 
       - name: Compute content-addressed XNU cache keys
         id: cache-key
@@ -147,7 +147,8 @@ jobs:
           fi
           cp "${archives[@]}" out/upload/archives/
           expected=(libBaldurArmCpu.a libBaldurEarlyConsole.a libBaldurUsbCdc.a \
-            libBaldurSourceStorage.a libBaldurMacos27Services.a libBaldurGopDisplay.a)
+            libBaldurSourceStorage.a libBaldurMacos27Services.a libBaldurA840.a \
+            libBaldurGopDisplay.a)
           for name in "${expected[@]}"; do
             if [ ! -f "out/upload/archives/$name" ]; then
               echo "missing libBaldur archive: $name" >&2

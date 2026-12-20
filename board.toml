@@ -41,6 +41,7 @@ archives = [
   "build-baldur-usb-cdc.py",
   "build-baldur-source-storage.py",
   "build-baldur-macos27-services.py",
+  "build-baldur-a840.py",
   "build-baldur-gop-display.py",
 ]
 
@@ -137,6 +138,9 @@ kernel_args = [
   "fb-bgra=1",
   "gpu-metal=1",
   "gpu-addon=1",
+  "baldur-a840=2",
+  "tu-debug=sysmem",
+  "tu-cb=0",
   "stderr-log=1",
   "vsync=60",
   "vsync-fixed=1",

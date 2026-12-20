@@ -165,20 +165,25 @@ def build_apfs_boot_shim(work_dir: Path) -> Path:
     return out_exe
 
 
-def build_gpu_addon(soft_metal_bundle: Path, apfs_shim: Path, out_path: Path) -> None:
-    """Pack bootshim/apfs_boot_util + GPUBundles/NativeSoftMetal.bundle into NGPUADD2."""
-    if not (soft_metal_bundle / "Contents/MacOS/NativeSoftMetal").is_file():
-        raise SystemExit(f"NativeSoftMetal.bundle has no Contents/MacOS/NativeSoftMetal: {soft_metal_bundle}")
+def build_gpu_addon(metal_bundle: Path, apfs_shim: Path, out_path: Path) -> None:
+    """Pack bootshim/apfs_boot_util + GPUBundles/<MetalBundle> into NGPUADD2."""
+    bundle_name = metal_bundle.name
+    bundle_stem = metal_bundle.stem
+    if not (metal_bundle / f"Contents/MacOS/{bundle_stem}").is_file():
+        raise SystemExit(f"{bundle_name} has no Contents/MacOS/{bundle_stem}: {metal_bundle}")
+    if bundle_stem == "NativeAdrenoMetal" and not (
+        metal_bundle / "Contents/MacOS/libvulkan_freedreno.dylib"
+    ).is_file():
+        raise SystemExit(f"{bundle_name} has no Contents/MacOS/libvulkan_freedreno.dylib: {metal_bundle}")
     entries: list[tuple[str, int, bytes]] = [
         ("bootshim/apfs_boot_util", 0o755, apfs_shim.read_bytes()),
     ]
-    bundle_name = soft_metal_bundle.name
-    for path in sorted(p for p in soft_metal_bundle.rglob("*") if p.is_file()):
-        rel = path.relative_to(soft_metal_bundle).as_posix()
+    for path in sorted(p for p in metal_bundle.rglob("*") if p.is_file()):
+        rel = path.relative_to(metal_bundle).as_posix()
         is_exec = path.parent.name == "MacOS" or path.suffix == ".dylib"
         mode = 0o755 if is_exec else 0o644
         entries.append((f"GPUBundles/{bundle_name}/{rel}", mode, path.read_bytes()))
-    entries.append(("GPUBundles/NativeSoftMetal.publish", 0o644, b"1\n"))
+    entries.append((f"GPUBundles/{bundle_stem}.publish", 0o644, b"1\n"))
 
     body = bytearray()
     for name, mode, data in entries:
@@ -189,7 +194,7 @@ def build_gpu_addon(soft_metal_bundle: Path, apfs_shim: Path, out_path: Path) ->
         body += struct.pack("<IIQQ", len(encoded), mode, len(data), len(packed)) + pad8(encoded) + pad8(packed)
     blob = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
     out_path.write_bytes(blob)
-    print(f"NGPUADD2 addon OK: {out_path} ({len(entries)} files, {len(blob)} bytes)")
+    print(f"NGPUADD2 addon OK ({bundle_name}): {out_path} ({len(entries)} files, {len(blob)} bytes)")
 
 
 def find_data_volume_dev(whole_disk: str) -> str:
@@ -206,15 +211,19 @@ def find_data_volume_dev(whole_disk: str) -> str:
     raise SystemExit(f"No APFS volume found on {whole_disk}")
 
 
-def stage_softmetal_into_seed(
+def stage_metal_into_seed(
     seed_in: Path,
     seed_out: Path,
-    soft_metal_bundle: Path,
+    metal_bundle: Path,
+    *,
+    gpu_backend: str,
 ) -> None:
-    """Stage NativeSoftMetal.bundle + reduceTransparency managed prefs into DBRDISK1 data.dbr."""
+    """Stage Metal GPU bundle (and reduceTransparency prefs for SoftMetal) into DBRDISK1 data.dbr."""
     sys.path.insert(0, str(WORK_UX / "drivers/DarwinBoot/Test"))
     import packed_ramdisk  # type: ignore
 
+    bundle_name = metal_bundle.name
+    bundle_stem = metal_bundle.stem
     logical, extents = packed_ramdisk.regions(seed_in.read_bytes())
     with tempfile.TemporaryDirectory(prefix="baldur-seed-") as tmp_s:
         tmp = Path(tmp_s)
@@ -238,38 +247,44 @@ def stage_softmetal_into_seed(
             run(["sudo", "-n", "diskutil", "enableOwnership", vol])
             try:
                 gpu_bundles = mnt / "Library/GPUBundles"
-                dst_bundle = gpu_bundles / "NativeSoftMetal.bundle"
+                dst_bundle = gpu_bundles / bundle_name
                 run(["sudo", "-n", "mkdir", "-p", str(gpu_bundles)])
-                run(["sudo", "-n", "rm", "-rf", str(dst_bundle)])
-                run(["sudo", "-n", "cp", "-R", str(soft_metal_bundle), str(dst_bundle)])
+                run(["sudo", "-n", "rm", "-rf",
+                     str(gpu_bundles / "NativeSoftMetal.bundle"),
+                     str(gpu_bundles / "NativeAdrenoMetal.bundle")])
+                run(["sudo", "-n", "cp", "-R", str(metal_bundle), str(dst_bundle)])
                 run(["sudo", "-n", "xattr", "-cr", str(dst_bundle)])
                 run(["sudo", "-n", "chown", "-R", "0:0", str(dst_bundle)])
                 run(["sudo", "-n", "chmod", "-R", "go-w,a+rX", str(dst_bundle)])
-                run(["sudo", "-n", "chmod", "755", str(dst_bundle / "Contents/MacOS/NativeSoftMetal")])
+                run(["sudo", "-n", "chmod", "755", str(dst_bundle / "Contents/MacOS" / bundle_stem)])
+                vk_dylib = dst_bundle / "Contents/MacOS/libvulkan_freedreno.dylib"
+                if vk_dylib.is_file():
+                    run(["sudo", "-n", "chmod", "755", str(vk_dylib)])
 
-                # Prevent Core Animation backdrop assert on software Metal across
-                # root (loginwindow), _windowserver (UID 88), and admin (UID 501).
-                rt_plist = tmp / "com.apple.universalaccess.plist"
-                rt_plist.write_bytes(plistlib.dumps({"reduceTransparency": True}, fmt=plistlib.FMT_XML))
-                ax_plist = tmp / "com.apple.Accessibility.plist"
-                ax_plist.write_bytes(plistlib.dumps({"ReduceTransparency": True}, fmt=plistlib.FMT_XML))
-                pref_targets = (
-                    ("Library/Managed Preferences", "0:0"),
-                    ("Library/Managed Preferences/admin", "0:0"),
-                    ("Library/Managed Preferences/_windowserver", "0:0"),
-                    ("Library/Preferences", "0:0"),
-                    ("private/var/root/Library/Preferences", "0:0"),
-                    ("Users/admin/Library/Preferences", "501:20"),
-                )
-                for rel_dir, owner in pref_targets:
-                    target_dir = mnt / rel_dir
-                    run(["sudo", "-n", "mkdir", "-p", str(target_dir)])
-                    for src_p in (rt_plist, ax_plist):
-                        dst_plist = target_dir / src_p.name
-                        run(["sudo", "-n", "cp", str(src_p), str(dst_plist)])
-                        run(["sudo", "-n", "xattr", "-c", str(dst_plist)])
-                        run(["sudo", "-n", "chown", owner, str(dst_plist)])
-                        run(["sudo", "-n", "chmod", "644", str(dst_plist)])
+                if gpu_backend == "soft":
+                    # Prevent Core Animation backdrop assert on software Metal across
+                    # root (loginwindow), _windowserver (UID 88), and admin (UID 501).
+                    rt_plist = tmp / "com.apple.universalaccess.plist"
+                    rt_plist.write_bytes(plistlib.dumps({"reduceTransparency": True}, fmt=plistlib.FMT_XML))
+                    ax_plist = tmp / "com.apple.Accessibility.plist"
+                    ax_plist.write_bytes(plistlib.dumps({"ReduceTransparency": True}, fmt=plistlib.FMT_XML))
+                    pref_targets = (
+                        ("Library/Managed Preferences", "0:0"),
+                        ("Library/Managed Preferences/admin", "0:0"),
+                        ("Library/Managed Preferences/_windowserver", "0:0"),
+                        ("Library/Preferences", "0:0"),
+                        ("private/var/root/Library/Preferences", "0:0"),
+                        ("Users/admin/Library/Preferences", "501:20"),
+                    )
+                    for rel_dir, owner in pref_targets:
+                        target_dir = mnt / rel_dir
+                        run(["sudo", "-n", "mkdir", "-p", str(target_dir)])
+                        for src_p in (rt_plist, ax_plist):
+                            dst_plist = target_dir / src_p.name
+                            run(["sudo", "-n", "cp", str(src_p), str(dst_plist)])
+                            run(["sudo", "-n", "xattr", "-c", str(dst_plist)])
+                            run(["sudo", "-n", "chown", owner, str(dst_plist)])
+                            run(["sudo", "-n", "chmod", "644", str(dst_plist)])
             finally:
                 run(["sudo", "-n", "diskutil", "unmount", str(mnt)])
         finally:
@@ -278,7 +293,7 @@ def stage_softmetal_into_seed(
         if seed_out.exists():
             seed_out.unlink()
         meta = packed_ramdisk.pack(raw, seed_out)
-        print(f"Staged NativeSoftMetal + reduceTransparency into data.dbr OK ({meta['encoded_bytes']} B packed)")
+        print(f"Staged {bundle_name} into data.dbr OK ({meta['encoded_bytes']} B packed)")
 
 
 def patch_adt_aapl_phandle(adt_bytes: bytes) -> tuple[bytes, int]:
@@ -390,6 +405,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root-partition", default="unixnu")
     parser.add_argument("--data-gib", type=int, default=None)
+    parser.add_argument("--gpu-backend", choices=("adreno", "soft"), default="adreno",
+                        help="GPU userspace Metal bundle backend (default: adreno)")
     parser.add_argument("--build-root-image", action="store_true")
     parser.add_argument("--data-dbr-cache", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=ROOT / "out/release")
@@ -498,22 +515,29 @@ def main() -> None:
     shutil.copyfile(vroot_bundle, vroot_out)
     print(f"vroot bundle: {vroot_bundle} -> {vroot_out} ({vroot_out.stat().st_size} B)")
 
-    # 4. apfs_boot_util + NativeSoftMetal.bundle -> NGPUADD2 kernel.macho.gpuaddon.
-    softmetal_dir = out_dir / "softmetal"
-    if softmetal_dir.exists():
-        shutil.rmtree(softmetal_dir)
-    run([sys.executable, str(ROOT / "scripts/build-baldur-soft-metal.py"), "--out", str(softmetal_dir)], cwd=ROOT)
-    metal_bundle = softmetal_dir / "NativeSoftMetal.bundle"
+    # 4. apfs_boot_util + NativeAdrenoMetal.bundle (or NativeSoftMetal.bundle) -> NGPUADD2 kernel.macho.gpuaddon.
+    if args.gpu_backend == "adreno":
+        metal_dir = out_dir / "adrenometal"
+        build_script = ROOT / "scripts/build-baldur-adreno-metal.py"
+        bundle_name = "NativeAdrenoMetal.bundle"
+    else:
+        metal_dir = out_dir / "softmetal"
+        build_script = ROOT / "scripts/build-baldur-soft-metal.py"
+        bundle_name = "NativeSoftMetal.bundle"
+    if metal_dir.exists():
+        shutil.rmtree(metal_dir)
+    run([sys.executable, str(build_script), "--out", str(metal_dir)], cwd=ROOT)
+    metal_bundle = metal_dir / bundle_name
     if not metal_bundle.is_dir():
-        cands = sorted(softmetal_dir.rglob("NativeSoftMetal.bundle"))
+        cands = sorted(metal_dir.rglob(bundle_name))
         if not cands:
-            raise SystemExit(f"NativeSoftMetal.bundle not found under {softmetal_dir}")
+            raise SystemExit(f"{bundle_name} not found under {metal_dir}")
         metal_bundle = cands[0]
     apfs_shim = build_apfs_boot_shim(out_dir / "work")
     gpu_addon = out_dir / "kernel.macho.gpuaddon"
     build_gpu_addon(metal_bundle, apfs_shim, gpu_addon)
 
-    # 5. Writable APFS data.dbr seed (admin auto-login + skip-setup + SoftMetal + reduceTransparency).
+    # 5. Writable APFS data.dbr seed (admin auto-login + skip-setup + Metal bundle).
     data_dbr = out_dir / "data.dbr"
     cache_dbr = args.data_dbr_cache.resolve() if args.data_dbr_cache else None
     if data_dbr.exists():
@@ -534,7 +558,7 @@ def main() -> None:
             "--auto-login",
             "--volume-uuid", DATA_VOLUME_UUID,
         ], cwd=WORK_UX, input_bytes=account_json)
-        stage_softmetal_into_seed(raw_seed_dbr, data_dbr, metal_bundle)
+        stage_metal_into_seed(raw_seed_dbr, data_dbr, metal_bundle, gpu_backend=args.gpu_backend)
         raw_seed_dbr.unlink(missing_ok=True)
         if cache_dbr:
             cache_dbr.parent.mkdir(parents=True, exist_ok=True)
@@ -603,6 +627,7 @@ def main() -> None:
 
     manifest = {
         "os_profile": os_profile,
+        "gpu_backend": args.gpu_backend,
         "root_partition": args.root_partition,
         "data_gib": data_gib,
         "data_volume_uuid": DATA_VOLUME_UUID,

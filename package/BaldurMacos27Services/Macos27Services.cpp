@@ -15,6 +15,8 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 
+#include "BaldurAddonFw.h"
+
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_aks_meta_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" void baldur_aes_meta_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");
@@ -24,6 +26,13 @@ extern "C" IOService *native_aes_allocate(void);
 extern "C" IOService *native_soft_gpu_allocate(void) __attribute__((weak_import));
 extern "C" void baldur_ethernet_probe(void) __attribute__((weak_import));
 extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import));
+extern "C" void native_baldur_a840_start(void) __attribute__((weak_import));
+extern "C" int baldur_a840_ready(void) __attribute__((weak_import));
+extern "C" int baldur_a840_accel_ready(void) __attribute__((weak_import));
+extern "C" uint32_t baldur_a840_chip_id(void) __attribute__((weak_import));
+extern "C" uint32_t baldur_a840_issued(void) __attribute__((weak_import));
+extern "C" uint32_t baldur_a840_retired(void) __attribute__((weak_import));
+extern "C" uint32_t baldur_a840_prop_reads(void) __attribute__((weak_import));
 extern "C" volatile uint32_t native_aes_kat_status;
 extern "C" volatile uint32_t native_aes_registered;
 extern "C" volatile uint32_t native_aes_interface_status;
@@ -47,12 +56,18 @@ const OSMetaClass *gAccelParent = nullptr;
 
 bool startSoftGpu(IOService *resources, unsigned maxAttempts)
 {
-    /* M3 has no Adreno hardware driver: the CPU Metal accelerator is the
-     * default path.  baldur-soft-gpu=0 turns it off. */
+    /* Skip NativeSoftGpu when hardware Adreno 840v2 Metal (baldur-a840 >= 2) is
+     * active, unless baldur-soft-gpu=2 explicitly forces the CPU Metal path. */
     unsigned softGpuOn = 1;
     PE_parse_boot_argn("baldur-soft-gpu", &softGpuOn, sizeof(softGpuOn));
+    unsigned a840Level = 0;
+    PE_parse_boot_argn("baldur-a840", &a840Level, sizeof(a840Level));
     if (!softGpuOn || !baldur_soft_gpu_meta_init || !native_soft_gpu_allocate || !resources) {
         gSoftGpuLastStep = !softGpuOn ? "disabled" : "missing-hooks";
+        return false;
+    }
+    if (a840Level >= 2 && softGpuOn != 2) {
+        gSoftGpuLastStep = "a840-active";
         return false;
     }
     if (__atomic_load_n(&gSoftGpuRegistered, __ATOMIC_ACQUIRE)) {
@@ -176,6 +191,10 @@ extern "C" void native_baldur_services_start(void)
         return;
     }
 
+    /* Pre-cache A840v2 firmware blobs from NGPUADD2 synchronously before launchd
+     * invokes native_gpu_addon_release() and frees /chosen/memory-map/GpuAddon. */
+    (void)baldur_addon_fw_precache_a840();
+
     /* 1. Load IOCryptoAcceleratorFamily so IOAESAccelerator metaclass is live. */
     OSReturn aesLoad = OSKextLoadKextWithIdentifier("com.apple.iokit.IOCryptoAcceleratorFamily");
     const OSSymbol *aesName = OSSymbol::withCString("IOAESAccelerator");
@@ -234,6 +253,10 @@ extern "C" void native_baldur_services_start(void)
 
     (void)startSoftGpu(resources, 1);
 
+    if (native_baldur_a840_start) {
+        native_baldur_a840_start();
+    }
+
     if (baldur_ethernet_probe) {
         baldur_ethernet_probe();
     }
@@ -263,18 +286,41 @@ extern "C" void native_exit_trace(int pid, const char *name, int status)
     }
     if (isGui) {
         const char *uerr = baldur_usb_cdc_error();
-        printf("BALDUR DIAG: softgpu=%u(try=%u,rc=%x,sz=%x,step=%s) reads=%u addon=%d/%d prot=%d/%d usb=%d(%s)\n",
-               (unsigned)__atomic_load_n(&gSoftGpuRegistered, __ATOMIC_ACQUIRE),
-               (unsigned)gSoftGpuAttempts,
-               (unsigned)gSoftGpuLastLoad,
-               (unsigned)gSoftGpuLastSize,
-               gSoftGpuLastStep ? gSoftGpuLastStep : "?",
-               (unsigned)__atomic_load_n(&baldur_soft_gpu_prop_reads, __ATOMIC_RELAXED),
-               native_gpu_addon_stage,
-               native_gpu_addon_status,
-               native_gpu_bundle_protected,
-               native_gpu_bundle_protect_error,
-               baldur_usb_cdc_ready(),
-               uerr ? uerr : "ok");
+        if (baldur_a840_ready) {
+            printf("BALDUR DIAG: softgpu=%u(try=%u,rc=%x,sz=%x,step=%s) reads=%u "
+                   "a840=%d/%d(id=%x,f=%u/%u,r=%u) addon=%d/%d prot=%d/%d usb=%d(%s)\n",
+                   (unsigned)__atomic_load_n(&gSoftGpuRegistered, __ATOMIC_ACQUIRE),
+                   (unsigned)gSoftGpuAttempts,
+                   (unsigned)gSoftGpuLastLoad,
+                   (unsigned)gSoftGpuLastSize,
+                   gSoftGpuLastStep ? gSoftGpuLastStep : "?",
+                   (unsigned)__atomic_load_n(&baldur_soft_gpu_prop_reads, __ATOMIC_RELAXED),
+                   baldur_a840_ready(),
+                   baldur_a840_accel_ready ? baldur_a840_accel_ready() : 0,
+                   (unsigned)(baldur_a840_chip_id ? baldur_a840_chip_id() : 0u),
+                   (unsigned)(baldur_a840_issued ? baldur_a840_issued() : 0u),
+                   (unsigned)(baldur_a840_retired ? baldur_a840_retired() : 0u),
+                   (unsigned)(baldur_a840_prop_reads ? baldur_a840_prop_reads() : 0u),
+                   native_gpu_addon_stage,
+                   native_gpu_addon_status,
+                   native_gpu_bundle_protected,
+                   native_gpu_bundle_protect_error,
+                   baldur_usb_cdc_ready(),
+                   uerr ? uerr : "ok");
+        } else {
+            printf("BALDUR DIAG: softgpu=%u(try=%u,rc=%x,sz=%x,step=%s) reads=%u addon=%d/%d prot=%d/%d usb=%d(%s)\n",
+                   (unsigned)__atomic_load_n(&gSoftGpuRegistered, __ATOMIC_ACQUIRE),
+                   (unsigned)gSoftGpuAttempts,
+                   (unsigned)gSoftGpuLastLoad,
+                   (unsigned)gSoftGpuLastSize,
+                   gSoftGpuLastStep ? gSoftGpuLastStep : "?",
+                   (unsigned)__atomic_load_n(&baldur_soft_gpu_prop_reads, __ATOMIC_RELAXED),
+                   native_gpu_addon_stage,
+                   native_gpu_addon_status,
+                   native_gpu_bundle_protected,
+                   native_gpu_bundle_protect_error,
+                   baldur_usb_cdc_ready(),
+                   uerr ? uerr : "ok");
+        }
     }
 }

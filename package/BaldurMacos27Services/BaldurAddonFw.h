@@ -15,6 +15,21 @@ int baldur_addon_fw_load(const char *path, uint32_t expected_len,
                           const uint8_t expected_sha256[32],
                           uint8_t **out_data, uint32_t *out_len);
 
+// Inflates `path` from /chosen/memory-map/GpuAddon (NGPUADD2) without requiring
+// a compile-time SHA-256 (for device-signed stock firmware injected at local pack time).
+// Caller frees *out_data with IOFreeData(*out_data, *out_len).
+int baldur_addon_fw_load_any(const char *path, uint8_t **out_data, uint32_t *out_len);
+
+// Pre-caches the 4 Adreno 840v2 firmware blobs from NGPUADD2 into kernel memory.
+// MUST be called synchronously in native_baldur_services_start() BEFORE
+// native_owner_macos_data_prepare() invokes native_gpu_addon_release().
+// Returns count of blobs cached (0..4).
+unsigned baldur_addon_fw_precache_a840(void);
+
+// Returns a borrowed pointer to a pre-cached blob (by basename e.g. "gen80200_gmu.bin"
+// or full path "firmware/gen80200_gmu.bin"). Returns 0 on hit, -2 on miss.
+int baldur_addon_fw_get_cached(const char *name, const uint8_t **out_data, uint32_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

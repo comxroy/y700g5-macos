@@ -26,12 +26,15 @@ import shutil
 import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCKER_IMAGE = "y700g5-uefi-builder:latest"
 DEFAULT_STOCK_BOOT = ROOT / "dumps" / "backup-2.0.12.088" / "boot_a.img"
 PACK_PHASE2 = ROOT / "scripts" / "pack-phase2-boot.py"
+GPU_FW_REQUIRED = ("gen80200_gmu.bin", "gen80200_sqe.fw", "gen80200_aqe.fw")
+GPU_FW_ZAP = "gen80200_zap.mbn"
 
 
 def sha256_file(path: Path) -> str:
@@ -106,6 +109,94 @@ def ensure_adt_aapl_phandle(adt_path: Path, work_dir: Path) -> Path:
     return adt_path
 
 
+def pad8_bytes(data: bytes) -> bytes:
+    return data + bytes(-len(data) % 8)
+
+
+def inject_gpu_firmware(
+    gpuaddon_path: Path,
+    gpu_fw_dir: Path,
+    work_dir: Path,
+    *,
+    allow_missing_zap: bool = False,
+) -> Path:
+    """Merge gen80200_* Adreno 840v2 firmware files from gpu_fw_dir into NGPUADD2."""
+    if not gpu_fw_dir.is_dir():
+        raise SystemExit(f"ERROR: --gpu-fw-dir is not a directory: {gpu_fw_dir}")
+
+    fw_files: list[Path] = []
+    for fname in GPU_FW_REQUIRED:
+        p = gpu_fw_dir / fname
+        if not p.is_file():
+            raise SystemExit(f"ERROR: missing required Adreno 840v2 firmware {fname} in {gpu_fw_dir}")
+        fw_files.append(p)
+
+    zap_path = gpu_fw_dir / GPU_FW_ZAP
+    if zap_path.is_file():
+        fw_files.append(zap_path)
+    elif allow_missing_zap:
+        print(f"WARNING: {GPU_FW_ZAP} missing in {gpu_fw_dir} (--allow-missing-zap); skipping", file=sys.stderr)
+    else:
+        raise SystemExit(
+            f"ERROR: missing {GPU_FW_ZAP} in {gpu_fw_dir} "
+            "(pass --allow-missing-zap to proceed without ZAP firmware)"
+        )
+
+    raw = gpuaddon_path.read_bytes()
+    if len(raw) < 24 or raw[:8] != b"NGPUADD2":
+        raise SystemExit(f"ERROR: invalid NGPUADD2 magic in {gpuaddon_path}")
+    count, _reserved, total_bytes = struct.unpack_from("<IIQ", raw, 8)
+    if total_bytes < 24 or total_bytes > len(raw):
+        raise SystemExit(f"ERROR: malformed NGPUADD2 total_bytes={total_bytes} (file len={len(raw)})")
+
+    entries: list[tuple[str, int, int, bytes]] = []
+    cursor = 24
+    for idx in range(count):
+        if cursor + 24 > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry header at index {idx}")
+        name_len, mode, raw_size, packed_size = struct.unpack_from("<IIQQ", raw, cursor)
+        cursor += 24
+        name_pad = (name_len + 7) & ~7
+        packed_pad = (packed_size + 7) & ~7
+        if cursor + name_pad + packed_pad > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry payload at index {idx}")
+        name = raw[cursor : cursor + name_len].split(b"\x00", 1)[0].decode("utf-8")
+        cursor += name_pad
+        packed = raw[cursor : cursor + packed_size]
+        cursor += packed_pad
+        if name.startswith("firmware/gen80200_"):
+            continue
+        entries.append((name, mode, raw_size, packed))
+
+    for fw_path in fw_files:
+        fw_bytes = fw_path.read_bytes()
+        packed = zlib.compress(fw_bytes, 9)
+        digest = hashlib.sha256(fw_bytes).hexdigest()
+        entry_name = f"firmware/{fw_path.name}"
+        entries.append((entry_name, 0o644, len(fw_bytes), packed))
+        print(
+            f"[*] Injecting {entry_name}: raw={len(fw_bytes)} B, "
+            f"compressed={len(packed)} B, sha256={digest}"
+        )
+
+    body = bytearray()
+    for name, mode, raw_size, packed in entries:
+        encoded = name.encode("utf-8") + b"\x00"
+        if len(encoded) > 160 or ".." in name.split("/") or name.startswith("/"):
+            raise SystemExit(f"ERROR: invalid NGPUADD2 path: {name}")
+        body += (
+            struct.pack("<IIQQ", len(encoded), mode, raw_size, len(packed))
+            + pad8_bytes(encoded)
+            + pad8_bytes(packed)
+        )
+    merged = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    merged_path = work_dir / "kernel.macho.gpuaddon"
+    merged_path.write_bytes(merged)
+    print(f"[*] Merged NGPUADD2 OK: {merged_path} ({len(entries)} entries, {len(merged)} B)")
+    return merged_path
+
+
 def resolve_bootargs(root_partition: str, extra_args: list[str]) -> str:
     sys.path.insert(0, str(ROOT / "tools"))
     from baldur_bootargs import check_bootargs, load_bootargs  # type: ignore
@@ -130,6 +221,10 @@ def main() -> None:
     ap.add_argument("--timeout", type=int, default=5)
     ap.add_argument("--payload-mib", type=int, default=80)
     ap.add_argument("--extra-args", default="")
+    ap.add_argument("--gpu-fw-dir", type=Path, default=None,
+                    help="Local directory containing gen80200_{gmu.bin,sqe.fw,aqe.fw,zap.mbn} to inject into NGPUADD2")
+    ap.add_argument("--allow-missing-zap", action="store_true",
+                    help="Warn instead of failing if gen80200_zap.mbn is absent in --gpu-fw-dir")
     ap.add_argument("--stock-boot", type=Path, default=DEFAULT_STOCK_BOOT)
     ap.add_argument("--out", type=Path, default=ROOT / "out" / "uefi" / "tb323fu-macos27-m3-boot_a.img")
     args = ap.parse_args()
@@ -154,6 +249,16 @@ def main() -> None:
 
     kernel_in = ensure_edk2_lzma_header(required["kernel"], work_dir)
     adt_in = ensure_adt_aapl_phandle(required["adt"], work_dir)
+    gpuaddon_in = (
+        inject_gpu_firmware(
+            required["gpuaddon"],
+            args.gpu_fw_dir.resolve(),
+            work_dir,
+            allow_missing_zap=args.allow_missing_zap,
+        )
+        if args.gpu_fw_dir is not None
+        else required["gpuaddon"]
+    )
     boot_args = resolve_bootargs(args.root_partition, args.extra_args.split() if args.extra_args.strip() else [])
     print(f"[*] M3 boot-args ({len(boot_args)} B): {boot_args}")
 
@@ -203,7 +308,7 @@ def main() -> None:
         (adt_in, "kernel.macho.adt"),
         (required["vroot"], "kernel.macho.vroot"),
         (required["trustcache"], "kernel.macho.trustcache"),
-        (required["gpuaddon"], "kernel.macho.gpuaddon"),
+        (gpuaddon_in, "kernel.macho.gpuaddon"),
         (required["data_dbr"], "scratch-data.img"),
     ]
     total_bytes = 0

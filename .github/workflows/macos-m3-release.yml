@@ -15,6 +15,11 @@ on:
         description: Also generate and encrypt userdata-root.img (OS + SystemOS + App + *.vroot, 1 GiB age chunks)
         type: boolean
         default: true
+      gpu_backend:
+        description: Userspace Metal bundle backend (adreno = Turnip A840 + metal2vulkan; soft = SoftMetal)
+        type: choice
+        options: [adreno, soft]
+        default: adreno
 
 permissions:
   contents: write
@@ -81,8 +86,17 @@ jobs:
 
       - name: Install host build tools
         run: |
-          brew install llvm lld mtools dtc unifdef age zstd openssl@3 blacktop/tap/ipsw
+          brew install llvm lld mtools dtc unifdef age zstd openssl@3 blacktop/tap/ipsw \
+            bison glslang ninja shaderc spirv-tools
           echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            brew install rustup-init
+            rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.98.0
+          fi
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           {
             echo "CI_XCODE_VERSION=$(xcodebuild -version | tr '\n' ' ' | sed 's/  */ /g')"
             echo "CI_MACOS_SDK=$(xcrun --sdk macosx --show-sdk-version)"
@@ -93,11 +107,28 @@ jobs:
       - name: Initialize UniXNU submodules
         run: |
           git -C .work/UniXNU submodule update --init --depth 1 -- \
-            kits/VerifiedRoot kits/XnuPrelink \
+            kits/VerifiedRoot kits/XnuPrelink kits/AdrenoPM4 \
             drivers/ArmDTPlatform drivers/ArmCpu drivers/DarwinBoot \
             drivers/VirtioMmioBlock drivers/RamBlock \
             drivers/AppleKeyStoreState drivers/SoftwareAES \
-            drivers/GopFramebuffer
+            drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal
+
+      - name: Restore Turnip A840 and metal2vulkan bridge cache
+        id: restore-gpu-userspace
+        if: inputs.gpu_backend == 'adreno'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .work/UniXNU/.cache/mesa-venv
+            .work/UniXNU/.cache/mesa-work
+            .work/UniXNU/.cache/gpu-reference/metal2vulkan
+            .work/UniXNU/patches/mesa/baldur-turnip-a840.patch
+            .work/UniXNU/build/mesa-tu-macos27
+            .work/UniXNU/build/adreno-metal-bridge/macos27
+            ~/.cargo/registry
+          key: baldur-gpu-userspace-v1-${{ hashFiles('upstream.lock.json', 'scripts/build-baldur-adreno-metal.py') }}
+          restore-keys: |
+            baldur-gpu-userspace-v1-
 
       - name: Compute content-addressed XNU cache keys
         id: cache-key
@@ -125,7 +156,7 @@ jobs:
       - name: Adopt cached XNU objects and refresh device scripts
         run: python3 tools/ci_cache.py adopt --key "${{ steps.cache-key.outputs.xnu-key }}"
 
-      - name: Build Stage-2 M3 release (kernel prelink, build-baldur-soft-metal.py, data.dbr, ADT)
+      - name: Build Stage-2 M3 release (kernel prelink, Adreno/Soft Metal, data.dbr, ADT)
         id: build
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -140,9 +171,24 @@ jobs:
           python3 tools/ci_m3_release.py \
             --root-partition "${{ inputs.root_partition }}" \
             --data-gib "${{ inputs.data_gib }}" \
+            --gpu-backend "${{ inputs.gpu_backend }}" \
             --out out/release \
             --jobs 4 \
             ${extra[@]+"${extra[@]}"}
+
+      - name: Save Turnip A840 and metal2vulkan bridge cache
+        if: success() && inputs.gpu_backend == 'adreno' && steps.restore-gpu-userspace.outputs.cache-hit != 'true' && hashFiles('.work/UniXNU/build/mesa-tu-macos27/src/freedreno/vulkan/libvulkan_freedreno.dylib') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .work/UniXNU/.cache/mesa-venv
+            .work/UniXNU/.cache/mesa-work
+            .work/UniXNU/.cache/gpu-reference/metal2vulkan
+            .work/UniXNU/patches/mesa/baldur-turnip-a840.patch
+            .work/UniXNU/build/mesa-tu-macos27
+            .work/UniXNU/build/adreno-metal-bridge/macos27
+            ~/.cargo/registry
+          key: baldur-gpu-userspace-v1-${{ hashFiles('upstream.lock.json', 'scripts/build-baldur-adreno-metal.py') }}
 
       - name: Record XNU cache state
         run: python3 tools/ci_cache.py record --key "${{ steps.cache-key.outputs.xnu-key }}"

@@ -1352,14 +1352,14 @@ extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display, uint
     return kIOReturnSuccess;
 }
 
-extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)
+extern "C" __attribute__((weak)) bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)
 {
     (void)submitted;
     (void)retired;
     return false;
 }
 
-extern "C" bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *c)
+extern "C" __attribute__((weak)) bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *c)
 {
     (void)a;
     (void)b;
@@ -1367,7 +1367,7 @@ extern "C" bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *
     return false;
 }
 
-extern "C" bool native_adreno_surface_fence(uint64_t first_pa, uint64_t mid_pa, uint64_t last_pa, void *info)
+extern "C" __attribute__((weak)) bool native_adreno_surface_fence(uint64_t first_pa, uint64_t mid_pa, uint64_t last_pa, void *info)
 {
     (void)first_pa;
     (void)mid_pa;
@@ -1376,14 +1376,14 @@ extern "C" bool native_adreno_surface_fence(uint64_t first_pa, uint64_t mid_pa, 
     return false;
 }
 
-extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx), void *ctx)
+extern "C" __attribute__((weak)) void native_adreno_register_display_wake(void (*cb)(void *ctx), void *ctx)
 {
     (void)cb;
     (void)ctx;
 }
 
-extern "C" void native_adreno_arm_display_watch(uint32_t r0Target, uint32_t r1Target,
-                                                uint32_t globalTarget, bool useSurface)
+extern "C" __attribute__((weak)) void native_adreno_arm_display_watch(uint32_t r0Target, uint32_t r1Target,
+                                                                      uint32_t globalTarget, bool useSurface)
 {
     (void)r0Target;
     (void)r1Target;
@@ -1391,7 +1391,7 @@ extern "C" void native_adreno_arm_display_watch(uint32_t r0Target, uint32_t r1Ta
     (void)useSurface;
 }
 
-extern "C" void native_adreno_disarm_display_watch(void)
+extern "C" __attribute__((weak)) void native_adreno_disarm_display_watch(void)
 {
 }
 

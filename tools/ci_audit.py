@@ -101,7 +101,7 @@ DS3_REQUIRED = [
     ".github/workflows/macos-m3-release.yml",
 ]
 
-# The exact M3 archive order of board.toml [kernel].archives (contract 2.1).
+# The exact M4 archive order of board.toml [kernel].archives (M4 contract 3.1).
 EXPECTED_ARCHIVES = [
     "build-corecrypto-14.py",
     "build-corecrypto-14.py --namespace",
@@ -113,6 +113,7 @@ EXPECTED_ARCHIVES = [
     "build-baldur-usb-cdc.py",
     "build-baldur-source-storage.py",
     "build-baldur-macos27-services.py",
+    "build-baldur-a840.py",
     "build-baldur-gop-display.py",
 ]
 
@@ -122,6 +123,7 @@ BALDUR_ARCHIVE_SCRIPTS = (
     "build-baldur-usb-cdc.py",
     "build-baldur-source-storage.py",
     "build-baldur-macos27-services.py",
+    "build-baldur-a840.py",
     "build-baldur-gop-display.py",
 )
 
@@ -130,6 +132,7 @@ M3_LD_ARCHIVES = (
     "{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a",
     "{tree}/build/baldur-source-storage/libBaldurSourceStorage.a",
     "{tree}/build/baldur-macos27-services/libBaldurMacos27Services.a",
+    "{tree}/build/baldur-a840/libBaldurA840.a",
     "{tree}/build/baldur-gop-display/libBaldurGopDisplay.a",
 )
 
@@ -139,6 +142,7 @@ M3_CFLAGS = (
     "-DXNU_BALDUR_SOURCE_STORAGE=1",
     "-DXNU_BALDUR_OWNER_AUTH_OPEN=1",
     "-DXNU_BALDUR_MACOS27_SERVICES=1",
+    "-DXNU_BALDUR_A840=1",
 )
 
 M3_KCONFIG = (
@@ -171,12 +175,15 @@ M3_PKG_DIRS = (
     "package/BaldurUfs",
     "package/BaldurSourceStorage",
     "package/BaldurMacos27Services",
+    "package/BaldurA840",
     "package/BaldurGopDisplay",
     "package/BaldurSoftMetal",
 )
 M3_PKG_FILES = (
     "scripts/build-baldur-source-storage.py",
     "scripts/build-baldur-macos27-services.py",
+    "scripts/build-baldur-a840.py",
+    "scripts/build-baldur-adreno-metal.py",
     "scripts/build-baldur-gop-display.py",
     "scripts/build-baldur-soft-metal.py",
     "scripts/legacy-display-26C5035r.json",
@@ -192,6 +199,7 @@ M3_STRONG_SYMBOLS = (
     ("package/BaldurSourceStorage", "native_owner_root_mount_device"),
     ("package/BaldurMacos27Services", "native_baldur_services_start"),
     ("package/BaldurMacos27Services", "native_exit_trace"),
+    ("package/BaldurA840", "native_baldur_a840_start"),
 )
 
 EARLY_CONSOLE_FALLBACK_SYMBOLS = (
@@ -208,6 +216,7 @@ RESIDUE_SCOPE = (
     "dts",
     "package/BaldurEarlyConsole",
     "package/BaldurUsbCdc",
+    "scripts/pack-m3-stage2-boot.py",
     "tools/baldur_bootargs.py",
     "tools/ci_audit.py",
     "tools/ci_m3_release.py",
@@ -218,6 +227,7 @@ RESIDUE_SCOPE = (
 WORKFLOW_SUBMODULES = (
     "kits/VerifiedRoot",
     "kits/XnuPrelink",
+    "kits/AdrenoPM4",
     "drivers/ArmDTPlatform",
     "drivers/ArmCpu",
     "drivers/DarwinBoot",
@@ -226,6 +236,8 @@ WORKFLOW_SUBMODULES = (
     "drivers/AppleKeyStoreState",
     "drivers/SoftwareAES",
     "drivers/GopFramebuffer",
+    "drivers/Adreno740",
+    "drivers/AdrenoMetal",
 )
 
 WORKFLOW_BALDUR_ARCHIVES = (
@@ -234,6 +246,7 @@ WORKFLOW_BALDUR_ARCHIVES = (
     "libBaldurUsbCdc.a",
     "libBaldurSourceStorage.a",
     "libBaldurMacos27Services.a",
+    "libBaldurA840.a",
     "libBaldurGopDisplay.a",
 )
 
@@ -477,7 +490,7 @@ def check_references(root: Path, skip_ds2: bool, skip_m3_pkgs: bool, errors: lis
                 archives = []
             if list(archives) != EXPECTED_ARCHIVES:
                 errors.append(
-                    "board.toml [kernel].archives is not the exact 11-entry M3 order: "
+                    "board.toml [kernel].archives is not the exact 12-entry M4 order: "
                     f"got {archives!r}"
                 )
             scripts = set()
@@ -665,7 +678,7 @@ def check_m3_packages(root: Path, skip_m3_pkgs: bool, errors: list[str]) -> None
         return
 
     for script in ("build-baldur-source-storage.py", "build-baldur-macos27-services.py",
-                   "build-baldur-gop-display.py"):
+                   "build-baldur-a840.py", "build-baldur-gop-display.py"):
         text = read_text(root / "scripts" / script)
         if "coalesce_weak_for_fixup_chains" not in text:
             errors.append(f"scripts/{script} does not call coalesce_weak_for_fixup_chains()")
@@ -713,7 +726,8 @@ def check_workflow_policy(root: Path, errors: list[str]) -> None:
                        "age -r", "actions/upload-artifact", "UNIXNU_LAB_PASSWORD",
                        "build_root_image", "kernel.macho.lzma.age", "kernel.macho.vroot.age",
                        "kernel.macho.trustcache.age", "kernel.macho.gpuaddon.age",
-                       "data.dbr.age", "baldur.adt", "build-baldur-soft-metal.py"):
+                       "data.dbr.age", "baldur.adt", "--gpu-backend", "bison", "glslang",
+                       "rustup", "baldur-gpu-userspace-v1"):
             if needle not in text:
                 errors.append(f"macos-m3-release.yml missing required policy text: {needle}")
         for mod in WORKFLOW_SUBMODULES:
@@ -725,9 +739,10 @@ def check_workflow_policy(root: Path, errors: list[str]) -> None:
     m3_script = root / "tools/ci_m3_release.py"
     if m3_script.is_file():
         text = m3_script.read_text(encoding="utf-8")
-        for needle in ("BALDUR_POLICY_DIR", "build-baldur-soft-metal.py", "make-macos-data-seed.py",
-                       "--skip-setup", "--auto-login", "NGPUADD2", "--build-root-image",
-                       "userdata-root.img", "baldur.adt"):
+        for needle in ("BALDUR_POLICY_DIR", "build-baldur-adreno-metal.py",
+                       "build-baldur-soft-metal.py", "--gpu-backend",
+                       "make-macos-data-seed.py", "--skip-setup", "--auto-login",
+                       "NGPUADD2", "--build-root-image", "userdata-root.img", "baldur.adt"):
             if needle not in text:
                 errors.append(f"tools/ci_m3_release.py missing M3 release step: {needle}")
         for absent in ("UNIXNU_GPU_FW_AGE_KEY", "mu_wide_platforms", "xiaomipad8pro"):

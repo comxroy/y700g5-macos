@@ -58,6 +58,7 @@ DESKTOP_FLAGS = (
     "fb-bgra=1",
     "gpu-metal=1",
     "gpu-addon=1",
+    "baldur-a840=2",
     "stderr-log=1",
     "vsync=60",
     "vsync-fixed=1",

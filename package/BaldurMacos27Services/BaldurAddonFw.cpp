@@ -86,17 +86,17 @@ bool locateAddon(const uint8_t **outPtr, uint64_t *outLen)
     return true;
 }
 
-}  // namespace
-
-extern "C" int baldur_addon_fw_load(const char *path, uint32_t expected_len,
-                                     const uint8_t expected_sha256[32],
-                                     uint8_t **out_data, uint32_t *out_len)
+int loadAddonEntry(const char *path, bool hasExpectedLen, uint32_t expectedLen,
+                   const uint8_t expectedSha256[32], uint8_t **outData, uint32_t *outLen)
 {
-    if (!path || !expected_len || expected_len > kMaxFwBytes || !expected_sha256 || !out_data || !out_len) {
+    if (!path || !outData || !outLen) {
         return -22;
     }
-    *out_data = nullptr;
-    *out_len = 0;
+    if (hasExpectedLen && (!expectedLen || expectedLen > kMaxFwBytes || !expectedSha256)) {
+        return -22;
+    }
+    *outData = nullptr;
+    *outLen = 0;
 
     const uint8_t *addon = nullptr;
     uint64_t addonBytes = 0;
@@ -153,13 +153,20 @@ extern "C" int baldur_addon_fw_load(const char *path, uint32_t expected_len,
         IOLog("BALDUR AddonFw: entry %s not found in GpuAddon\n", path);
         return -2;
     }
-    if (rawBytes != expected_len || !packedBytes || packedBytes > kMaxFwBytes) {
-        IOLog("BALDUR AddonFw: entry %s size mismatch (%llu != %u)\n",
-              path, (unsigned long long)rawBytes, expected_len);
+    if (hasExpectedLen) {
+        if (rawBytes != expectedLen || !packedBytes || packedBytes > kMaxFwBytes) {
+            IOLog("BALDUR AddonFw: entry %s size mismatch (%llu != %u)\n",
+                  path, (unsigned long long)rawBytes, expectedLen);
+            return -22;
+        }
+    } else if (!rawBytes || rawBytes > kMaxFwBytes || !packedBytes || packedBytes > kMaxFwBytes) {
+        IOLog("BALDUR AddonFw: entry %s invalid size (%llu)\n",
+              path, (unsigned long long)rawBytes);
         return -22;
     }
 
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(expected_len));
+    const uint32_t outSize = uint32_t(rawBytes);
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(outSize));
     if (!buf) {
         return -12;
     }
@@ -169,7 +176,7 @@ extern "C" int baldur_addon_fw_load(const char *path, uint32_t expected_len,
     s.next_in = const_cast<Bytef *>(packedPtr);
     s.avail_in = uInt(packedBytes);
     s.next_out = buf;
-    s.avail_out = uInt(expected_len);
+    s.avail_out = uInt(outSize);
     s.zalloc = zlibAlloc;
     s.zfree = zlibFree;
     s.opaque = nullptr;
@@ -177,32 +184,120 @@ extern "C" int baldur_addon_fw_load(const char *path, uint32_t expected_len,
     int zrc = inflateInit(&s);
     if (zrc == Z_OK) {
         zrc = inflate(&s, Z_FINISH);
-        const bool ok = (zrc == Z_STREAM_END && s.total_out == expected_len && s.avail_in == 0);
+        const bool ok = (zrc == Z_STREAM_END && s.total_out == outSize && s.avail_in == 0);
         inflateEnd(&s);
         if (!ok) {
-            IOFreeData(buf, expected_len);
+            IOFreeData(buf, outSize);
             IOLog("BALDUR AddonFw: inflate failed for %s (zrc=%d out=%lu)\n",
                   path, zrc, (unsigned long)s.total_out);
             return -5;
         }
     } else {
-        IOFreeData(buf, expected_len);
+        IOFreeData(buf, outSize);
         return -5;
     }
 
-    uint8_t digest[32];
-    SHA256_CTX ctx;
-    SHA256_Init(&ctx);
-    SHA256_Update(&ctx, buf, expected_len);
-    SHA256_Final(digest, &ctx);
-    if (memcmp(digest, expected_sha256, 32u) != 0) {
-        IOFreeData(buf, expected_len);
-        IOLog("BALDUR AddonFw: SHA-256 mismatch for %s\n", path);
-        return -1;
+    if (expectedSha256) {
+        uint8_t digest[32];
+        SHA256_CTX ctx;
+        SHA256_Init(&ctx);
+        SHA256_Update(&ctx, buf, outSize);
+        SHA256_Final(digest, &ctx);
+        if (memcmp(digest, expectedSha256, 32u) != 0) {
+            IOFreeData(buf, outSize);
+            IOLog("BALDUR AddonFw: SHA-256 mismatch for %s\n", path);
+            return -1;
+        }
     }
 
-    *out_data = buf;
-    *out_len = expected_len;
-    IOLog("BALDUR AddonFw: loaded %s (%u bytes, SHA-256 verified)\n", path, expected_len);
+    *outData = buf;
+    *outLen = outSize;
+    IOLog("BALDUR AddonFw: loaded %s (%u bytes%s)\n",
+          path, outSize, expectedSha256 ? ", SHA-256 verified" : "");
     return 0;
+}
+
+struct CachedA840Blob {
+    const char *fullPath;
+    const char *baseName;
+    uint8_t *data;
+    uint32_t len;
+};
+
+CachedA840Blob gA840Cache[4] = {
+    {"firmware/gen80200_gmu.bin", "gen80200_gmu.bin", nullptr, 0},
+    {"firmware/gen80200_sqe.fw", "gen80200_sqe.fw", nullptr, 0},
+    {"firmware/gen80200_aqe.fw", "gen80200_aqe.fw", nullptr, 0},
+    {"firmware/gen80200_zap.mbn", "gen80200_zap.mbn", nullptr, 0},
+};
+uint32_t gA840PrecacheStarted = 0;
+
+}  // namespace
+
+extern "C" int baldur_addon_fw_load(const char *path, uint32_t expected_len,
+                                     const uint8_t expected_sha256[32],
+                                     uint8_t **out_data, uint32_t *out_len)
+{
+    return loadAddonEntry(path, true, expected_len, expected_sha256, out_data, out_len);
+}
+
+extern "C" int baldur_addon_fw_load_any(const char *path, uint8_t **out_data, uint32_t *out_len)
+{
+    return loadAddonEntry(path, false, 0u, nullptr, out_data, out_len);
+}
+
+extern "C" unsigned baldur_addon_fw_precache_a840(void)
+{
+    if (__atomic_exchange_n(&gA840PrecacheStarted, 1u, __ATOMIC_ACQ_REL)) {
+        unsigned cached = 0;
+        for (const auto &slot : gA840Cache) {
+            if (__atomic_load_n(&slot.data, __ATOMIC_ACQUIRE) != nullptr) {
+                ++cached;
+            }
+        }
+        return cached;
+    }
+
+    unsigned count = 0;
+    for (auto &slot : gA840Cache) {
+        uint8_t *data = nullptr;
+        uint32_t len = 0;
+        if (baldur_addon_fw_load_any(slot.fullPath, &data, &len) == 0 && data && len) {
+            slot.len = len;
+            __atomic_store_n(&slot.data, data, __ATOMIC_RELEASE);
+            ++count;
+        }
+    }
+    IOLog("BALDUR AddonFw: precached %u/4 A840 blobs (gmu=%u sqe=%u aqe=%u zap=%u)\n",
+          count,
+          gA840Cache[0].len,
+          gA840Cache[1].len,
+          gA840Cache[2].len,
+          gA840Cache[3].len);
+    return count;
+}
+
+extern "C" int baldur_addon_fw_get_cached(const char *name, const uint8_t **out_data, uint32_t *out_len)
+{
+    if (out_data) {
+        *out_data = nullptr;
+    }
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (!name || !out_data || !out_len) {
+        return -22;
+    }
+    for (const auto &slot : gA840Cache) {
+        if (strcmp(name, slot.fullPath) == 0 || strcmp(name, slot.baseName) == 0) {
+            const uint8_t *data = __atomic_load_n(&slot.data, __ATOMIC_ACQUIRE);
+            if (data && slot.len > 0u) {
+                *out_data = data;
+                *out_len = slot.len;
+                return 0;
+            }
+            return -2;
+        }
+    }
+    return -2;
 }
