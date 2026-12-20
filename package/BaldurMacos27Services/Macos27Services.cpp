@@ -27,20 +27,32 @@ extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import
 extern "C" volatile uint32_t native_aes_kat_status;
 extern "C" volatile uint32_t native_aes_registered;
 extern "C" volatile uint32_t native_aes_interface_status;
+extern "C" volatile uint32_t baldur_soft_gpu_prop_reads;
+extern "C" volatile int native_gpu_addon_stage;
+extern "C" volatile int native_gpu_addon_status;
+extern "C" volatile int native_gpu_bundle_protected;
+extern "C" volatile int native_gpu_bundle_protect_error;
+extern "C" int baldur_usb_cdc_ready(void);
+extern "C" const char *baldur_usb_cdc_error(void);
 
 namespace {
 uint32_t gServicesStarted = 0;
 uint32_t gSoftGpuRegistered = 0;
+uint32_t gSoftGpuAttempts = 0;
+OSReturn gSoftGpuLastLoad = kOSReturnSuccess;
+uint32_t gSoftGpuLastSize = 0;
+const char *gSoftGpuLastStep = "uninit";
 const OSMetaClass *gAesParent = nullptr;
 const OSMetaClass *gAccelParent = nullptr;
 
-bool startSoftGpu(IOService *resources)
+bool startSoftGpu(IOService *resources, unsigned maxAttempts)
 {
     /* M3 has no Adreno hardware driver: the CPU Metal accelerator is the
      * default path.  baldur-soft-gpu=0 turns it off. */
     unsigned softGpuOn = 1;
     PE_parse_boot_argn("baldur-soft-gpu", &softGpuOn, sizeof(softGpuOn));
     if (!softGpuOn || !baldur_soft_gpu_meta_init || !native_soft_gpu_allocate || !resources) {
+        gSoftGpuLastStep = !softGpuOn ? "disabled" : "missing-hooks";
         return false;
     }
     if (__atomic_load_n(&gSoftGpuRegistered, __ATOMIC_ACQUIRE)) {
@@ -49,36 +61,50 @@ bool startSoftGpu(IOService *resources)
     const OSSymbol *accName = OSSymbol::withCString("IOAccelerator");
     const OSMetaClass *accMeta = accName ? OSMetaClass::getMetaClassWithName(accName) : nullptr;
     OSReturn gfxLoad = kOSReturnSuccess;
-    if (!accMeta) {
+    if (maxAttempts == 0) {
+        maxAttempts = 1;
+    }
+    for (unsigned attempt = 0; !accMeta && attempt < maxAttempts; ++attempt) {
+        gSoftGpuAttempts++;
         gfxLoad = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
         accMeta = accName ? OSMetaClass::getMetaClassWithName(accName) : nullptr;
+        if (!accMeta && attempt + 1 < maxAttempts) {
+            IOSleep(500);
+        }
     }
     if (accName) {
         accName->release();
     }
-    printf("BALDUR Services: IOAccelerator load=%x meta=%p size=0x%x\n",
-           gfxLoad, accMeta, accMeta ? accMeta->getClassSize() : 0u);
+    gSoftGpuLastLoad = gfxLoad;
+    gSoftGpuLastSize = accMeta ? accMeta->getClassSize() : 0u;
+    printf("BALDUR Services: IOAccelerator load=%x meta=%p size=0x%x (tries=%u)\n",
+           gfxLoad, accMeta, gSoftGpuLastSize, gSoftGpuAttempts);
     if (!accMeta) {
+        gSoftGpuLastStep = "no-ioaccel";
         return false;
     }
     gAccelParent = accMeta;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
+        gSoftGpuLastStep = "preModLoad";
         printf("BALDUR Services: NativeSoftGpu preModLoad failed\n");
         return false;
     }
     baldur_soft_gpu_meta_init();
     OSReturn postRc = OSMetaClass::postModLoad(handle);
     if (postRc != kOSReturnSuccess) {
+        gSoftGpuLastStep = "postModLoad";
         printf("BALDUR Services: NativeSoftGpu postModLoad failed %x\n", postRc);
         return false;
     }
     IOService *gpu = native_soft_gpu_allocate();
     if (!gpu) {
+        gSoftGpuLastStep = "alloc";
         printf("BALDUR Services: NativeSoftGpu alloc failed\n");
         return false;
     }
     if (!gpu->init()) {
+        gSoftGpuLastStep = "init";
         printf("BALDUR Services: NativeSoftGpu init failed\n");
         gpu->release();
         return false;
@@ -92,9 +118,11 @@ bool startSoftGpu(IOService *resources)
                        !gpu->start(resources) ? "start" : nullptr;
     printf("BALDUR Services: NativeSoftGpu %s\n", step ? step : "started");
     if (step) {
+        gSoftGpuLastStep = step;
         gpu->release();
         return false;
     }
+    gSoftGpuLastStep = "started";
     __atomic_store_n(&gSoftGpuRegistered, 1u, __ATOMIC_RELEASE);
     return true;
 }
@@ -103,19 +131,24 @@ void gopDisplayStartThread(void *)
 {
     /* Wait briefly for bsd_init / root mount / IOKit matching before probing IOSurfaceRoot. */
     IOSleep(3000);
-    if (!__atomic_load_n(&gSoftGpuRegistered, __ATOMIC_ACQUIRE)) {
-        OSDictionary *matching = IOService::serviceMatching("IOResources");
-        IOService *resources = matching ? IOService::waitForMatchingService(matching, 5000000000ULL) : nullptr;
-        if (matching) {
-            matching->release();
-        }
-        if (resources) {
-            startSoftGpu(resources);
-            resources->release();
-        }
+    OSDictionary *matching = IOService::serviceMatching("IOResources");
+    IOService *resources = matching ? IOService::waitForMatchingService(matching, 5000000000ULL) : nullptr;
+    if (matching) {
+        matching->release();
+    }
+    if (resources && !__atomic_load_n(&gSoftGpuRegistered, __ATOMIC_ACQUIRE)) {
+        (void)startSoftGpu(resources, 6);
     }
     if (native_baldur_gop_display_start) {
         native_baldur_gop_display_start();
+    }
+    /* Retry SoftGpu after GopDisplay (which waits for IOSurfaceRoot and loads
+     * IOGraphicsFamily via IODisplayConnect) so IOAccelerator is guaranteed live. */
+    if (resources && !__atomic_load_n(&gSoftGpuRegistered, __ATOMIC_ACQUIRE)) {
+        (void)startSoftGpu(resources, 40);
+    }
+    if (resources) {
+        resources->release();
     }
     IOExitThread();
 }
@@ -199,7 +232,7 @@ extern "C" void native_baldur_services_start(void)
         }
     }
 
-    (void)startSoftGpu(resources);
+    (void)startSoftGpu(resources, 1);
 
     if (baldur_ethernet_probe) {
         baldur_ethernet_probe();
@@ -224,8 +257,24 @@ extern "C" void native_exit_trace(int pid, const char *name, int status)
     if (!name) {
         return;
     }
-    if (status != 0 || strcmp(name, "WindowServer") == 0 ||
-        strcmp(name, "loginwindow") == 0 || strcmp(name, "launchd") == 0) {
+    const bool isGui = (strcmp(name, "WindowServer") == 0 || strcmp(name, "loginwindow") == 0);
+    if (status != 0 || isGui || strcmp(name, "launchd") == 0) {
         printf("BALDUR EXIT: pid=%d proc=%s status=0x%x\n", pid, name, (unsigned)status);
+    }
+    if (isGui) {
+        const char *uerr = baldur_usb_cdc_error();
+        printf("BALDUR DIAG: softgpu=%u(try=%u,rc=%x,sz=%x,step=%s) reads=%u addon=%d/%d prot=%d/%d usb=%d(%s)\n",
+               (unsigned)__atomic_load_n(&gSoftGpuRegistered, __ATOMIC_ACQUIRE),
+               (unsigned)gSoftGpuAttempts,
+               (unsigned)gSoftGpuLastLoad,
+               (unsigned)gSoftGpuLastSize,
+               gSoftGpuLastStep ? gSoftGpuLastStep : "?",
+               (unsigned)__atomic_load_n(&baldur_soft_gpu_prop_reads, __ATOMIC_RELAXED),
+               native_gpu_addon_stage,
+               native_gpu_addon_status,
+               native_gpu_bundle_protected,
+               native_gpu_bundle_protect_error,
+               baldur_usb_cdc_ready(),
+               uerr ? uerr : "ok");
     }
 }

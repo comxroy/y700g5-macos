@@ -12,6 +12,8 @@
 
 extern "C" void proc_selfname(char *, int);
 extern "C" const OSMetaClass *native_baldur_accel_parent(void);
+extern "C" volatile uint32_t baldur_soft_gpu_prop_reads;
+volatile uint32_t baldur_soft_gpu_prop_reads = 0;
 
 class NativeSoftAccelerator : public IOService {
     OSDeclareDefaultStructors(NativeSoftAccelerator)
@@ -55,8 +57,10 @@ bool NativeSoftAccelerator::start(IOService *provider)
     setProperty("IOMatchCategory", "NativeSoftAccelerator");
     setProperty("MetalPluginName", "NativeSoftMetal");
     setProperty("MetalPluginClassName", "NativeSoftMetalDevice");
+    setProperty("NativeSandboxGrantProcess",
+                "WindowServer,loginwindow,Dock,Finder,WallpaperAgent,ControlCenter,MenuBarAgent,SystemUIServer,talagentd");
     registerService();
-    IOLog("BALDUR NativeSoftGpu: registered software Metal accelerator (MetalPluginName=NativeSoftMetal, MetalPluginClassName=NativeSoftMetalDevice)\n");
+    printf("BALDUR NativeSoftGpu: registered software Metal accelerator (MetalPluginName=NativeSoftMetal, MetalPluginClassName=NativeSoftMetalDevice)\n");
     return true;
 }
 
@@ -79,11 +83,15 @@ static void notePropertyRead(const char *key)
     if (!key || (strcmp(key, "MetalPluginName") != 0 && strcmp(key, "MetalPluginClassName") != 0)) {
         return;
     }
+    __atomic_fetch_add(&baldur_soft_gpu_prop_reads, 1u, __ATOMIC_RELAXED);
+    char name[24] = {};
+    proc_selfname(name, sizeof(name));
     static uint32_t logged = 0;
-    if (__atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 24u) {
-        char name[24] = {};
-        proc_selfname(name, sizeof(name));
-        IOLog("BALDUR NativeSoftGpu: %s reads %s\n", name, key);
+    static uint32_t wsLogged = 0;
+    const bool isWs = (strcmp(name, "WindowServer") == 0);
+    if ((isWs && __atomic_fetch_add(&wsLogged, 1u, __ATOMIC_RELAXED) < 16u) ||
+        __atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 24u) {
+        printf("BALDUR NativeSoftGpu: %s reads %s\n", name, key);
     }
 }
 
