@@ -456,9 +456,17 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            display && display->getMetaClass()?display->getMetaClass()->getClassName():"none",\n'
          '            (int)abstractBase,(int)inited,(int)attached,(int)(edid!=nullptr));\n'),
         ('        IOReturn status=native_legacy_parent_set_power_state(this,ordinal,device);\n'
+         '        if(status==kIOReturnSuccess) {\n'
+         '            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(true);}\n'
+         '            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);}\n'
+         '        }\n'
          '        native_legacy_pm_observed(4,status,ordinal);return status;\n',
          '        IOReturn status=native_legacy_parent_set_power_state(this,ordinal,device);\n'
-         '        if(status==kIOReturnSuccess)native_legacy_power_transition(ordinal!=0);\n'
+         '        if(status==kIOReturnSuccess) {\n'
+         '            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}\n'
+         '            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);}\n'
+         '            native_legacy_power_transition(ordinal!=0);\n'
+         '        }\n'
          '        native_legacy_pm_observed(4,status,ordinal);return status;\n'),
         ('    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
          '        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;\n'
@@ -475,14 +483,14 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '    }\n'),
         ('    IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}\n',
          '    IOReturn setDisplayDevice(uint32_t device) override {native_legacy_mode_observed(2,device,0,kIOReturnSuccess);return kIOReturnSuccess;}\n'),
-        ('    IOReturn setGammaTable(void *) override {return kIOReturnSuccess;}\n',
-         '    IOReturn setGammaTable(void *) override {native_legacy_mode_observed(3,0,0,kIOReturnSuccess);return kIOReturnSuccess;}\n'),
+        ('    IOReturn setGammaTable(void *) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}\n',
+         '    IOReturn setGammaTable(void *) override {IOReturn r=legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;native_legacy_mode_observed(3,0,0,r);return r;}\n'),
         ('    IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}\n',
          '    IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;native_legacy_mode_observed(4,mode,0,kIOReturnSuccess);return kIOReturnSuccess;}\n'),
         ('    IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode)return kIOReturnBadArgument;*mode=colorRemapMode;return kIOReturnSuccess;}\n',
          '    IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode){native_legacy_mode_observed(5,0,0,kIOReturnBadArgument);return kIOReturnBadArgument;}*mode=colorRemapMode;native_legacy_mode_observed(5,*mode,0,kIOReturnSuccess);return kIOReturnSuccess;}\n'),
-        ('    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return kIOReturnSuccess;}\n',
-         '    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {native_legacy_mode_observed(6,0,0,kIOReturnSuccess);return kIOReturnSuccess;}\n'),
+        ('    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}\n',
+         '    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {IOReturn r=legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;native_legacy_mode_observed(6,0,0,r);return r;}\n'),
         ('    bool finfoSupportIOSharedQueue() override {return false;}\n',
          '    bool finfoSupportIOSharedQueue() {return false;}\n'),
     )
@@ -500,11 +508,17 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
          '        uint64_t sourceBaseOffset=native_legacy_surface_base_offset(surface);\n'
          '        uint64_t allocation=native_legacy_surface_allocation(surface);\n'),
-        ('        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||\n',
-         '        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||\n'
+        ('        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||\n'
+         '           !nativeScanoutFormat(format,planes) ||\n'
+         '           !native_legacy_rect_in_bounds(srcRect,surfW,surfH) ||\n'
+         '           !native_legacy_rect_in_bounds(dstRect,width,height) ||\n'
+         '           !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||\n',
+         '        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||\n'
+         '           !nativeScanoutFormat(format,planes) ||\n'
+         '           !native_legacy_rect_in_bounds(srcRect,surfW,surfH) ||\n'
+         '           !native_legacy_rect_in_bounds(dstRect,width,height) ||\n'
+         '           !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||\n'
          '           !baldur_gop_plane_span(sourceBaseOffset,sourceStride,height,memory->getLength(),nullptr,nullptr) ||\n'),
-        ('                const uint64_t offset=(uint64_t)(height/2)*sourceStride+(uint64_t)(width/2)*8;\n',
-         '                const uint64_t offset=(uint64_t)(height/2)*sourceStride+(uint64_t)(width/2)*8;\n'),
         ('                if(descriptor && offset+8<=descriptor->getLength() && descriptor->readBytes(offset,pixel,8)==8) {\n',
          '                if(descriptor && sourceBaseOffset<=descriptor->getLength() && offset+8<=descriptor->getLength()-sourceBaseOffset &&\n'
          '                   descriptor->readBytes(sourceBaseOffset+offset,pixel,8)==8) {\n'),
@@ -514,9 +528,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            if(slot>=0 && baldur_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova)) {\n'
          '                if(phase1) {\n'),
         ('                native_legacy_swap_stage(1);\n'
-         '                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;\n',
+         '                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();\n'
+         '                flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;\n',
          '                native_legacy_swap_stage(1);\n'
-         '                flip(planeIova,uint32_t(sourceStride));directBoot=false;\n'),
+         '                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();\n'
+         '                flip(planeIova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;\n'),
         ('        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
          '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
          '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
@@ -552,9 +568,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        const uint64_t rowBytes=uint64_t(args.width)*4;\n'
          '        for(uint32_t y=0;y<args.height && uint64_t(y+1)*args.dstRowBytes<=outLen;++y)\n'
          '            if(args.source->readBytes(uint64_t(y)*args.srcStride,out+uint64_t(y)*args.dstRowBytes,rowBytes)!=rowBytes)break;\n'),
-        ('                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),\n'
+        ('                       native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,\n'
+         '                           native_legacy_surface_stride(surface),\n'
          '                           native_legacy_surface_allocation(surface),memory->getLength())) {\n',
-         '                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),\n'
+         '                       native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,\n'
+         '                           native_legacy_surface_stride(surface),\n'
          '                           native_legacy_surface_allocation(surface),memory->getLength()) &&\n'
          '                       baldur_gop_plane_span(native_legacy_surface_base_offset(surface),\n'
          '                           native_legacy_surface_stride(surface),height,memory->getLength(),nullptr,nullptr)) {\n'),
@@ -812,34 +830,26 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);\n'
          '        printf("BALDUR GopDisplay: direct live mdp=%p pages=%p pipes=%u mask=%08x ctls=%u\\n",\n'
          '               (void *)mdp,(void *)directPages,tbDirectPipeCount,tbDirectFlushMask,tbDirectCtlCount);\n'),
-        ('        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n',
-         '        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
+        ('        if(!mdpMap || !directPages || !addedLatch) {\n',
+         '        if(!mdpMap || !directPages || !addedLatch) {\n'
          '            printf("BALDUR GopDisplay: direct setup failed mdp=%d pages=%d latch=%d fence=%d\\n",\n'
          '                   mdpMap?1:0,directPages?1:0,latchTimer?1:0,fenceTimer?1:0);\n'),
-        ('    void flip(uint32_t iova,uint32_t stride) {\n'
-         '        shownStride=stride;\n'
-         '        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}\n'
+        ('        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}\n'
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
          '        mdp[kCtlFlush/4]=0x3;\n'
-         '        __asm__ volatile("dsb sy" ::: "memory");\n'
-         '    }\n',
-         '    void flip(uint32_t iova,uint32_t stride) {\n'
-         '        shownStride=stride;\n'
+         '        __asm__ volatile("dsb sy" ::: "memory");\n',
          '        for(unsigned i=0;i<tbDirectPipeCount;++i) {\n'
          '            const TbDirectPipe &p=tbDirectPipes[i];\n'
          '            mdp[p.addrOff/4u]=iova+p.delta;\n'
-         '            mdp[p.strideOff/4u]=(mdp[p.strideOff/4u]&0xffff0000u)|(stride&0xffffu);\n'
+         '            mdp[p.strideOff/4u]=(mdp[p.strideOff/4u]&0xffff0000u)|(effStride&0xffffu);\n'
          '        }\n'
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
          '        for(unsigned c=0;c<tbDirectCtlCount;++c) mdp[tbDirectCtlFlush[c]/4u]=tbDirectFlushMask;\n'
-         '        __asm__ volatile("dsb sy" ::: "memory");\n'
-         '    }\n'),
+         '        __asm__ volatile("dsb sy" ::: "memory");\n'),
         ('        const uint32_t flush=mdp[kCtlFlush/4];\n'
-         '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);\n'
-         '        const bool pending=(flush&0x3)!=0, late=ns>=50000000ull;\n',
+         '        bool pending=(flush&0x3)!=0;\n',
          '        const uint32_t flush=mdp[tbDirectCtlFlush[0]/4u];\n'
-         '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);\n'
-         '        const bool pending=(flush&tbDirectFlushMask)!=0, late=ns>=50000000ull;\n'),
+         '        bool pending=(flush&tbDirectFlushMask)!=0;\n'),
         ('        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;\n',
          '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'),
     )
@@ -949,7 +959,37 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        }\n'
          '        const void *sourcePixels=(const void *)(sourceAddress+sourceOffset);\n'
          '        flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n'),
-        ('            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n',
+        ('        if(!nativeFull) {\n'
+         '            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
+         '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
+         '            const int blitted=native_legacy_blit_scaled(\n'
+         '                reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+         '                bootMapping->getLength(),video.v_rowBytes,width,height,\n'
+         '                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,\n'
+         '                srcRect,dstRect,half?1:0,half?halfTable():nullptr,0xff000000U);\n'
+         '            if(!blitted) {\n'
+         '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '            }\n'
+         '            __asm__ volatile("dsb sy" ::: "memory");\n'
+         '            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}\n'
+         '            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(half?9:8);obsPath(half?5:4);\n',
+         '        if(!nativeFull) {\n'
+         '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
+         '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
+         '            const int blitted=native_legacy_blit_scaled(\n'
+         '                reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+         '                bootMapping->getLength(),video.v_rowBytes,width,height,\n'
+         '                sourcePixels,sourceBytes,sourceStride,\n'
+         '                srcRect,dstRect,half?1:0,half?halfTable():nullptr,0xff000000U);\n'
+         '            if(!blitted) {\n'
+         '                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '            }\n'
+         '            __asm__ volatile("dsb sy" ::: "memory");\n'
+         '            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}\n'
+         '            shadowValid=false;transferred=true;countFormat(half?9:8);obsPath(half?5:4);\n'),
+        ('        if(half) {\n'
+         '            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n',
+         '        if(half) {\n'
          '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'),
         ('            if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,\n'
          '                sourcePixels,sourceBytes,sourceStride,width,height)) {\n'

@@ -1407,3 +1407,93 @@ extern "C" void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint
     (void)values;
     (void)count;
 }
+
+/* M3 weak defaults for optional Adreno/DPU hooks referenced via weak_import by
+ * upstream GopFramebuffer NativeLegacyDisplay.cpp. coalesce_weak_for_fixup_chains()
+ * promotes these to strong when no hardware GPU/DPU archive is linked (0 chained
+ * fixup imports) and defers to real drivers automatically in M4. */
+extern "C" __attribute__((weak)) void sheng_gpu_note_display_wait(void)
+{
+}
+
+extern "C" __attribute__((weak)) int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx)
+{
+    (void)cb;
+    (void)ctx;
+    return -1;
+}
+
+extern "C" __attribute__((weak)) void sheng_dpu_vblank_arm(bool enable)
+{
+    (void)enable;
+}
+
+extern "C" __attribute__((weak)) uint64_t sheng_dpu_vblank_last_abs(void)
+{
+    return 0;
+}
+
+extern "C" __attribute__((weak)) void sheng_display_standby_notify(bool off)
+{
+    (void)off;
+}
+
+extern "C" __attribute__((weak)) void sheng_display_standby_wait_awake(void)
+{
+}
+
+extern "C" __attribute__((weak)) bool native_adreno_both_rings_fences(
+    uint32_t *r0_sub, uint32_t *r0_hw, uint32_t *r1_sub, uint32_t *r1_hw)
+{
+    (void)r0_sub;
+    (void)r0_hw;
+    (void)r1_sub;
+    (void)r1_hw;
+    return false;
+}
+
+extern "C" __attribute__((weak)) bool native_adreno_ring_done_lockfree(
+    uint32_t ring_done[2], uint32_t *recovery_epoch)
+{
+    (void)ring_done;
+    (void)recovery_epoch;
+    return false;
+}
+
+extern "C" __attribute__((weak)) void native_adreno_scanout_released(void)
+{
+}
+
+extern "C" __attribute__((weak)) bool native_dpu_ubwc_ready(void)
+{
+    return false;
+}
+
+extern "C" __attribute__((weak)) void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical)
+{
+    (void)slot;
+    (void)physical;
+}
+
+extern "C" __attribute__((weak)) bool native_dpu_retain_ubwc_companion(
+    uint64_t anchor_pa, IOMemoryDescriptor **out_comp,
+    uint32_t *out_total_bytes, uint32_t *out_pixel_offset,
+    uint32_t *out_pixel_pitch, uint32_t *out_flag_pitch)
+{
+    (void)anchor_pa;
+    (void)out_comp;
+    (void)out_total_bytes;
+    (void)out_pixel_offset;
+    (void)out_pixel_pitch;
+    (void)out_flag_pitch;
+    return false;
+}
+
+extern "C" __attribute__((weak)) bool native_dpu_ubwc_companion_matches(
+    uint64_t anchor_pa, const IOMemoryDescriptor *comp_desc, bool cur_active)
+{
+    (void)anchor_pa;
+    (void)comp_desc;
+    (void)cur_active;
+    return false;
+}
