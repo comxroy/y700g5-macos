@@ -91,10 +91,10 @@ vol_up_gpio = 101
 # baldur-root-partition=<name>.  Stage 1 boot writes nothing to disk.
 [userdata]
 target_partition = "unixnu"
-first_lba = 5661480
+first_lba = 39216128
 last_lba = 123871226
 lba_bytes = 4096
-data_gib = 64
+data_gib = 128
 
 [payload]
 volume = "BALDUR"

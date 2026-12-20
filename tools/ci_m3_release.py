@@ -5,24 +5,23 @@
 Builds on a macOS 26 host (Xcode 26.6 + LLVM), from the pinned UniXNU checkout
 at .work/UniXNU:
   1. configure + fetch the macOS 27.3 IPSW windows: OS, SystemOS, App and the
-     StaticTrustCache / KernelCache components;
+     Static/System/App TrustCaches + KernelCache components;
   2. generate the owner RSA-3072 policy key and sign the OS / SystemOS / App
      verified-root policies (vroot hash tables);
   3. build and prelink the 4 KiB arm64e baldur kernel with BALDUR_POLICY_DIR,
      producing kernel.macho.lzma and the root-policies vroot bundle;
-  4. call scripts/build-baldur-soft-metal.py for the 4K-signed
-     NativeSoftMetal.bundle and pack kernel.macho.gpuaddon (NGPUADD2);
+  4. build apfs_boot_util + scripts/build-baldur-soft-metal.py (4K-signed
+     NativeSoftMetal.bundle) and pack kernel.macho.gpuaddon (NGPUADD2);
   5. build the writable APFS data.dbr seed with make-macos-data-seed.py
-     (--skip-setup --auto-login; password from UNIXNU_LAB_PASSWORD or the
-     default);
-  6. build the owner TrustCache bundle (owner CDHashes + Apple StaticTrustCache);
-  7. optionally build userdata-root.img (OS + SystemOS + App + *.vroot objects);
-  8. write the Mac17,11 Stage-2 ADT (baldur.adt).
+     (--skip-setup --auto-login) and stage NativeSoftMetal.bundle +
+     reduceTransparency managed prefs into data.dbr;
+  6. build the owner TrustCache bundle (owner CDHashes + Apple Static,
+     Cryptex1,SystemTrustCache, and Cryptex1,AppTrustCache);
+  7. optionally stream userdata-root.img (SHNGROOT v2: OS + SystemOS + App +
+     {OS,SystemOS,App}.vroot) directly from the verified raw windows;
+  8. write the Mac17,11 Stage-2 ADT (baldur.adt) with phandle -> AAPL,phandle.
 
-Only age-encrypted artifacts leave the runner: the workflow encrypts
-kernel.macho.lzma / kernel.macho.vroot / kernel.macho.trustcache /
-kernel.macho.gpuaddon / data.dbr to *.age (and the optional root image to
-1 GiB *.age chunks); no plaintext Apple binary is ever uploaded.
+Only age-encrypted artifacts leave the runner; no plaintext Apple binary is ever uploaded.
 """
 from __future__ import annotations
 
@@ -30,6 +29,7 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -49,6 +49,7 @@ LOCK = json.loads((ROOT / "upstream.lock.json").read_text())
 WORK_UX = ROOT / ".work/UniXNU"
 DATA_VOLUME_UUID = "B323F000-8850-4D27-9A01-26C5035F0001"
 LC_CODE_SIGNATURE = 0x1D
+MIB = 1 << 20
 
 
 def run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
@@ -143,11 +144,34 @@ def pad8(data: bytes) -> bytes:
     return data + bytes(-len(data) % 8)
 
 
-def build_gpu_addon(soft_metal_bundle: Path, out_path: Path) -> None:
-    """Pack GPUBundles/NativeSoftMetal.bundle into the NGPUADD2 container."""
+def build_apfs_boot_shim(work_dir: Path) -> Path:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    shim_src = WORK_UX / "scripts/macos-boot-shims/apfs_boot_util.c"
+    if not shim_src.is_file():
+        raise SystemExit(f"Missing upstream apfs_boot_util.c at {shim_src}")
+    out_exe = work_dir / "apfs_boot_util"
+    sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
+    run([
+        "xcrun", "--sdk", "macosx", "clang",
+        "-target", "arm64e-apple-macos27.0",
+        "-isysroot", sdk,
+        "-O2", "-Wall", "-Werror",
+        str(shim_src), "-o", str(out_exe),
+    ])
+    run([
+        "codesign", "--force", "--sign", "-", "--pagesize", "4096",
+        "--identifier", "org.unixnu.apfs_boot_util", str(out_exe),
+    ])
+    return out_exe
+
+
+def build_gpu_addon(soft_metal_bundle: Path, apfs_shim: Path, out_path: Path) -> None:
+    """Pack bootshim/apfs_boot_util + GPUBundles/NativeSoftMetal.bundle into NGPUADD2."""
     if not (soft_metal_bundle / "Contents/MacOS/NativeSoftMetal").is_file():
         raise SystemExit(f"NativeSoftMetal.bundle has no Contents/MacOS/NativeSoftMetal: {soft_metal_bundle}")
-    entries: list[tuple[str, int, bytes]] = []
+    entries: list[tuple[str, int, bytes]] = [
+        ("bootshim/apfs_boot_util", 0o755, apfs_shim.read_bytes()),
+    ]
     bundle_name = soft_metal_bundle.name
     for path in sorted(p for p in soft_metal_bundle.rglob("*") if p.is_file()):
         rel = path.relative_to(soft_metal_bundle).as_posix()
@@ -168,8 +192,179 @@ def build_gpu_addon(soft_metal_bundle: Path, out_path: Path) -> None:
     print(f"NGPUADD2 addon OK: {out_path} ({len(entries)} files, {len(blob)} bytes)")
 
 
+def find_data_volume_dev(whole_disk: str) -> str:
+    listing = plistlib.loads(subprocess.check_output(["diskutil", "apfs", "list", "-plist"]))
+    for container in listing.get("Containers", []):
+        stores = [s.get("DeviceIdentifier") for s in container.get("PhysicalStores", [])]
+        if whole_disk in stores or container.get("ContainerReference") == whole_disk:
+            vols = container.get("Volumes", [])
+            for vol in vols:
+                if vol.get("Name") == "Data":
+                    return vol["DeviceIdentifier"]
+            if vols:
+                return vols[0]["DeviceIdentifier"]
+    raise SystemExit(f"No APFS volume found on {whole_disk}")
+
+
+def stage_softmetal_into_seed(
+    seed_in: Path,
+    seed_out: Path,
+    soft_metal_bundle: Path,
+) -> None:
+    """Stage NativeSoftMetal.bundle + reduceTransparency managed prefs into DBRDISK1 data.dbr."""
+    sys.path.insert(0, str(WORK_UX / "drivers/DarwinBoot/Test"))
+    import packed_ramdisk  # type: ignore
+
+    logical, extents = packed_ramdisk.regions(seed_in.read_bytes())
+    with tempfile.TemporaryDirectory(prefix="baldur-seed-") as tmp_s:
+        tmp = Path(tmp_s)
+        raw = tmp / "seed.raw"
+        with raw.open("wb") as f:
+            f.truncate(logical)
+            for offset, data in extents:
+                f.seek(offset)
+                f.write(data)
+        attached = plistlib.loads(subprocess.check_output([
+            "hdiutil", "attach", "-imagekey", "diskimage-class=CRawDiskImage",
+            "-nomount", "-nobrowse", "-plist", str(raw),
+        ]))
+        disks = [e["dev-entry"] for e in attached["system-entities"]]
+        whole = min(disks, key=len).removeprefix("/dev/")
+        mnt = tmp / "mnt"
+        mnt.mkdir()
+        try:
+            vol = find_data_volume_dev(whole)
+            run(["sudo", "-n", "diskutil", "mount", "-mountPoint", str(mnt), vol])
+            run(["sudo", "-n", "diskutil", "enableOwnership", vol])
+            try:
+                gpu_bundles = mnt / "Library/GPUBundles"
+                dst_bundle = gpu_bundles / "NativeSoftMetal.bundle"
+                run(["sudo", "-n", "mkdir", "-p", str(gpu_bundles)])
+                run(["sudo", "-n", "rm", "-rf", str(dst_bundle)])
+                run(["sudo", "-n", "cp", "-R", str(soft_metal_bundle), str(dst_bundle)])
+                run(["sudo", "-n", "xattr", "-cr", str(dst_bundle)])
+                run(["sudo", "-n", "chown", "-R", "0:0", str(dst_bundle)])
+                run(["sudo", "-n", "chmod", "-R", "go-w,a+rX", str(dst_bundle)])
+                run(["sudo", "-n", "chmod", "755", str(dst_bundle / "Contents/MacOS/NativeSoftMetal")])
+
+                # Prevent Core Animation backdrop assert on software Metal.
+                rt_plist = tmp / "com.apple.universalaccess.plist"
+                rt_plist.write_bytes(plistlib.dumps({"reduceTransparency": True}, fmt=plistlib.FMT_XML))
+                for rel_dir in (
+                    "Library/Managed Preferences",
+                    "Library/Managed Preferences/admin",
+                    "Library/Preferences",
+                ):
+                    target_dir = mnt / rel_dir
+                    run(["sudo", "-n", "mkdir", "-p", str(target_dir)])
+                    dst_plist = target_dir / "com.apple.universalaccess.plist"
+                    run(["sudo", "-n", "cp", str(rt_plist), str(dst_plist)])
+                    run(["sudo", "-n", "xattr", "-c", str(dst_plist)])
+                    run(["sudo", "-n", "chown", "0:0", str(dst_plist)])
+                    run(["sudo", "-n", "chmod", "644", str(dst_plist)])
+            finally:
+                run(["sudo", "-n", "diskutil", "unmount", str(mnt)])
+        finally:
+            run(["hdiutil", "detach", "/dev/" + whole])
+
+        if seed_out.exists():
+            seed_out.unlink()
+        meta = packed_ramdisk.pack(raw, seed_out)
+        print(f"Staged NativeSoftMetal + reduceTransparency into data.dbr OK ({meta['encoded_bytes']} B packed)")
+
+
+def patch_adt_aapl_phandle(adt_bytes: bytes) -> tuple[bytes, int]:
+    """Rename interrupt-controller `phandle` -> `AAPL,phandle` for XNU IOKit."""
+    data = bytearray(adt_bytes)
+    changed = 0
+
+    def walk(off: int) -> int:
+        nonlocal changed
+        n_props, n_children = struct.unpack_from("<II", data, off)
+        off += 8
+        for _ in range(n_props):
+            name = bytes(data[off : off + 32]).split(b"\x00", 1)[0]
+            plen = struct.unpack_from("<I", data, off + 32)[0]
+            if name == b"phandle":
+                data[off : off + 32] = b"AAPL,phandle".ljust(32, b"\x00")
+                changed += 1
+            off += 36 + ((plen + 3) & ~3)
+        for _ in range(n_children):
+            off = walk(off)
+        return off
+
+    end = walk(0)
+    if end != len(data):
+        raise SystemExit(f"Malformed ADT: walked {end} != {len(data)}")
+    return bytes(data), changed
+
+
+def build_shngroot_v2(
+    out_img: Path,
+    raw_images: dict[str, Path],
+    objects: list[tuple[str, Path]],
+    capacity_bytes: int,
+) -> Path:
+    """Stream SHNGROOT v2 userdata-root.img directly from verified raw APFS windows + vroot tables."""
+    order = [name for name in ("OS", "SystemOS", "App") if name in raw_images]
+    layout: list[tuple[str, int, int, Path]] = []
+    cursor = MIB
+    for name in order:
+        p = raw_images[name]
+        size = p.stat().st_size
+        layout.append((name, cursor, size, p))
+        cursor += ((size + MIB - 1) // MIB) * MIB
+    obj_layout: list[tuple[str, int, int, Path]] = []
+    for name, p in objects:
+        size = p.stat().st_size
+        obj_layout.append((name, cursor, size, p))
+        cursor += ((size + MIB - 1) // MIB) * MIB
+    total = cursor
+    if total > capacity_bytes:
+        raise SystemExit(f"SHNGROOT image {total} B exceeds partition capacity {capacity_bytes} B")
+    print(f"Building SHNGROOT v2 {out_img} ({total / (1 << 30):.2f} GiB)...", flush=True)
+
+    win_entries: list[tuple[str, int, int, bytes]] = []
+    obj_entries: list[tuple[str, int, int, bytes]] = []
+    with out_img.open("wb") as target:
+        target.truncate(total)
+        for name, offset, size, src in layout:
+            h = hashlib.sha256()
+            target.seek(offset)
+            done = 0
+            with src.open("rb") as sf:
+                for chunk in iter(lambda: sf.read(8 * MIB), b""):
+                    h.update(chunk)
+                    target.write(chunk)
+                    done += len(chunk)
+            if done != size:
+                raise SystemExit(f"Short read from {src}: {done} != {size}")
+            win_entries.append((name, offset, size, h.digest()))
+            print(f"  window {name}: {size} B @ {offset:#x} sha256={h.hexdigest()[:16]}...", flush=True)
+            src.unlink(missing_ok=True)
+        for name, offset, size, src in obj_layout:
+            data = src.read_bytes()
+            if len(data) != size:
+                raise SystemExit(f"Short read from {src}: {len(data)} != {size}")
+            target.seek(offset)
+            target.write(data)
+            d = hashlib.sha256(data).digest()
+            obj_entries.append((name, offset, size, d))
+            print(f"  object {name}: {size} B @ {offset:#x} sha256={d.hex()[:16]}...", flush=True)
+        header = bytearray(4096)
+        header[0:8] = b"SHNGROOT"
+        struct.pack_into("<IIQ", header, 8, 2, len(win_entries) + len(obj_entries), total)
+        rows = [(e, 512, 1) for e in win_entries] + [(e, 4096, 3) for e in obj_entries]
+        for idx, ((name, offset, size, digest), block_sz, flags) in enumerate(rows):
+            struct.pack_into("<32sQQII32s40s", header, 24 + 128 * idx,
+                             name.encode("utf-8"), offset, size, block_sz, flags, digest, bytes(40))
+        header[4064:4096] = hashlib.sha256(bytes(header[:4064])).digest()
+        target.seek(0)
+        target.write(header)
+    return out_img
+
+
 def find_vroot_bundle(tree: Path) -> Path:
-    """The owner root-policy bundle built by scripts/build-baldur-source-storage.py."""
     candidates = [
         tree / "build/baldur-source-storage/root-policies.bin",
         tree / "build/baldur-source-storage/root_policies.bin",
@@ -200,7 +395,9 @@ def main() -> None:
     board = tomllib.loads((ROOT / "board.toml").read_text(encoding="utf-8"))
     os_profile = LOCK["os_profile"]
     defconfig = board["kernel"]["defconfig"]
-    data_gib = args.data_gib if args.data_gib is not None else int(board["userdata"]["data_gib"])
+    ud_spec = board["userdata"]
+    data_gib = args.data_gib if args.data_gib is not None else int(ud_spec["data_gib"])
+    part_capacity = (int(ud_spec["last_lba"]) - int(ud_spec["first_lba"]) + 1) * int(ud_spec.get("lba_bytes", 4096))
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     if not (WORK_UX / "unixnu").is_file():
@@ -293,7 +490,7 @@ def main() -> None:
     shutil.copyfile(vroot_bundle, vroot_out)
     print(f"vroot bundle: {vroot_bundle} -> {vroot_out} ({vroot_out.stat().st_size} B)")
 
-    # 4. NativeSoftMetal.bundle -> NGPUADD2 kernel.macho.gpuaddon.
+    # 4. apfs_boot_util + NativeSoftMetal.bundle -> NGPUADD2 kernel.macho.gpuaddon.
     softmetal_dir = out_dir / "softmetal"
     if softmetal_dir.exists():
         shutil.rmtree(softmetal_dir)
@@ -304,10 +501,11 @@ def main() -> None:
         if not cands:
             raise SystemExit(f"NativeSoftMetal.bundle not found under {softmetal_dir}")
         metal_bundle = cands[0]
+    apfs_shim = build_apfs_boot_shim(out_dir / "work")
     gpu_addon = out_dir / "kernel.macho.gpuaddon"
-    build_gpu_addon(metal_bundle, gpu_addon)
+    build_gpu_addon(metal_bundle, apfs_shim, gpu_addon)
 
-    # 5. Writable APFS data.dbr seed (admin auto-login + skip-setup).
+    # 5. Writable APFS data.dbr seed (admin auto-login + skip-setup + SoftMetal + reduceTransparency).
     data_dbr = out_dir / "data.dbr"
     cache_dbr = args.data_dbr_cache.resolve() if args.data_dbr_cache else None
     if data_dbr.exists():
@@ -328,16 +526,20 @@ def main() -> None:
             "--auto-login",
             "--volume-uuid", DATA_VOLUME_UUID,
         ], cwd=WORK_UX, input_bytes=account_json)
-        shutil.copyfile(raw_seed_dbr, data_dbr)
+        stage_softmetal_into_seed(raw_seed_dbr, data_dbr, metal_bundle)
+        raw_seed_dbr.unlink(missing_ok=True)
         if cache_dbr:
             cache_dbr.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(data_dbr, cache_dbr)
             print(f"Cached data.dbr seed to {cache_dbr}")
     print(f"data.dbr OK: {data_dbr} ({data_dbr.stat().st_size} B)")
 
-    # 6. Owner TrustCache bundle: owner CDHashes of the SoftMetal bundle plus Apple StaticTrustCache.
-    raw_tc = source.read("StaticTrustCache")
-    static_tc_module = im4p_payload(raw_tc) if raw_tc[:1] == b"\x30" else raw_tc
+    # 6. Owner TrustCache bundle: owner CDHashes + Apple Static/System/App TrustCaches.
+    apple_tc_modules: list[bytes] = []
+    for comp in ("StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"):
+        raw_tc = source.read(comp)
+        mod = im4p_payload(raw_tc) if raw_tc[:1] == b"\x30" else raw_tc
+        apple_tc_modules.append(mod)
     owner_hashes: list[bytes] = []
     for exe in sorted(p for p in metal_bundle.rglob("*")
                       if p.is_file() and (p.parent.name == "MacOS" or p.suffix == ".dylib")):
@@ -345,34 +547,31 @@ def main() -> None:
         if h is None:
             raise SystemExit(f"Expected a signed Mach-O at {exe}")
         owner_hashes.append(h)
+    shim_h = macho_cdhash(apfs_shim)
+    if shim_h is None:
+        raise SystemExit(f"Expected a signed Mach-O at {apfs_shim}")
+    owner_hashes.append(shim_h)
     trustcache_path = out_dir / "kernel.macho.trustcache"
-    build_trustcache_bundle(owner_hashes, [static_tc_module], trustcache_path)
+    build_trustcache_bundle(owner_hashes, apple_tc_modules, trustcache_path)
 
-    # 7. Optional userdata-root.img with the OS/SystemOS/App windows and *.vroot objects.
+    # 7. Optional userdata-root.img streamed directly from verified raw windows + *.vroot tables.
     root_img_out: Path | None = None
     if args.build_root_image:
-        obj_args: list[str] = []
+        vroot_objs: list[tuple[str, Path]] = []
         for wname in ("OS", "SystemOS", "App"):
             hashes = ctx.tree / f"build/verified-root-{wname}/hashes.bin"
             if not hashes.is_file():
                 raise SystemExit(f"Missing verified-root hash table: {hashes}")
-            obj_args += ["--object", f"{wname}.vroot={hashes}"]
-        run([
-            "./unixnu", "build", "userdata",
-            "-D", str(ROOT),
-            "--os", os_profile,
-            *obj_args,
-        ], cwd=WORK_UX)
-        src_root_img = ctx.work / "userdata/userdata-root.img"
-        if not src_root_img.is_file():
-            raise SystemExit(f"Expected userdata-root.img at {src_root_img}")
-        root_img_out = out_dir / "userdata-root.img"
-        shutil.move(str(src_root_img), str(root_img_out))
-        for rp in raw_images.values():
-            rp.unlink(missing_ok=True)
+            vroot_objs.append((f"{wname}.vroot", hashes))
+        root_img_out = build_shngroot_v2(
+            out_dir / "userdata-root.img",
+            raw_images,
+            vroot_objs,
+            part_capacity,
+        )
         print(f"Root image OK: {root_img_out} ({root_img_out.stat().st_size} bytes)")
 
-    # 8. Mac17,11 Stage-2 ADT (PackedRAMDisk + TrustCache + GpuAddon + RootPolicies).
+    # 8. Mac17,11 Stage-2 ADT (PackedRAMDisk + TrustCache + GpuAddon + RootPolicies + AAPL,phandle).
     dtb_path = out_dir / "baldur.dtb"
     run([
         "dtc", "-I", "dts", "-O", "dtb",
@@ -380,7 +579,7 @@ def main() -> None:
         "-o", str(dtb_path),
         str(ROOT / "dts/baldur.dts"),
     ])
-    adt_bytes = ux_dt.generate(
+    raw_adt = ux_dt.generate(
         dtb_path,
         ctx.board,
         unique_chip_id=chip_id,
@@ -389,9 +588,10 @@ def main() -> None:
         addon=True,
         root_policies=True,
     )
+    patched_adt, patched_n = patch_adt_aapl_phandle(raw_adt)
     adt_path = out_dir / "baldur.adt"
-    adt_path.write_bytes(adt_bytes)
-    print(f"Stage-2 ADT OK: {adt_path} ({len(adt_bytes)} bytes)")
+    adt_path.write_bytes(patched_adt)
+    print(f"Stage-2 ADT OK: {adt_path} ({len(patched_adt)} bytes, AAPL,phandle={patched_n})")
 
     manifest = {
         "os_profile": os_profile,

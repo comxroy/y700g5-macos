@@ -161,10 +161,10 @@ M3_KCONFIG = (
 
 EXPECTED_USERDATA = {
     "target_partition": "unixnu",
-    "first_lba": 5661480,
+    "first_lba": 39216128,
     "last_lba": 123871226,
     "lba_bytes": 4096,
-    "data_gib": 64,
+    "data_gib": 128,
 }
 
 M3_PKG_DIRS = (

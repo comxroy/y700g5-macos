@@ -10,14 +10,14 @@ on:
       data_gib:
         description: Writable APFS Data seed capacity in GiB
         type: string
-        default: '64'
+        default: '128'
       build_root_image:
         description: Also generate and encrypt userdata-root.img (OS + SystemOS + App + *.vroot, 1 GiB age chunks)
         type: boolean
         default: true
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: baldur-macos-m3-release
@@ -81,7 +81,7 @@ jobs:
 
       - name: Install host build tools
         run: |
-          brew install llvm lld mtools dtc unifdef age zstd
+          brew install llvm lld mtools dtc unifdef age zstd openssl@3 blacktop/tap/ipsw
           echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           {
             echo "CI_XCODE_VERSION=$(xcodebuild -version | tr '\n' ' ' | sed 's/  */ /g')"
@@ -170,24 +170,40 @@ jobs:
         id: package
         run: |
           set -euo pipefail
-          mkdir -p artifacts
-          age -r "$ARTIFACT_RECIPIENT" -o artifacts/kernel.macho.lzma.age out/release/kernel.macho.lzma
-          age -r "$ARTIFACT_RECIPIENT" -o artifacts/kernel.macho.vroot.age out/release/kernel.macho.vroot
-          age -r "$ARTIFACT_RECIPIENT" -o artifacts/kernel.macho.trustcache.age out/release/kernel.macho.trustcache
-          age -r "$ARTIFACT_RECIPIENT" -o artifacts/kernel.macho.gpuaddon.age out/release/kernel.macho.gpuaddon
-          age -r "$ARTIFACT_RECIPIENT" -o artifacts/data.dbr.age out/release/data.dbr
-          cp out/release/baldur.adt artifacts/baldur.adt
+          mkdir -p artifacts/boot artifacts/root
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/boot/kernel.macho.lzma.age out/release/kernel.macho.lzma
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/boot/kernel.macho.vroot.age out/release/kernel.macho.vroot
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/boot/kernel.macho.trustcache.age out/release/kernel.macho.trustcache
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/boot/kernel.macho.gpuaddon.age out/release/kernel.macho.gpuaddon
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/boot/data.dbr.age out/release/data.dbr
+          cp out/release/baldur.adt artifacts/boot/baldur.adt
+          cp out/release/release-manifest.json artifacts/boot/release-manifest.json
+          (cd artifacts/boot && shasum -a 256 * > SHA256SUMS)
           if [[ -f out/release/userdata-root.img ]]; then
             zstd -T0 -3 -c out/release/userdata-root.img \
               | age -r "$ARTIFACT_RECIPIENT" \
-              | split -b 1024m -a 3 - artifacts/userdata-root.img.zst.age.part-
+              | split -b 1024m -a 3 - artifacts/root/userdata-root.img.zst.age.part-
+            rm -f out/release/userdata-root.img
+            (cd artifacts/root && shasum -a 256 * > SHA256SUMS.root)
           fi
-          (cd artifacts && shasum -a 256 * > SHA256SUMS)
-          ls -lh artifacts/
+          ls -lh artifacts/boot/ artifacts/root/
 
-      - name: Upload Stage-2 encrypted artifacts
+      - name: Upload Stage-2 boot bundle artifact (~55 MiB)
         uses: actions/upload-artifact@v4
         with:
-          name: baldur-macos27-m3-stage2-${{ github.run_id }}
-          path: artifacts/
+          name: baldur-macos27-m3-boot-${{ github.run_id }}
+          path: artifacts/boot/
           retention-days: 14
+
+      - name: Publish encrypted Stage-2 release assets (includes 1 GiB root image chunks)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="m3-stage2-${{ github.run_id }}"
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --title "Baldur macOS 27.3 M3 Stage-2 (${{ github.run_id }})" \
+            --notes "Age-encrypted Stage-2 SoftMetal desktop artifacts for TB323FU (baldur). Zero plaintext Apple binaries." \
+            artifacts/boot/* artifacts/root/*
