@@ -201,9 +201,12 @@ SecEntry (
   // Enable Instruction Cache
   ArmEnableInstructionCache ();
 
-  // Invalidate Stack & UEFI FD D-Cache
+  // Invalidate Stack, UEFI FD, and relocated Phase-2 payload D-Cache
   InvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
   InvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdFdBaseAddress),     FixedPcdGet32 (PcdFdSize));
+  if (PayloadBase != 0 && PayloadSize != 0) {
+    InvalidateDataCacheRange ((VOID *)(UINTN)PayloadBase, (UINTN)PayloadSize);
+  }
 
   // Verify Exception Vector Table
   ASSERT (((UINTN)SecVectorTable & ARM_VECTOR_TABLE_ALIGNMENT) == 0);

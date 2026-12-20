@@ -1,0 +1,146 @@
+Subject: [PATCH] DarwinBoot: expand LZMA-compressed kernel before Mach-O parsing
+
+Compresses the ~140 MiB macOS 27.3 kernel fileset to ~24 MiB so TB323FU (baldur)
+boot_a.img fits cleanly inside the 96 MiB boot_a/boot_b limit. Plain Mach-O
+kernels are untouched.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -57,6 +57,114 @@ typedef struct {
+   UINT64  Used;
+ } LAYOUT;
+ 
++
++//
++// LZMA_ALONE header: one properties byte (0x5D), 4-byte dictionary size,
++// 8-byte uncompressed size. Transparently expands an LZMA-compressed macOS 27
++// kernel fileset (~140 MiB -> ~24 MiB) so boot_a.img fits the 96 MiB budget.
++// Linked with MdeModulePkg/Library/LzmaCustomDecompressLib via baldur.dsc.
++//
++RETURN_STATUS EFIAPI LzmaUefiDecompressGetInfo (
++  IN  CONST VOID  *Source,
++  IN  UINT32      SourceSize,
++  OUT UINT32      *DestinationSize,
++  OUT UINT32      *ScratchSize
++  );
++
++RETURN_STATUS EFIAPI LzmaUefiDecompress (
++  IN CONST VOID  *Source,
++  IN UINTN       SourceSize,
++  IN OUT VOID    *Destination,
++  IN OUT VOID    *Scratch
++  );
++
++STATIC
++BOOLEAN
++IsLzmaKernel (
++  IN CONST VOID  *Data,
++  IN UINTN       Size
++  )
++{
++  CONST UINT8  *Bytes;
++  UINT32       Dictionary;
++
++  if ((Data == NULL) || (Size < 21)) {
++    return FALSE;
++  }
++
++  Bytes = (CONST UINT8 *)Data;
++  if (Bytes[0] != 0x5D) {
++    return FALSE;
++  }
++
++  CopyMem (&Dictionary, Bytes + 1, sizeof (Dictionary));
++  if ((Dictionary < 0x8000) || (Dictionary > 0x40000000)) {
++    return FALSE;
++  }
++
++  return TRUE;
++}
++
++STATIC
++EFI_STATUS
++ExpandLzmaKernel (
++  IN  VOID   *Source,
++  IN  UINTN  SourceSize,
++  OUT VOID   **Image,
++  OUT UINTN  *ImageSize
++  )
++{
++  RETURN_STATUS  RStatus;
++  UINT32         DestinationSize;
++  UINT32         ScratchSize;
++  VOID           *Scratch;
++  VOID           *Destination;
++
++  *Image     = NULL;
++  *ImageSize = 0;
++
++  RStatus = LzmaUefiDecompressGetInfo (
++              Source,
++              (UINT32)SourceSize,
++              &DestinationSize,
++              &ScratchSize
++              );
++  if (RETURN_ERROR (RStatus)) {
++    return EFI_COMPROMISED_DATA;
++  }
++
++  if ((DestinationSize == 0) || (DestinationSize > KERNEL_LIMIT)) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++
++  Destination = AllocatePool (DestinationSize);
++  if (Destination == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  Scratch = NULL;
++  if (ScratchSize != 0) {
++    Scratch = AllocatePool (ScratchSize);
++    if (Scratch == NULL) {
++      FreePool (Destination);
++      return EFI_OUT_OF_RESOURCES;
++    }
++  }
++
++  RStatus = LzmaUefiDecompress (Source, SourceSize, Destination, Scratch);
++  if (Scratch != NULL) {
++    FreePool (Scratch);
++  }
++  if (RETURN_ERROR (RStatus)) {
++    FreePool (Destination);
++    return EFI_COMPROMISED_DATA;
++  }
++
++  *Image     = Destination;
++  *ImageSize = DestinationSize;
++  return EFI_SUCCESS;
++}
++
+ STATIC EFI_HANDLE  mImage;
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
+@@ -1071,6 +1179,20 @@ Boot (
+   if (EFI_ERROR (Status)) { return Status; }
+   Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
+   if (EFI_ERROR (Status)) { goto Fail; }
++  if (IsLzmaKernel (Image, ImageSize)) {
++    VOID   *Compressed     = Image;
++    UINTN  CompressedSize  = ImageSize;
++    Image = NULL;
++    Status = ExpandLzmaKernel (Compressed, CompressedSize, &Image, &ImageSize);
++    FreePool (Compressed);
++    if (EFI_ERROR (Status)) {
++      Print (L"DARWINBOOT: LZMA kernel expand failed: %r\n", Status);
++      Image = NULL;
++      goto Fail;
++    }
++    Print (L"DARWINBOOT: LZMA kernel %lu -> %lu bytes\n",
++           (UINT64)CompressedSize, (UINT64)ImageSize);
++  }
+   Status = ParseKernel (Image, ImageSize, &Kernel);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Length = StrSize (Request->KernelPath);

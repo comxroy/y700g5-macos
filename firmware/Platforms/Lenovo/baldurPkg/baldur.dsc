@@ -112,9 +112,13 @@
 !endif
 
   #
-  # UniXNU Boot Manager + RamDisk + DarwinBoot
+  # UniXNU Boot Manager + RamDisk + DarwinBoot (with LZMA kernel expansion)
   #
   UniXNUPkg/Application/UniXNU/UniXNU.inf
   UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
   UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
-  DarwinBootPkg/Driver/DarwinBoot.inf
+  DarwinBootPkg/Driver/DarwinBoot.inf {
+    <LibraryClasses>
+      ExtractGuidedSectionLib|MdePkg/Library/DxeExtractGuidedSectionLib/DxeExtractGuidedSectionLib.inf
+      NULL|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
+  }

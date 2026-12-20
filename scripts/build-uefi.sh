@@ -77,6 +77,14 @@ cp -a "$ROOT/firmware/Configs/baldur.toml" "$MU/Resources/Configs/baldur.toml"
 # Ensure UniXNU symlink exists inside Mu-Silicium (container mounts $ROOT at /work)
 ln -sfn /work/upstream/UniXNU "$MU/UniXNU"
 
+# Idempotently apply baldur DarwinBoot patches (LZMA kernel expansion)
+DARWINBOOT_C="$ROOT/upstream/UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c"
+if [ -f "$DARWINBOOT_C" ] && ! grep -q "ExpandLzmaKernel" "$DARWINBOOT_C"; then
+  echo "[*] Applying firmware/patches/darwinboot/0001-darwinboot-lzma-kernel.patch..."
+  patch -p1 -d "$ROOT/upstream/UniXNU/drivers/DarwinBoot" \
+    < "$ROOT/firmware/patches/darwinboot/0001-darwinboot-lzma-kernel.patch"
+fi
+
 read -r -d '' INNER <<'EOF' || true
 set -euo pipefail
 git config --global --add safe.directory '*'

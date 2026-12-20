@@ -3,21 +3,20 @@
  *
  * Standard relocatable ARM64 Linux kernel Image header (text_offset = 0,
  * flags = 0xa) matching stock TB323FU Android 16 boot_a. Preserves incoming x0
- * (live ABL FDT pointer) across an overlap-safe copy of the UEFI FD to FD_BASE.
+ * (live ABL FDT pointer) across overlap-safe copies before jumping to FD_BASE.
  *
  * Phase 1 (EMBEDDED_PAYLOAD_SIZE undefined):
  *   image_size = FD_SIZE + (_Payload - _Head)
- *   x0 = ABL FDT, x2 = 0, x3 = 0
+ *   Copies FD -> FD_BASE; sets x2 = 0, x3 = 0.
  *
  * Phase 2 (EMBEDDED_PAYLOAD_SIZE defined):
  *   image_size = FD_SIZE + EMBEDDED_PAYLOAD_SIZE + (_Payload - _Head)
- *   Only the FD (FD_SIZE bytes) is copied to FD_BASE; the payload stays in
- *   place in RAM, right after the FD.  x0 is left untouched (ABL FDT),
- *   x2 = x1 + FD_SIZE (payload physical base), x3 = EMBEDDED_PAYLOAD_SIZE.
- *
- * _Payload is 4 KiB aligned so that, for a page-aligned load address, the
- * payload (at _Payload + FD_SIZE) is always 4 KiB aligned as required by the
- * Phase 2 boot_a layout.
+ *   Copies FD -> FD_BASE (0xC6900000) AND relocates the embedded payload
+ *   (<= 92 MiB) into the dedicated 256 MiB reserved "Kernel" DDR region
+ *   (0xC7800000..0xD7800000, mapped Reserv WRITE_BACK_XN in MemoryMapLib.c).
+ *   Chooses 0xC7800000 or 0xCF800000 so the executing BootShim is never
+ *   overwritten, and orders the FD/payload copies to avoid any overlap.
+ *   Passes x0 = ABL FDT (untouched), x2 = relocated payload base, x3 = size.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
@@ -47,20 +46,87 @@ _Flags:
 
 _Start:
   /* Preserve x0 (live ABL FDT pointer) untouched throughout. */
-  mov   x4, x1          /* src = _Payload */
-  ldr   x5, =FD_BASE    /* dst = FD_BASE */
-  cmp   x4, x5
-  beq   _Entry
-  ldr   x6, =FD_SIZE    /* len = FD_SIZE (multiple of 16); payload is NOT copied */
+#ifdef EMBEDDED_PAYLOAD_SIZE
+  /* Pick payload destination inside Kernel (0xC7800000..0xD7800000, 256 MiB)
+     that cannot overlap the currently executing BootShim (_Head). */
+  adr   x8, _Head
+  ldr   x9, =0xC7800000
+  ldr   x10, =0xCF800000
+  cmp   x8, x9
+  b.lo  _DstReady
+  cmp   x8, x10
+  b.hs  _DstReady
+  mov   x9, x10
+_DstReady:
+  /* If src_fd (x1) < FD_BASE + FD_SIZE, src_payload could overlap FD_BASE,
+     so relocate payload first, then FD. Otherwise copy FD first, then payload. */
+  ldr   x10, =FD_BASE
+  ldr   x11, =FD_SIZE
+  add   x12, x10, x11
+  cmp   x1, x12
+  b.hs  _FdFirst
 
-  /* Check for forward overlap: src < dst < src + len -> copy backwards */
+  /* Payload first -> x9 */
+  add   x4, x1, x11
+  mov   x5, x9
+  ldr   x6, =EMBEDDED_PAYLOAD_SIZE
+  bl    _CopyRange
+
+  /* Then FD -> FD_BASE */
+  mov   x4, x1
+  ldr   x5, =FD_BASE
+  ldr   x6, =FD_SIZE
+  bl    _CopyRange
+  b     _Entry
+
+_FdFirst:
+  /* FD first -> FD_BASE */
+  mov   x4, x1
+  ldr   x5, =FD_BASE
+  ldr   x6, =FD_SIZE
+  bl    _CopyRange
+
+  /* Then payload -> x9 */
+  ldr   x11, =FD_SIZE
+  add   x4, x1, x11
+  mov   x5, x9
+  ldr   x6, =EMBEDDED_PAYLOAD_SIZE
+  bl    _CopyRange
+  b     _Entry
+#else
+  mov   x4, x1
+  ldr   x5, =FD_BASE
+  ldr   x6, =FD_SIZE
+  bl    _CopyRange
+#endif
+
+_Entry:
+  dsb   sy
+  isb
+  ldr   x5, =FD_BASE
+#ifdef EMBEDDED_PAYLOAD_SIZE
+  mov   x2, x9
+  ldr   x3, =EMBEDDED_PAYLOAD_SIZE
+#else
+  mov   x2, xzr         /* Phase 1: no embedded payload */
+  mov   x3, xzr
+#endif
+  br    x5
+
+/*
+ * Overlap-safe 16-byte copy: x4 = src, x5 = dst, x6 = len (multiple of 16).
+ * Preserves x0, x1, x8, x9, x10, x11, x12.
+ */
+_CopyRange:
+  cbz   x6, _CopyDone
   cmp   x4, x5
+  beq   _CopyDone
   b.hs  _CopyFwd
   add   x7, x4, x6
   cmp   x5, x7
   b.hs  _CopyFwd
 
-  /* Backward copy */
+  /* Forward overlap (src < dst < src + len): copy backwards */
   add   x4, x4, x6
   add   x5, x5, x6
 _CopyBwd:
@@ -68,29 +134,15 @@ _CopyBwd:
   stp   x2, x3, [x5, #-16]!
   subs  x6, x6, #16
   b.ne  _CopyBwd
-  ldr   x5, =FD_BASE
-  b     _Entry
+  ret
 
 _CopyFwd:
   ldp   x2, x3, [x4], #16
   stp   x2, x3, [x5], #16
   subs  x6, x6, #16
   b.ne  _CopyFwd
-  ldr   x5, =FD_BASE
-
-_Entry:
-  dsb   sy
-  isb
-#ifdef EMBEDDED_PAYLOAD_SIZE
-  /* x1 still points at the original image (== _Payload after relocation).
-     Payload sits directly behind the FD, stays where the loader put it. */
-  add   x2, x1, #FD_SIZE
-  ldr   x3, =EMBEDDED_PAYLOAD_SIZE
-#else
-  mov   x2, xzr         /* Phase 1: no embedded payload */
-  mov   x3, xzr
-#endif
-  br    x5
+_CopyDone:
+  ret
 
 _Dead:
   b     _Dead

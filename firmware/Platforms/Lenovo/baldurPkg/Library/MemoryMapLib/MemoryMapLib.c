@@ -43,6 +43,10 @@ gMemoryDescriptor[] = {
   {"XBL_Ramdump",        0xD7800000, 0x001C0000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   {"Global_SYNC",        0xD7A00000, 0x00200000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   {"Display_Reserved",   0xFC800000, 0x02B00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
+  // High contiguous 13 GiB DDR span (0x8c0000000..0xc00000000, verified identical
+  // on 16 GB TB323FU ZUXOS 2.0.12.088). Required by DarwinBoot to allocate the
+  // 8 GiB contiguous XNU owned_memory_size window without Qualcomm RamPartition.
+  {"High_RAM",           0x8C0000000ULL, 0x340000000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
 
   // Other Memory Regions
   {"IMEM_Cookie_Base",   0x14680000, 0x00001000, AddDev, MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},
