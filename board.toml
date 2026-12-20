@@ -1,0 +1,131 @@
+schema_version = 2
+
+[board]
+name = "baldur"
+soc = "SM8850P"
+soc_source = "sm8850"
+os_profile = "macos-27.3-26C5035r"
+kit = "baldur"
+model_id = "TB323FU"
+description = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P): clean-room macOS 27.3 bring-up"
+example = false
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
+
+[device_tree]
+source = "device:dts/baldur.dts"
+include_dirs = ["soc:dts"]
+
+[kernel]
+defconfig = "baldur_macos_defconfig"
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8850.config",
+  "os:configs/macos.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "device:patches/pre-os/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/core/series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-baldur-armcpu.py",
+  "build-libpthread-kernel.py",
+  "build-baldur-early-console.py",
+  "build-baldur-usb-cdc.py",
+]
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "baldur_macos_defconfig"
+
+[firmware]
+baseline = "mu_silicium"
+device = "baldur"
+config = "baldur"
+dsc = "Platforms/Lenovo/baldurPkg/baldur.dsc"
+fd = "Build/baldurPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+fd_base = "0xc6900000"
+fd_size = "0x00300000"
+boot_partition_max_bytes = 100663296
+
+[board.hardware]
+display = "1904x3040 CSOT dual-DSI LCD"
+timebase_hz = 19200000
+dram_base = "0x8c0000000"
+gic_distributor = "0x17000000"
+gic_redistributors = "0x17080000"
+gic_redistributor_stride = "0x40000"
+tlmm = "0xf100000"
+apps_smmu = "0x15000000"
+apps_smmu_size = "0x200000"
+ufs_host = "0x1d84000"
+ufs_phy = "0x1d80000"
+ufs_irq = 265
+ufs_smmu_base = "0x15000000"
+ufs_smmu_sid = "0x60"
+usb_dwc3 = "0x0a600000"
+usb_qscratch = "0x0a6f8800"
+usb_gcc_page = "0x139000"
+usb_irq = 133
+usb_smmu_sid = "0x40"
+framebuffer_base = "0xfc800000"
+framebuffer_aperture = "0x2b00000"
+framebuffer_width = 1904
+framebuffer_height = 3040
+framebuffer_stride = 7616
+framebuffer_format = "a8r8g8b8"
+vol_up_gpio = 101
+
+[payload]
+volume = "BALDUR"
+size_mib = 80
+title = "UniXNU"
+timeout = 60
+kernel_args = [
+  "debug=0x14e",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "use_contiguous_hint=0",
+  "smp=1",
+  "armcpu-self-ipi=1",
+  "timebase-hz=24000000",
+  "kern.maxvnodes=65536",
+  "window-auto=0",
+  "disable-watchdogd=1",
+  "no-lc=1",
+  "baldur-early-console=1",
+  "baldur-usb-cdc=1",
+]
+
+[payload.adt]
+# Mac17,11 / T6050 identity for macos-27.3-26C5035r.
+chip_id = "0x6050"
+# 8.00 GiB contiguous high RAM window inside the 13 GiB TB323FU DDR span.
+owned_memory_size = "0x200000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+loader_inputs = true
+packed_data_ramdisk = true
+persistent_data = true
+
+[adt.chosen.u32]
+# SM8850P has no Apple CTRR; omitting triggers ml_unsafe_kernel_text() assertion.
+kernel-ctrr-to-be-enabled = 0
+
+[adt.product.string]
+# Override Mac17,11 PROLED XDR Rec2020/P3A so WindowServer selects 8-bit BGRA for GOP scanout.
+artwork-display-gamut = "sRGB"
+ideal-screen-colorspace = "sRGB"
+product-name = "Lenovo Legion Tab Y700 Gen 5"
+product-soc-name = "Snapdragon 8 Elite Gen 5"
+
+[adt.product.u32]
+# TB323FU has no camera notch; clear inherited Mac17,11 cutout flag.
+partially-occluded-display = 0
+oled-display = 0

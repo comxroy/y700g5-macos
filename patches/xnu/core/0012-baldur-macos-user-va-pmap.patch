@@ -1,0 +1,160 @@
+Subject: [PATCH] baldur: enable 47-bit TTBR0 (T0SZ=17) with 38-bit TTBR1 on 4K arm64e macOS
+
+Adapted from limingerf/UniXNU-tb710fu (0011-tb710fu-macos-user-va-pmap.patch).
+Provides 4-level L0->L1->L2->L3 user VA (T0SZ=17, 47-bit user space covering
+0x00007FFFFE000000) while keeping 38-bit kernel L1 geometry (T1SZ=26) on native
+4 KiB arm64e macOS. Without this, 38-bit TTBR0 aliases >= 256 GiB user
+allocations (such as xzone malloc at 455..512 GiB) onto the nested DYLD shared
+region pmap at 0x180000000 and panics in pmap_enter_options_internal (pmap.c:6314).
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index e26b6e6b..94a5ac72 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -132,6 +132,10 @@ sart_bootstrap(void)
+ #define PMAP_L1_MAX_ENTRY (ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT)
+ #endif
+ #define PMAP_ROOT_ALLOC_SIZE ((PMAP_L1_MAX_ENTRY + 1) * sizeof(tt_entry_t))
++#if BALDUR_ARM64E_4K_USER_VA
++_Static_assert(((ARM_PTE_T0_REGION_MASK(TCR_EL1_4KB) >> ARM_4K_TT_L0_SHIFT) + 1) *
++    sizeof(tt_entry_t) == PMAP_ROOT_ALLOC_SIZE, "TTBR0 and TTBR1 root allocation units must agree");
++#endif
+ 
+ #ifndef __ARM64_PMAP_SUBPAGE_L1__
+ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
+@@ -313,6 +317,27 @@ const struct page_table_attr pmap_pt_attr_4k = {
+ 	.pta_va_valid_mask = ARM_PTE_T0_REGION_MASK(TCR_EL1_4KB),
+ };
+ 
++#if BALDUR_ARM64E_4K_USER_VA
++/* TTBR1 keeps the 38-bit L1 geometry built by start.s and arm_vm_init.c. */
++const struct page_table_attr baldur_kernel_pt_attr = {
++	.pta_level_info = pmap_table_level_info_4k,
++	.pta_root_level = PMAP_TT_L1_LEVEL,
++	.pta_commpage_level = PMAP_TT_L1_LEVEL,
++	.pta_max_level = PMAP_TT_L3_LEVEL,
++	.pta_ops = &native_pt_ops,
++	.ap_ro = ARM_PTE_AP(AP_RORO),
++	.ap_rw = ARM_PTE_AP(AP_RWRW),
++	.ap_rona = ARM_PTE_AP(AP_RONA),
++	.ap_rwna = ARM_PTE_AP(AP_RWNA),
++	.ap_xn = ARM_PTE_PNX | ARM_PTE_NX,
++	.ap_x = ARM_PTE_PNX,
++	.pta_page_size = 4096,
++	.pta_pagezero_size = 4096,
++	.pta_page_shift = 12,
++	.pta_va_valid_mask = ARM_PTE_T1_REGION_MASK(TCR_EL1_4KB),
++};
++#endif
++
+ const struct page_table_attr pmap_pt_attr_16k = {
+ 	.pta_level_info = pmap_table_level_info_16k,
+ 	.pta_root_level = PMAP_TT_L1_LEVEL,
+diff --git a/osfmk/arm/pmap/pmap_pt_geometry.h b/osfmk/arm/pmap/pmap_pt_geometry.h
+index fc64830e..8b39de38 100644
+--- a/osfmk/arm/pmap/pmap_pt_geometry.h
++++ b/osfmk/arm/pmap/pmap_pt_geometry.h
+@@ -166,6 +166,13 @@ extern const struct page_table_ops native_pt_ops;
+ #define pmap_get_pt_attr(pmap) ((pmap)->pmap_pt_attr)
+ #define pmap_get_pt_ops(pmap) ((pmap)->pmap_pt_attr->pta_ops)
+ 
++#elif BALDUR_ARM64E_4K_USER_VA
++
++extern const struct page_table_attr baldur_kernel_pt_attr;
++extern pmap_t const kernel_pmap;
++#define pmap_get_pt_attr(pmap) ((pmap) == kernel_pmap ? &baldur_kernel_pt_attr : native_pt_attr)
++#define pmap_get_pt_ops(pmap) (&native_pt_ops)
++
+ #else /* ARM_PARAMETERIZED_PMAP */
+ 
+ /* The page table attributes are fixed (to allow for const propagation) */
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 9ba4acb3..9e0dd35e 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -84,6 +84,10 @@ extern vm_offset_t physmap_vtop;
+  * the bootstrap page tables.
+  */
+ SECURITY_READ_ONLY_LATE(uint8_t) bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE] __attribute__((aligned(ARM_PGBYTES)));
++#if BALDUR_ARM64E_4K_USER_VA
++/* L0 root table for 47-bit 4 KiB TTBR0 bootstrap identity mapping (L0[0] -> V=P L1). */
++SECURITY_READ_ONLY_LATE(tt_entry_t) baldur_bootstrap_user_l0[TTE_PGENTRIES] __attribute__((aligned(ARM_PGBYTES)));
++#endif
+ 
+ /*
+  * Denotes the end of xnu.
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 51fdc9d3..b486d667 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -1089,7 +1089,13 @@
+  * the kernel.
+  */
+ #endif /* __ARM_KERNEL_PROTECT__ */
+-#ifdef __ARM_16K_PG__
++#if defined(__arm64e__) && !defined(__ARM_16K_PG__) && XNU_TARGET_OS_OSX
++/* Keep ARMv8.3 PAC bits (54..47) outside macOS 47-bit user pointers (0x00007FFFFE000000). */
++#define BALDUR_ARM64E_4K_USER_VA 1
++#endif
++#if BALDUR_ARM64E_4K_USER_VA
++#define T0SZ_BOOT 17ULL
++#elif defined(__ARM_16K_PG__)
+ #if __ARM64_PMAP_SUBPAGE_L1__
+ #define T0SZ_BOOT 25ULL
+ #else /* !__ARM64_PMAP_SUBPAGE_L1__ */
+@@ -1107,7 +1113,7 @@
+ #define T0SZ_EARLY_BOOT 17ULL
+ #endif /*__ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM */
+ 
+-#if HAS_ARM_INDEPENDENT_TNSZ
++#if HAS_ARM_INDEPENDENT_TNSZ || BALDUR_ARM64E_4K_USER_VA
+ #ifdef __ARM_16K_PG__
+ #if __ARM64_PMAP_KERN_SUBPAGE_L1__
+ #define T1SZ_BOOT 25ULL
+@@ -1115,7 +1121,7 @@
+ #define T1SZ_BOOT 17ULL
+ #endif /* !__ARM64_PMAP_KERN_SUBPAGE_L1__ */
+ #else /* __ARM_16K_PG__ */
+-#if __ARM64_PMAP_KERN_SUBPAGE_L1__
++#if __ARM64_PMAP_KERN_SUBPAGE_L1__ || (BALDUR_ARM64E_4K_USER_VA && __ARM64_PMAP_SUBPAGE_L1__)
+ #define T1SZ_BOOT 26ULL
+ #else /* __ARM64_PMAP_KERN_SUBPAGE_L1__ */
+ #define T1SZ_BOOT 25ULL
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 3b169405..9d0e7dc6 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -642,6 +642,19 @@ Lbootstrap_tables_exhausted:
+ 	// the early debugger rather than corrupting memory or forging a map.
+ 	b Lbootstrap_tables_exhausted
+ Lbootstrap_tables_ready:
++#if BALDUR_ARM64E_4K_USER_VA
++	/* Populate 47-bit 4 KiB L0 root: L0[0] points to V=P L1 table in x25 (MMU is off, adrp yields PA). */
++	adrp	x0, EXT(baldur_bootstrap_user_l0)@page
++	add		x0, x0, EXT(baldur_bootstrap_user_l0)@pageoff
++	mov		x1, x0
++	mov		x2, #(PGBYTES / 16)
++1:
++	stp		xzr, xzr, [x1], #16
++	subs	x2, x2, #1
++	b.ne	1b
++	orr		x1, x25, #(ARM_TTE_BOOT_TABLE)
++	str		x1, [x0]
++#endif
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
+@@ -686,7 +699,13 @@ common_start:
+ 	 * arm_vm_init.c.
+ 	 */
+ #endif
++#if BALDUR_ARM64E_4K_USER_VA
++	adrp	x0, EXT(baldur_bootstrap_user_l0)@page
++	add		x0, x0, EXT(baldur_bootstrap_user_l0)@pageoff
++	and		x0, x0, #(TTBR_BADDR_MASK)
++#else
+ 	and		x0, x25, #(TTBR_BADDR_MASK)
++#endif
+ 	mov		x19, lr
+ 	bl		EXT(set_mmu_ttb)
+ 	mov		lr, x19

@@ -1,0 +1,39 @@
+## @file
+#  BaldurButtonsDxe: pure open-source Volume Up / Volume Down / Power button
+#  SimpleTextInput(Ex) console driver for TB323FU (baldur, SM8850P).
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = BaldurButtonsDxe
+  FILE_GUID                      = 7C3E5A91-2F4B-4D8E-B1A6-9D5C0E7F2A83
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = BaldurButtonsDxeEntry
+
+[Sources]
+  BaldurButtonsDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  QcomPkg/QcomPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiSimpleTextInProtocolGuid        ## PRODUCES
+  gEfiSimpleTextInputExProtocolGuid   ## PRODUCES
+  gEfiDevicePathProtocolGuid          ## PRODUCES
+
+[Guids]
+  gQcomKeypadDeviceGuid               ## CONSUMES  (KeypadDevicePath vendor node)
+
+[Depex]
+  TRUE

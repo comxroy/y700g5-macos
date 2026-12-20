@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Qualcomm SM8850 / SM8850P (Kaanapali / Snapdragon 8 Elite Gen 5) minimal SoC
+// device tree for UniXNU ArmDTPlatform, ArmCpu, NativeUfs, and DWC3 early console.
+//
+// Every address and interrupt below is cross-checked against:
+//   upstream/tb323fu-linux/kernel/patches/0054-*.patch (TB323FU / baldur board DTS)
+//   upstream/UniXNU-pudding (dts/pudding.dts, porting.toml)
+//   upstream/Mu-Silicium KaanapaliPkg.dsc.inc + Resources/DTBs/infiniti.dts (canoe)
+//   docs/M2-CONTRACT.md section 1
+
+/ {
+	interrupt-parent = <&intc>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	cpus {
+		#address-cells = <2>;
+		#size-cells = <0>;
+		timebase-frequency = <19200000>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "qcom,oryon";
+			reg = <0x0 0x0>;
+			enable-method = "psci";
+			unixnu,cluster-type = "E";
+		};
+
+		cpu1: cpu@100 {
+			device_type = "cpu";
+			compatible = "qcom,oryon";
+			reg = <0x0 0x100>;
+			enable-method = "psci";
+			unixnu,cluster-type = "E";
+		};
+
+		cpu2: cpu@200 {
+			device_type = "cpu";
+			compatible = "qcom,oryon";
+			reg = <0x0 0x200>;
+			enable-method = "psci";
+			unixnu,cluster-type = "E";
+		};
+
+		cpu3: cpu@300 {
+			device_type = "cpu";
+			compatible = "qcom,oryon";
+			reg = <0x0 0x300>;
+			enable-method = "psci";
+			unixnu,cluster-type = "E";
+		};
+
+		cpu4: cpu@400 {
+			device_type = "cpu";
+			compatible = "qcom,oryon";
+			reg = <0x0 0x400>;
+			enable-method = "psci";
+			unixnu,cluster-type = "E";
+		};
+
+		cpu5: cpu@500 {
+			device_type = "cpu";
+			compatible = "qcom,oryon";
+			reg = <0x0 0x500>;
+			enable-method = "psci";
+			unixnu,cluster-type = "E";
+		};
+
+		cpu6: cpu@10000 {
+			device_type = "cpu";
+			compatible = "qcom,oryon";
+			reg = <0x0 0x10000>;
+			enable-method = "psci";
+			unixnu,cluster-type = "P";
+		};
+
+		cpu7: cpu@10100 {
+			device_type = "cpu";
+			compatible = "qcom,oryon";
+			reg = <0x0 0x10100>;
+			enable-method = "psci";
+			unixnu,cluster-type = "P";
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "smc";
+	};
+
+	intc: interrupt-controller@17000000 {
+		compatible = "arm,gic-v3";
+		reg = <0x0 0x17000000 0x0 0x10000>,
+		      <0x0 0x17080000 0x0 0x200000>;
+		interrupt-controller;
+		#interrupt-cells = <3>;
+		redistributor-stride = <0x0 0x40000>;
+		unixnu,adt-name = "intc";
+	};
+
+	gcc: clock-controller@100000 {
+		compatible = "qcom,sm8850-gcc";
+		reg = <0x0 0x00100000 0x0 0x001f4200>;
+		#clock-cells = <1>;
+		status = "disabled";
+	};
+
+	apps_smmu: iommu@15000000 {
+		compatible = "qcom,sm8850-smmu-500", "qcom,qsmmu-v500", "arm,mmu-500";
+		reg = <0x0 0x15000000 0x0 0x200000>;
+		unixnu,adt-name = "apps-smmu";
+		status = "okay";
+	};
+
+	usb_1: usb@a600000 {
+		compatible = "snps,dwc3";
+		reg = <0x0 0x0a600000 0x0 0x0000e000>;
+		interrupt-parent = <&intc>;
+		interrupts = <0 133 4>;
+		unixnu,adt-name = "usb-device";
+		status = "okay";
+	};
+
+	tlmm: pinctrl@f100000 {
+		compatible = "qcom,sm8850-tlmm";
+		reg = <0x0 0x0f100000 0x0 0x01000000>;
+		interrupts = <0 0xd0 4>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <2>;
+		status = "disabled";
+	};
+
+	ufs_mem_hc: ufs@1d84000 {
+		compatible = "qcom,sm8850-ufshc", "qcom,ufshc", "jedec,ufs-2.0";
+		reg = <0x0 0x01d84000 0x0 0x00003000>;
+		interrupt-parent = <&intc>;
+		interrupts = <0 265 4>;
+		dma-coherent;
+		unixnu,adt-name = "ufshc";
+		status = "disabled";
+	};
+
+	ufs_mem_phy: phy@1d80000 {
+		compatible = "qcom,sm8850-qmp-ufs-phy";
+		reg = <0x0 0x01d80000 0x0 0x00002000>;
+		unixnu,adt-name = "ufsphy";
+		status = "disabled";
+	};
+
+	spmi: spmi@c400000 {
+		compatible = "qcom,sm8850-spmi-pmic-arb";
+		reg = <0x0 0x0c400000 0x0 0x3000>,
+		      <0x0 0x0c900000 0x0 0x400000>,
+		      <0x0 0x0c4c0000 0x0 0x400000>,
+		      <0x0 0x0c403000 0x0 0x8000>;
+		reg-names = "core", "chnls", "obsrvr", "chnl_map";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		status = "disabled";
+	};
+};

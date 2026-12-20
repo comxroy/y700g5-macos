@@ -1,0 +1,6 @@
+schema_version = 2
+
+[soc]
+name = "sm8850"
+codename = "kaanapali"
+description = "Qualcomm Snapdragon 8 Elite Gen 5 (SM8850 / SM8850P) local SoC layer for TB323FU (baldur)"

@@ -1,0 +1,33 @@
+name: Baldur Offline Checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install dtc and PyYAML
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler
+          python3 -m pip install pyyaml
+      - name: Check Python syntax
+        run: python3 -m py_compile scripts/build-baldur-*.py tools/ci_*.py tools/baldur_bootargs.py
+      - name: Validate GitHub Actions workflow YAML
+        run: python3 -c 'import yaml, glob; [yaml.safe_load(open(f)) for f in glob.glob(".github/workflows/*.yml")]'
+      - name: Validate board.toml boot-args
+        run: python3 tools/baldur_bootargs.py --check
+      - name: Run clean-room, board.toml, boot-args, patch-series and DTS audit
+        run: python3 tools/ci_audit.py

@@ -1,0 +1,176 @@
+name: Baldur macOS 27.3 Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: native = compile/link XNU + the libBaldur*.a archives; prelink = also prelink the macOS 27.3 kernelcache + LZMA
+        type: choice
+        options: [native, prelink]
+        default: prelink
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baldur-macos-kernel
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - name: Check out y700g5-macos
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned UniXNU commit from upstream.lock.json
+        id: pins
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re
+          with open("upstream.lock.json", encoding="utf-8") as f:
+              lock = json.load(f)
+          entry = lock.get("unixnu") or {}
+          if not isinstance(entry, dict) or not entry.get("commit"):
+              raise SystemExit("upstream.lock.json must pin unixnu.commit")
+          repo = entry.get("repository") or "https://github.com/UniXNU/UniXNU.git"
+          repo = re.sub(r"^https?://github\.com/", "", repo).removesuffix(".git")
+          print("unixnu_repo=" + repo)
+          print("unixnu_commit=" + entry["commit"])
+          PY
+
+      - name: Check out pinned UniXNU/UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pins.outputs.unixnu_repo }}
+          ref: ${{ steps.pins.outputs.unixnu_commit }}
+          path: .work/UniXNU
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install host build tools
+        run: |
+          brew install llvm lld mtools dtc unifdef age
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          {
+            echo "CI_XCODE_VERSION=$(xcodebuild -version | tr '\n' ' ' | sed 's/  */ /g')"
+            echo "CI_MACOS_SDK=$(xcrun --sdk macosx --show-sdk-version)"
+            echo "CI_IPHONEOS_SDK=$(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "CI_HOST=$(sw_vers -productVersion)-$(uname -m)"
+          } >> "$GITHUB_ENV"
+
+      - name: Initialize UniXNU submodules
+        run: git -C .work/UniXNU submodule update --init --depth 1
+
+      - name: Compute content-addressed XNU cache keys
+        id: cache-key
+        run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
+
+      - name: Restore pinned feeds cache
+        id: restore-feeds
+        uses: actions/cache/restore@v4
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+
+      - name: Restore compiled XNU object cache
+        id: restore-xnu
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/build/xnu/ios-obj
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/xnu-work
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/fakeroot
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/sources
+            .work/UniXNU/out/baldur/*/baldur_macos/.ci-cache
+          key: ${{ steps.cache-key.outputs.xnu-key }}
+
+      - name: Adopt cached XNU objects and refresh device scripts
+        run: python3 tools/ci_cache.py adopt --key "${{ steps.cache-key.outputs.xnu-key }}"
+
+      - name: Build native arm64e kernel and libBaldur*.a archives
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBS: '4'
+        run: python3 tools/ci_kernel.py ${{ inputs.stage }}
+
+      - name: Record XNU cache state
+        run: python3 tools/ci_cache.py record --key "${{ steps.cache-key.outputs.xnu-key }}"
+
+      - name: Save XNU object cache
+        if: success() && steps.restore-xnu.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/build/xnu/ios-obj
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/xnu-work
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/fakeroot
+            .work/UniXNU/out/baldur/*/baldur_macos/tree/.cache/sources
+            .work/UniXNU/out/baldur/*/baldur_macos/.ci-cache
+          key: ${{ steps.cache-key.outputs.xnu-key }}
+
+      - name: Save feeds cache
+        if: success() && steps.restore-feeds.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+
+      - name: Prepare clean-room upload bundle (libBaldur*.a + prelink-report.json; encrypt the prelinked kernel only for a configured age recipient)
+        env:
+          ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/upload/archives
+          shopt -s nullglob
+          archives=(.work/UniXNU/out/baldur/*/baldur_macos/tree/build/baldur-*/libBaldur*.a)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "no libBaldur*.a archives found" >&2
+            exit 1
+          fi
+          cp "${archives[@]}" out/upload/archives/
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+
+          matches = sorted(Path(".work/UniXNU/out").rglob("kernel.macho.lzma"))
+          report = {}
+          if matches:
+              path = matches[0]
+              report["kernel_lzma_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+              report["kernel_lzma_bytes"] = path.stat().st_size
+          Path("out/upload/prelink-report.json").write_text(json.dumps(report, indent=2) + "\n")
+          print(json.dumps(report, indent=2))
+          PY
+          if [ -n "${ARTIFACT_RECIPIENT:-}" ]; then
+            if [[ "$ARTIFACT_RECIPIENT" =~ ^age1[0-9a-z]+$ ]]; then
+              k_lzma=$(find .work/UniXNU/out -name 'kernel.macho.lzma' | head -n 1)
+              if [ -n "$k_lzma" ] && [ -f "$k_lzma" ]; then
+                age -r "$ARTIFACT_RECIPIENT" -o out/upload/kernel.macho.lzma.age "$k_lzma"
+                echo "Encrypted kernel.macho.lzma -> kernel.macho.lzma.age"
+              fi
+            else
+              echo "UNIXNU_ARTIFACT_RECIPIENT is not an age1... recipient; refused to encrypt." >&2
+            fi
+          else
+            echo "UNIXNU_ARTIFACT_RECIPIENT not set: skipping Apple-derived kernel upload (clean-room policy)."
+          fi
+          find out/upload -type f | sort
+
+      - name: Upload open-source archives, prelink report and (optionally) encrypted kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: baldur-macos27-${{ inputs.stage }}-${{ github.run_id }}
+          path: out/upload/
+          retention-days: 14

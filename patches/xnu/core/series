@@ -1,0 +1,15 @@
+# Baldur (TB323FU / SM8850P) M2 XNU 12377.121.6 core patch series.
+# Applied last: after arch:patches/xnu/series, device:patches/pre-os/series and
+# os:patches/xnu/series.  Every entry is a unified diff for git apply -p1.
+0001-baldur-bootstrap-tables-16g.patch
+0002-baldur-oryon-mpidr-aff2.patch
+0003-baldur-oryon-wfi-and-ttbr-clean.patch
+0004-baldur-19m2-rtclock-microtime.patch
+0005-baldur-kernel-stack-alignment.patch
+0006-baldur-prelink-overlap-no-hint.patch
+0007-baldur-lockdown-mode-state-public.patch
+0008-baldur-macos-desiredvnodes.patch
+0009-baldur-early-console-and-usb-cdc.patch
+0010-baldur-scanout-writecombine.patch
+0011-baldur-zone-map-va.patch
+0012-baldur-macos-user-va-pmap.patch

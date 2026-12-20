@@ -1,0 +1,25 @@
+Subject: [PATCH] baldur: raise 4 KiB bootstrap table pool to 48 pages for 16 GiB RAM
+
+TB323FU (16 GiB RAM) maps a 13 GiB contiguous high DRAM window at 0x8c0000000.
+Raise BOOTSTRAP_TABLE_SIZE from 34 to 48 pages so start.s never exhausts the
+bootstrap L2 tables while mapping the V=P and KVA spans.
+
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 33b3e243..621dc461 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -116,10 +116,11 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-/* Native 4 KiB: two roots plus up to sixteen L2 pages per mapping (34 pages total,
+- * matching ARM_LARGE_MEMORY so optional 4K builds support >7 GiB RAM windows).
++/* Native 4 KiB: two roots plus up to twenty-three L2 pages per mapping (48 pages
++ * total). TB323FU (16 GiB) boots a 13 GiB high DRAM window at 0x8c0000000; the
++ * 34-page pool is too small once the V=P and KVA spans are both mapped.
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 48)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */

@@ -1,0 +1,83 @@
+# Verified hardware baseline for Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur)
+# Measured read-only via ADB on 2026-12-20 (M0/M1) and cross-checked with
+# upstream/tb323fu-linux (TB323FU SM8850P) + upstream/UniXNU-pudding (SM8850).
+# Values match docs/M2-CONTRACT.md section 1 and device/memory-map-baseline.txt.
+
+[device]
+model = "TB323FU"
+variant = "TB323FU_PRC"
+codename = "baldur"
+soc = "SM8850P"
+ram_gib = 16
+storage_gb = 512
+observed_android_build = "TB323FU_CN_OPEN_USER_Q00020.0_A16_ZUXOS_2.0.12.088_ST_260610"
+observed_slot = "_a"
+bootloader_unlocked = false
+verifiedbootstate = "green"
+hypervisor = "gunyah"
+
+[cpu]
+architecture = "arm64e"
+core_count = 8
+# Cluster 0 (6x Oryon E-role) + Cluster 1 (2x Oryon P-role, Aff2=1)
+mpidr_list = ["0x00000", "0x00100", "0x00200", "0x00300", "0x00400", "0x00500", "0x10000", "0x10100"]
+arch_timer_hz = 19200000
+scaled_macos_timebase_hz = 24000000
+psci_method = "smc"
+ipi_sgi = 1
+
+[gic]
+version = 3
+distributor_base = "0x17000000"
+distributor_size = "0x10000"
+redistributor_base = "0x17080000"
+redistributor_size = "0x200000"
+redistributor_stride = "0x40000"
+
+[memory]
+high_ddr_base = "0x8c0000000"
+high_ddr_end = "0xc00000000"
+high_ddr_size = "0x340000000"
+owned_memory_size = "0x200000000"
+
+[display]
+panel = "CSOT 8.8-inch 1904x3040 120Hz Dual-DSI LCD"
+framebuffer_base = "0xfc800000"
+framebuffer_aperture = "0x2b00000"
+width = 1904
+height = 3040
+stride = 7616
+pixel_format = "a8r8g8b8"
+
+[uefi]
+baseline = "Project-Silicium/Mu-Silicium"
+device_pkg = "Platforms/Lenovo/baldurPkg"
+fd_base = "0xc6900000"
+fd_size = "0x00300000"
+boot_partition_max_bytes = 100663296
+boot_header_version = 4
+ramdisk_ignored_by_abl = true
+
+[storage]
+ufs_host_base = "0x1d84000"
+ufs_host_size = "0x3000"
+ufs_phy_base = "0x1d80000"
+ufs_phy_size = "0x2000"
+ufs_irq_spi = 265
+ufs_smmu_base = "0x15000000"
+ufs_smmu_size = "0x200000"
+ufs_smmu_sid = "0x60"
+
+[usb]
+dwc3_base = "0x0a600000"
+dwc3_size = "0xe000"
+qscratch_base = "0x0a6f8800"
+gcc_page = "0x139000"
+smmu_sid = "0x40"
+irq_spi = 133
+es_irq_spi = 130
+
+[gpio]
+tlmm_base = "0xf100000"
+tlmm_size = "0x1000000"
+vol_up_gpio = 101

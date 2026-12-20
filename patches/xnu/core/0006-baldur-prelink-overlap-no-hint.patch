@@ -1,0 +1,23 @@
+Subject: [PATCH] baldur: keep overlapping native __TEXT inside __PRELINK_TEXT unhinted
+
+Avoids L3 contiguous-hint PTE mismatch assertions during PRELINKTEXT RNX finalization.
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 3f571165..9ba4acb3 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1764,7 +1764,13 @@ noAuxKC:
+ 	 *
+ 	 * TEXT segment contains mach headers and other non-executable data. This will become RONX later.
+ 	 */
+-	arm_vm_page_granular_RNX(segTEXTB, segSizeTEXT, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++	unsigned text_granule = ARM64_GRANULE_ALLOW_BLOCK;
++	if (segSizePRELINKTEXT == 0 || segSizeTEXT == 0 ||
++	    (segTEXTB >= segPRELINKTEXTB && segTEXTB - segPRELINKTEXTB >= segSizePRELINKTEXT) ||
++	    (segTEXTB < segPRELINKTEXTB && segPRELINKTEXTB - segTEXTB >= segSizeTEXT)) {
++		text_granule |= ARM64_GRANULE_ALLOW_HINT;
++	}
++	arm_vm_page_granular_RNX(segTEXTB, segSizeTEXT, text_granule);
+ 
+ 	/* Can DATACONST start out and stay RNX?
+ 	 * NO, stuff in this segment gets modified during startup (viz. mac_policy_init()/mac_policy_list)

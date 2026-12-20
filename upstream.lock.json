@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "os_profile": "macos-27.3-26C5035r",
+  "unixnu": {
+    "repository": "https://github.com/UniXNU/UniXNU.git",
+    "commit": "2d8ccca90233ae45f4e100ca7e97bdf668e2db4a"
+  },
+  "xnu": {
+    "version": "12377.121.6",
+    "commit": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
+  },
+  "ipsw": {
+    "product": "Mac17,11",
+    "version": "27.3",
+    "build": "26C5035r",
+    "kernelcache_sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
+  },
+  "uefi": {
+    "repository": "https://github.com/Project-Silicium/Mu-Silicium.git",
+    "commit": "08e225dcf92bf954fae48ac6eda3d2d572191d12",
+    "target_device": "baldur",
+    "dsc": "Platforms/Lenovo/baldurPkg/baldur.dsc",
+    "fd_base": "0xc6900000",
+    "fd_size": "0x00300000"
+  },
+  "hardware_references": [
+    "upstream/tb323fu-linux (TB323FU / baldur SM8850P board DTS, memory map)",
+    "upstream/UniXNU-pudding (SM8850 Oryon/GICv3/DWC3 references)",
+    "upstream/Mu-Silicium (KaanapaliPkg, Resources/DTBs/infiniti.dts)"
+  ]
+}

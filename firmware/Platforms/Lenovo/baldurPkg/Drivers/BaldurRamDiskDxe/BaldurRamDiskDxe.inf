@@ -1,0 +1,35 @@
+## @file
+#  BaldurRamDiskDxe: FV-embedded Phase-1 FAT16 menu ramdisk block device.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = BaldurRamDiskDxe
+  FILE_GUID                      = 4C7E9A12-3D8B-4F51-B2A4-9E1C7D0F53B8
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = BaldurRamDiskDxeEntry
+
+[Sources]
+  BaldurRamDiskDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  DxeServicesLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiBlockIoProtocolGuid        ## PRODUCES
+  gEfiDevicePathProtocolGuid     ## PRODUCES
+
+[Depex]
+  TRUE

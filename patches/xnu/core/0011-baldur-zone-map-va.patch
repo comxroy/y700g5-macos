@@ -1,0 +1,29 @@
+Subject: [PATCH] baldur: lower 4 KiB ZONE_MAP_VA_SIZE from 16 GiB to 8 GiB for the 13 GiB DRAM window
+
+On the 4 KiB 38-bit TTBR1 kernel layout (32 GiB KVA), 16 GiB ZONE_MAP_VA_SIZE
+underflows kmem_range_init() by ~2.74 GiB, and 12 GiB ZONE_MAP_VA_SIZE still
+underflows kmem_data_shared_range by ~541 MiB whenever UEFI places boot
+allocations below 0x8c0000000 (widening the physmap to 13.62 GiB / 3.57M pages).
+Setting ZONE_MAP_VA_SIZE to 8 GiB (matching ZONE_MAP_MAX = 8 GiB) frees ~4 GiB
+of kernel VA for kmem_ptr/data_private/data_shared without changing the zone
+wired-memory limit.
+
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index ed29110a..b1d9946d 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -174,8 +174,12 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+ #define ZONE_MAP_MAX            (8ULL << 30)
+ #if defined(__arm64__) && !defined(ARM_LARGE_MEMORY) && XNU_TARGET_OS_OSX
+ /* The small address layout also holds the compressor and shared I/O heaps.
+- * Keep their VA available without changing the zone wired-memory limit. */
+-#define ZONE_MAP_VA_SIZE        (16ULL << 30)
++ * Keep their VA available without changing the zone wired-memory limit.
++ * TB323FU boots a 13 GiB window on the 4 KiB 38-bit TTBR1 layout: 16 GiB
++ * underflows kmem_range_init() and 12 GiB still underflows
++ * kmem_data_shared_range when UEFI allocations widen the physmap, so use
++ * the 8 GiB ZONE_MAP_MAX value and leave the rest of the kernel VA free. */
++#define ZONE_MAP_VA_SIZE        (8ULL << 30)
+ #else
+ #define ZONE_MAP_VA_SIZE        (24ULL << 30)
+ #endif

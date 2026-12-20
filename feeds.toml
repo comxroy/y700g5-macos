@@ -1,0 +1,13 @@
+# Local SoC and device package feeds for UniXNU-baldur (TB323FU).
+# Upstream Apple OSS and EDK2 sources come from UniXNU/UniXNU feeds.toml and
+# profiles/os/macos-27.3-26C5035r/profile.toml.
+
+[[source]]
+name = "sm8850"
+kind = "soc"
+local = "soc/sm8850"
+
+[[source]]
+name = "baldur"
+kind = "package"
+local = "package"

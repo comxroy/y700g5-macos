@@ -1,0 +1,4 @@
+# Applied before os:patches/xnu/series: supplies the bsd_init.c block that
+# zzz-boot-progress.patch quotes as context. XNU_SHENG_PMGR is undefined on
+# baldur, so the block compiles to nothing (no ShengPlatformPower archive).
+baldur-platform-power-context.patch

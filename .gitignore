@@ -1,0 +1,23 @@
+# 严禁提交原厂固件镜像、9008 备份、Apple 二进制、个人设备标识与密钥
+dumps/
+firmware/vendor/
+out/
+build/
+upstream/
+tools/bin/
+*.img
+*.bin
+*.mbn
+*.elf
+*.fw
+*.ipsw
+*.dmg
+*.fd
+*.dtb
+*.key
+age.key
+local.toml
+unixnu.local.toml
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,36 @@
+## @file
+#  BaldurPayloadDxe: Phase-2 embedded payload (FAT32 or UNXNFAT1) block device.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = BaldurPayloadDxe
+  FILE_GUID                      = 0F5A2C7D-6B1E-4A93-8D2F-5C7E1B3A9D46
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = BaldurPayloadDxeEntry
+
+[Sources]
+  BaldurPayloadDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  HobLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiBlockIoProtocolGuid        ## PRODUCES
+  gEfiDevicePathProtocolGuid     ## PRODUCES
+
+[Depex]
+  TRUE

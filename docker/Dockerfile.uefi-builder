@@ -1,0 +1,28 @@
+FROM docker.m.daocloud.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN sed -i 's|http://archive.ubuntu.com|http://mirrors.tuna.tsinghua.edu.cn|g; s|http://security.ubuntu.com|http://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates curl git git-core \
+       build-essential make nasm acpica-tools device-tree-compiler \
+       clang llvm lld gcc-aarch64-linux-gnu uuid-dev \
+       mono-devel mtools p7zip-full \
+       python3 python3-pip python3-venv python3-git \
+       gettext locales \
+    && rm -rf /var/lib/apt/lists/* \
+    && locale-gen en_US.UTF-8 \
+    && pip3 install --break-system-packages -i https://pypi.tuna.tsinghua.edu.cn/simple \
+       "edk2-pytool-library~=0.23.18" \
+       "edk2-pytool-extensions~=0.31.4" \
+       "antlr4-python3-runtime==4.13.2" \
+       "regex" \
+       "pefile~=2024.8.26" \
+       "coloredlogs"
+
+ENV LANG=en_US.UTF-8 \
+    LC_ALL=en_US.UTF-8 \
+    CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
+
+WORKDIR /work

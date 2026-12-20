@@ -1,0 +1,45 @@
+Subject: [PATCH] baldur: map the ABL splash framebuffer (0xfc800000..0xff300000) as Write-Combine
+
+Prevents Device-nGnRnE CPU stalls when the early console or GopDisplay writes the
+1904x3040x4 frames (~23.2 MiB/frame) to the inherited splash framebuffer.
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 40725072..e26b6e6b 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1954,6 +1954,14 @@ pmap_construct_io_pte(pmap_paddr_t paddr, pt_entry_t tmplate)
+ }
+ #endif /* XNU_MONITOR */
+ 
++/* TB323FU ABL/UEFI splash framebuffer aperture (0xfc800000..0xff300000). */
++static inline bool
++baldur_scanout_pa(pmap_paddr_t pa)
++{
++	return pa >= 0xfc800000ULL && pa < 0xff300000ULL;
++}
++#define BALDUR_SCANOUT_MEM_ATTR (ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_SH(SH_OUTER_MEMORY))
++
+ vm_map_address_t
+ pmap_map_bd_with_options(
+ 	vm_map_address_t virt,
+@@ -2049,6 +2057,9 @@ pmap_map_bd_with_options(
+ 		pte = tmplate;
+ #endif
+ 
++		if (baldur_scanout_pa(paddr)) {
++			pte = (pte & ~(ARM_PTE_ATTRINDXMASK | ARM_PTE_SHMASK)) | BALDUR_SCANOUT_MEM_ATTR;
++		}
+ 		assert(!ARM_PTE_IS_COMPRESSED(*ptep, ptep));
+ 		write_pte_strong(ptep, pte);
+ 
+@@ -6068,6 +6079,10 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ {
+ 	pt_entry_t pte;
+ 
++	if (baldur_scanout_pa(pa)) {
++		return BALDUR_SCANOUT_MEM_ATTR | ARM_PTE_NX | ARM_PTE_PNX;
++	}
++
+ 	switch (wimg & (VM_WIMG_MASK)) {
+ 	case VM_WIMG_IO:
+ 		// Map DRAM addresses with VM_WIMG_IO as Device-GRE instead of

@@ -1,0 +1,27 @@
+# TB323FU / baldur (SM8850P) macOS 27.3 (26C5035r) arm64e 4 KiB kernel defconfig (M2).
+# M2 scope: 4 KiB XNU to the early GOP console, 8-core Oryon SMP and DWC3 USB CDC log.
+# Storage / GPU / Wi-Fi are M3/M4: do not enable their archives or macros here.
+# Source crypto matches upstream sheng/tb710fu macOS 27.3 builds: 'prelinked'
+# omits prng_random symbols still referenced by OSKext during startup.
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_ARM64_16K_PAGES=n
+# Mirror the arch:configs/common.config + soc:configs/sm8850.config winners explicitly.
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_NATIVE_ARCH_TIMER=y
+CONFIG_XNU_NATIVE_PAN=y
+
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/baldur-early-console/libBaldurEarlyConsole.a -Wl,-force_load,{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a"
+CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_BALDUR_EARLY_CONSOLE=1 -DXNU_BALDUR_USB_CDC=1"
+
+# M2 has no storage/GPU/WiFi port yet; keep the M3/M4 toggles off.
+CONFIG_XNU_NATIVE_UFS=n
+CONFIG_XNU_SOURCE_STORAGE=n
+CONFIG_XNU_NATIVE_ADRENO=n
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
+CONFIG_XNU_NATIVE_RAM_BLOCK=n
+CONFIG_XNU_VERIFIED_ROOT_PROBE=n

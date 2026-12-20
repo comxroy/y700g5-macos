@@ -1,0 +1,33 @@
+Subject: [PATCH] baldur: document SM8850P Oryon MPIDR Aff2 (0x10000/0x10100) in CPU lookup
+
+SM8850P Oryon prime cores (cpu6/cpu7) have MPIDR 0x10000/0x10100 (Aff2=1).
+The arch series' arm64-aff2-mpidr-and-16cpus.patch already widens the comparable
+mask to Aff2|Aff1|Aff0 for the BCM2837 4 KiB target; keep that mask and record the
+SM8850P topology next to it so a future rebase cannot silently drop AFF2.
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index e74db8ce..cf2871e1 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1473,6 +1473,9 @@ ml_get_boot_cluster_type(void)
+ int
+ ml_get_cpu_number(uint32_t phys_id)
+ {
++	/* SM8850P Oryon: six E-cores at Aff0 0x0..0x500 and two P-cores with
++	 * Aff2=1 (0x10000, 0x10100). AFF2 must stay in the comparable mask,
++	 * or the P-cores alias cpu0/cpu1. */
+ 	phys_id &= MPIDR_AFF2_MASK | MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
+ 
+ 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 7e8b3788..3b169405 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -152,6 +152,7 @@ LEXT(reset_vector)
+ #endif
+ 	ldr		x1, [x19, CPU_DATA_ENTRIES]			// Load start of data entries
+ #if defined(BCM2837)
++	/* SM8850P Oryon: preserve Aff2 (0x10000/0x10100 P-cores) in the physical id. */
+ 	and		x0, x15, #0xFFFFFF					// Generic ARMv8 targets may place core/cluster IDs in Aff0..Aff2
+ #endif
+ 	add		x3, x1, MAX_CPUS * 16				// end addr of data entries = start + (16 * MAX_CPUS)

@@ -1,0 +1,27 @@
+# Y700 Gen 5 (TB323FU_PRC) Read-Only Host Probe — 2026-12-20
+
+product.name: TB323FU_PRC
+product.model: TB323FU
+product.device: TB323FU
+build.display.id: TB323FU_CN_OPEN_USER_Q00020.0_A16_ZUXOS_2.0.12.088_ST_260610
+android.release: 16
+security_patch: 2026-06-05
+fingerprint: Lenovo/TB323FU_PRC/TB323FU:16/BQ2A.250831.001/ZUXOS_2.0.12.088_260610_PRC:user/release-keys
+zui.version: 18.0
+kernel: Linux 6.12.30-android16-5-g1750f757fabe-ab13938768-4k #1 SMP PREEMPT aarch64
+soc.model: SM8850P
+hardware: qcom
+board.platform: canoe
+flash.locked: 1
+verifiedbootstate: green
+vbmeta.device_state: locked
+vbmeta.avb_version: 1.3
+slot_suffix: _a
+hypervisor.version: gunyah
+hypervisor.protected_vm.supported: true
+MemTotal: 15606732 kB (16 GB)
+Storage: 512 GB UFS (/data 451G, used 76G, avail 375G; no microSD inserted)
+Display: 1904x3040 (splash_region 0x0fc800000..0x0ff300000, size 0x2b00000)
+Root: none
+Windows ADB path: C:\Users\<USER>\platform-tools\adb.exe
+Windows USB ID: USB\VID_17EF&PID_7FDE (WinUSB ADB Interface Class_FF&SubClass_42&Prot_01)

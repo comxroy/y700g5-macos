@@ -1,0 +1,18 @@
+Subject: [PATCH] baldur: avoid 19.2 MHz truncation in absolutetime_to_microtime
+
+SM8850P arch timer runs at 19.2 MHz; dividing by truncated rtclock_usec_divisor (19)
+causes microtime drift and APFS negative tx_flush errors.
+
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index aa9741a9..df129e5e 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -475,7 +475,7 @@ absolutetime_to_microtime(uint64_t       abstime,
+ 	*secs = t64 = abstime / rtclock_sec_divisor;
+ 	abstime -= (t64 * rtclock_sec_divisor);
+ 
+-	*microsecs = (uint32_t)(abstime / rtclock_usec_divisor);
++	*microsecs = (uint32_t)((abstime * USEC_PER_SEC) / rtclock_sec_divisor);
+ }
+ 
+ void
