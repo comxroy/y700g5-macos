@@ -7,8 +7,10 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IORegistryEntry.h>
+#include <kern/task.h>
 #include <libkern/c++/OSData.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -577,4 +579,48 @@ baldur_a840_io_free_data(void *ptr, uint32_t len)
 	if (ptr && len) {
 		IOFreeData(ptr, (vm_size_t)len);
 	}
+}
+
+extern "C" uint64_t
+baldur_a840_alloc_contig(uint64_t bytes, uint64_t *pa)
+{
+	if (!bytes || !pa) {
+		return 0;
+	}
+	const uint64_t allocBytes = (bytes + 4095ull) & ~4095ull;
+	/* Keep below XNU k27 vm_map_kernel_max_simple_mappable_size (2 GiB - 4 KiB) and within 36-bit SMMU OAS. */
+	if (allocBytes == 0 || allocBytes >= ((UINT64_C(2) << 30) - 4096ull)) {
+		return 0;
+	}
+	const uint64_t limit = UINT64_C(1) << 36;
+	IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task,
+	    static_cast<IOOptionBits>(kIODirectionInOut) |
+	        static_cast<IOOptionBits>(kIOMemoryMapperNone) |
+	        static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+	    static_cast<mach_vm_size_t>(allocBytes),
+	    (limit - 1ull) & ~UINT64_C(4095));
+	if (desc == nullptr) {
+		return 0;
+	}
+	if (desc->prepare() != kIOReturnSuccess) {
+		desc->release();
+		return 0;
+	}
+	IOByteCount segLen = 0, tailLen = 0;
+	const addr64_t first = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+	const addr64_t last = desc->getPhysicalSegment(static_cast<IOByteCount>(allocBytes - 4096ull),
+	    &tailLen, kIOMemoryMapperNone);
+	void *virt = desc->getBytesNoCopy();
+	if (!first || (first & 4095ull) || !virt || (reinterpret_cast<uintptr_t>(virt) & 4095ull) ||
+	    last != first + allocBytes - 4096ull || first >= limit || allocBytes > limit - first ||
+	    desc->getLength() != allocBytes) {
+		(void)desc->complete();
+		desc->release();
+		return 0;
+	}
+	bzero(virt, static_cast<size_t>(allocBytes));
+	/* Permanently wired for the lifetime of the kernel GPU driver (mirrors KMA_PERMANENT). */
+	*pa = static_cast<uint64_t>(first);
+	return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(virt));
 }

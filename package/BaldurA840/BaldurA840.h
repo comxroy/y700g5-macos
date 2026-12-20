@@ -50,6 +50,7 @@ int baldur_a840_bo_import(int client, const uint64_t *pages, uint32_t n, void *r
 /* Helpers implemented in BaldurA840Uc.cpp for BaldurA840Core.c */
 void baldur_a840_release_ref(void *ref);
 void baldur_a840_io_free_data(void *ptr, uint32_t len);
+uint64_t baldur_a840_alloc_contig(uint64_t bytes, uint64_t *pa);
 
 #ifdef __cplusplus
 /* IOKit UserClient / AGXAccelerator hooks across BaldurA840Uc.cpp, BaldurA840Accel.cpp, BaldurA840Start.cpp */

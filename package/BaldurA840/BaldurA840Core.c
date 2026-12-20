@@ -31,7 +31,6 @@ int baldur_addon_fw_get_cached(const char *name, const uint8_t **out_data, uint3
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern kern_return_t thread_terminate(thread_t);
 
 /* Serialized SM8850P TrustZone SIP SMC helper (with QCOM_SCM_INTERRUPTED + WAITQ_SLEEP handling). */
@@ -545,13 +544,11 @@ static struct smmu_ctx gmu_smmu, gpu_smmu;
 static vm_offset_t
 gpu_contig(uint64_t bytes, uint64_t *pa)
 {
-	vm_offset_t va = 0;
 	vm_size_t alloc_bytes = round_page((vm_size_t)bytes);
-	if (kmem_alloc_contig(kernel_map, &va, alloc_bytes, PAGE_MASK, 0, 0,
-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	vm_offset_t va = (vm_offset_t)baldur_a840_alloc_contig((uint64_t)alloc_bytes, pa);
+	if (!va) {
 		return 0;
 	}
-	*pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va));
 	clean_dcache64((addr64_t)*pa, (unsigned)alloc_bytes, TRUE);
 	return va;
 }
@@ -1600,7 +1597,7 @@ a840_mdt_loadable(const struct a840_elf32_phdr *ph)
 
 static int
 baldur_pas_load_auth_blob(const uint8_t *blob, uint64_t fsize, unsigned pas, uint64_t mem_pa,
-    uint64_t mem_size)
+    uint64_t win_size)
 {
 	uint32_t phoff = 0, phnum = 0;
 	memcpy(&phoff, blob + 28, 4);
@@ -1624,7 +1621,7 @@ baldur_pas_load_auth_blob(const uint8_t *blob, uint64_t fsize, unsigned pas, uin
 		min = MIN(min, (uint64_t)ph[i].p_paddr);
 		max = MAX(max, ((uint64_t)ph[i].p_paddr + ph[i].p_memsz + 0xfff) & ~0xfffull);
 	}
-	if (!hash || ph[0].p_type == 1u || min == ~0ull || max - min > mem_size) {
+	if (!hash || ph[0].p_type == 1u || min == ~0ull || max - min > win_size) {
 		return EINVAL;
 	}
 	uint32_t ehdr_size = ph[0].p_filesz, hash_size = ph[hash].p_filesz;
@@ -1642,7 +1639,7 @@ baldur_pas_load_auth_blob(const uint8_t *blob, uint64_t fsize, unsigned pas, uin
 	flush_dcache64((addr64_t)md_pa, (unsigned)round_page((vm_size_t)md_size), TRUE);
 	struct a840_scm_res r;
 	printf("[BALDUR-A840]: ZAP ELF bytes %llu, load bytes %#llx, reserved bytes %#llx\n",
-	    (unsigned long long)fsize, (unsigned long long)(max - min), (unsigned long long)mem_size);
+	    (unsigned long long)fsize, (unsigned long long)(max - min), (unsigned long long)win_size);
 	a840_scm_smc(A840_SCM_FN(2, 1), A840_SCM_ARGS(2) | (A840_SCM_RW << 6), pas, md_pa, 0, 0, &r);
 	printf("[BALDUR-A840]: ZAP PAS init_image a0=%#llx a1=%#llx\n",
 	    (unsigned long long)r.a0, (unsigned long long)r.a1);
@@ -1658,7 +1655,7 @@ baldur_pas_load_auth_blob(const uint8_t *blob, uint64_t fsize, unsigned pas, uin
 		}
 	}
 	vm_offset_t mem = ml_io_map_unmappable((vm_offset_t)mem_pa,
-	    (vm_size_t)((mem_size + 0xfff) & ~0xfffull), VM_WIMG_WCOMB);
+	    (vm_size_t)((win_size + 0xfff) & ~0xfffull), VM_WIMG_WCOMB);
 	if (!mem) {
 		return ENOMEM;
 	}
@@ -1669,7 +1666,7 @@ baldur_pas_load_auth_blob(const uint8_t *blob, uint64_t fsize, unsigned pas, uin
 			continue;
 		}
 		uint64_t off = (uint64_t)ph[i].p_paddr - reloc_base;
-		if ((int64_t)off < 0 || off + ph[i].p_memsz > mem_size || ph[i].p_filesz > ph[i].p_memsz ||
+		if ((int64_t)off < 0 || off + ph[i].p_memsz > win_size || ph[i].p_filesz > ph[i].p_memsz ||
 		    (uint64_t)ph[i].p_offset + ph[i].p_filesz > fsize) {
 			err = EINVAL;
 			break;
@@ -1682,7 +1679,7 @@ baldur_pas_load_auth_blob(const uint8_t *blob, uint64_t fsize, unsigned pas, uin
 		}
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
-	ml_io_unmap(mem, (vm_size_t)((mem_size + 0xfff) & ~0xfffull));
+	ml_io_unmap(mem, (vm_size_t)((win_size + 0xfff) & ~0xfffull));
 	if (err) {
 		return err;
 	}
@@ -1693,7 +1690,7 @@ baldur_pas_load_auth_blob(const uint8_t *blob, uint64_t fsize, unsigned pas, uin
 }
 
 static int
-baldur_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t mem_size)
+baldur_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t win_size)
 {
 	uint64_t fsize = 0;
 	uint8_t *blob = gpu_fw_file(file, &fsize);
@@ -1704,7 +1701,7 @@ baldur_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t m
 		gpu_zap_missing = true;
 		return ENOENT;
 	}
-	int rc = baldur_pas_load_auth_blob(blob, fsize, pas, mem_pa, mem_size);
+	int rc = baldur_pas_load_auth_blob(blob, fsize, pas, mem_pa, win_size);
 	kfree_data(blob, (vm_size_t)fsize);
 	return rc;
 }
