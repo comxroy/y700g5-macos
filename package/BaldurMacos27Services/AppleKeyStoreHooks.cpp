@@ -39,6 +39,24 @@ void native_aks_call(uint32_t selector, int32_t result)
     baldur_aks_last_rc = result;
 }
 
+int native_aks_per_user_not_found(void)
+{
+    return 1;
+}
+
+int native_aks_soft_screen_lock(void)
+{
+    return 1;
+}
+
+void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result)
+{
+    (void)selector;
+    (void)scalar_in_count;
+    (void)scalar_in0;
+    (void)result;
+}
+
 void native_aks_opened(void)
 {
     __atomic_fetch_add(&baldur_aks_opens, 1u, __ATOMIC_RELAXED);

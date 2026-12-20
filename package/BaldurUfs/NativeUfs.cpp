@@ -1845,6 +1845,17 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
   return ok;
 }
 
+struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+
+extern "C" int native_ufs_store_readv (const NativeUfsStoreRun *runs, uint32_t count)
+{
+  if (!runs || !count) return 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!native_ufs_store_read (runs[i].rel, runs[i].blocks, runs[i].dst)) return 0;
+  }
+  return 1;
+}
+
 static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
 {
   if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||
