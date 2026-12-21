@@ -649,13 +649,13 @@ def check_early_console_symbols(root: Path, errors: list[str]) -> None:
 
 
 def check_usb_cdc_m3(root: Path, errors: list[str]) -> None:
-    """M3: the DWC3 console maps the 2 MiB APPS SMMU window and claims a bypass."""
+    """M3/M4: the DWC3 console maps the 2 MiB APPS SMMU window and installs a Stage-1 domain."""
     text = read_text(root / "package/BaldurUsbCdc/baldur_usb_cdc.c") if (
         root / "package/BaldurUsbCdc/baldur_usb_cdc.c").is_file() else ""
     if text:
-        for needle in ("0x200000U", "smmu_claim", "free_slot", "BALDUR_SMMU_BYPASS_CBAR", "diag_log"):
+        for needle in ("0x200000U", "smmu_claim_s1", "free_slot", "BALDUR_SMMU_CBAR_S1", "BALDUR_USB_IOVA", "diag_log"):
             if needle not in text:
-                errors.append(f"BaldurUsbCdc is missing the M3 SMMU fix: {needle}")
+                errors.append(f"BaldurUsbCdc is missing the SMMU Stage-1 fix: {needle}")
         if "smmu_identity" in text:
             errors.append("BaldurUsbCdc still carries the M2 read-only smmu_identity gate")
 

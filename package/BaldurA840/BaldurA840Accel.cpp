@@ -94,7 +94,8 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
     const IOReturn status = baldur_a840_new_client(
         this, owningTask, securityID, type, properties, handler);
     static uint32_t logged = 0;
-    if (__atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 96u) {
+    if ((type & 0xffff0000u) != 0x41470000u &&
+        __atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 96u) {
         char name[24] = {};
         proc_selfname(name, sizeof(name));
         printf("BALDUR A840: %s open AGXAccelerator type=%#x -> %#x\n",

@@ -2718,9 +2718,19 @@ baldur_a840_close(int client)
 			n++;
 		}
 	}
+	const uint64_t c_sub = gpu_clients[client].submits;
+	const uint64_t c_alloc = gpu_clients[client].allocs;
+	const uint64_t c_imp = gpu_clients[client].imports;
+	const uint64_t c_map = gpu_clients[client].maps;
+	const uint32_t c_fence = gpu_clients[client].fence;
+	char cname[24];
+	memcpy(cname, gpu_clients[client].name, sizeof(cname));
+	cname[sizeof(cname) - 1] = '\0';
 	gpu_clients[client].used = false;
 	lck_mtx_unlock(&gpu_lock);
-	printf("[BALDUR-A840]: client %d closed, %u buffers freed\n", client, n);
+	printf("[BALDUR-A840]: client %d (%s) closed, %u bufs freed (sub=%llu alloc=%llu imp=%llu map=%llu f=%u/%u)\n",
+	    client, cname, n, (unsigned long long)c_sub, (unsigned long long)c_alloc,
+	    (unsigned long long)c_imp, (unsigned long long)c_map, c_fence, gpu_retired());
 }
 
 static unsigned gpu_bo_cursor;
@@ -3135,11 +3145,15 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		}
 		const bool reset = gpu_clients[client].reset || (ctxsw && last >= 0 && client != last);
 		last = client;
-		static uint32_t sub_trace;
+		static uint32_t sub_trace, ws_trace;
 		bool strace = false;
 		uint32_t sidx = 0;
-		if (gpu_seqno >= 4u && sub_trace < 12u) {
+		const bool is_ws = strcmp(gpu_clients[client].name, "WindowServer") == 0;
+		if (gpu_seqno >= 4u && (sub_trace < 8u || (is_ws && ws_trace < 8u))) {
 			sidx = sub_trace++;
+			if (is_ws) {
+				ws_trace++;
+			}
 			strace = true;
 			printf("[BALDUR-A840] SUB#%u pre: client=%d(%s) n=%u thr=%u rst=%d ib0=%llx+%u first=%08x\n",
 			    sidx, client, gpu_clients[client].name, n, thread, reset ? 1 : 0,

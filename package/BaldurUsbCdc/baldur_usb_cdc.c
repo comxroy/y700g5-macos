@@ -49,6 +49,7 @@
 #define BALDUR_USB_SMMU_BYTES      0x200000U
 #define BALDUR_USB_SID             0x40U
 #define BALDUR_USB_QSCRATCH_PHYS   0x0A6F8800ULL
+#define BALDUR_USB_IOVA            0x90000000ULL
 
 #define BALDUR_USB_RING_BYTES      (256u * 1024u)
 
@@ -63,15 +64,17 @@ static uint64_t freq;
 
 static uintptr_t gcc, regs, smmu, qs;
 static uint64_t dma_phys;
+static uint64_t pt_phys;
 static uint64_t ctx[DWC3_CONTEXT_BYTES / 8];
 static uint8_t dma_buf[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+static uint64_t usb_pt[3u * 512u] __attribute__((aligned(4096)));
 static const char *hw_err;
 static uint32_t trace_ev, trace_a, trace_b;
 static uint32_t diag_gcc_bcr, diag_gcc_gdscr, diag_smmu_cr0, diag_smmu_id0, diag_smmu_id1, diag_dwc3_id;
 static uint32_t smmu_slot = 0xffffffffu;
 static uint32_t smmu_bank = 0xffffffffu;
 static uint32_t smmu_pages;
-static uint32_t smmu_claim_state;   /* 1 claimed, 2 reused, 3 CLIENTPD bypass */
+static uint32_t smmu_claim_state;   /* 1 S1 new slot, 2 S1 rebound slot */
 
 static uint64_t
 ticks (void)
@@ -93,6 +96,31 @@ static void
 wr (uintptr_t b, uint32_t o, uint32_t v)
 {
   __asm__ volatile ("str %w0, [%1]\n\tdsb sy" :: "r" (v), "r" (b + o) : "memory");
+}
+
+static uint64_t
+rd64 (uintptr_t b, uint32_t o)
+{
+  uint64_t v = *(volatile uint64_t *)(b + o);
+  __asm__ volatile ("dmb oshld" ::: "memory");
+  return v;
+}
+
+static void
+wr64 (uintptr_t b, uint32_t o, uint64_t v)
+{
+  __asm__ volatile ("str %0, [%1]\n\tdsb sy" :: "r" (v), "r" (b + o) : "memory");
+}
+
+static void
+clean_range (const void *cpu, size_t bytes)
+{
+  uintptr_t p = (uintptr_t)cpu;
+  uintptr_t end = (p + bytes + 63u) & ~(uintptr_t)63u;
+  for (p &= ~(uintptr_t)63u; p < end; p += 64u) {
+    __asm__ volatile ("dc cvac, %0" :: "r" (p) : "memory");
+  }
+  __asm__ volatile ("dsb sy" ::: "memory");
 }
 
 static int
@@ -267,23 +295,25 @@ dev (void)
   return (struct dwc3 *)(void *)ctx;
 }
 
-/* ---- APPS SMMU (qsmmu-v500): claim a bypass context for USB SID 0x40 -----
+/* ---- APPS SMMU (qsmmu-v500): private Stage-1 AArch64 domain for SID 0x40 ---
  *
- * ABL hands off with SID 0x40 unmatched: no valid SMR covers it and the SMMU
- * is live (CLIENTPD=0).  Claim the first free SMR slot and a context bank no
- * other valid stream selects (UFS SID 0x60 and its bank stay untouched), then
- * leave the bank translating nothing: SCTLR.M=0, CBAR.TYPE=S1_TRANS_S2_BYPASS
- * (0x10000) with CBA2R.VA64=1, and the stream pointing at the bank with an
- * ordinary TYPE=TRANSLATE S2CR.  This firmware never reads a TYPE=BYPASS S2CR
- * back as bypass (it reads as FAULT), so the context-bank bypass is the path.
+ * On SM8850P (baldur), XNU static BSS sits at ~0x8c3xxxxxx (35 GiB) while the
+ * DWC3 controller DMA window is 32-bit (0x90000000..0xefffffff).  Install a
+ * private 3-page 4 KiB Stage-1 AArch64 page table mapping IOVA 0x90000000 ->
+ * dma_phys (8 pages = 32 KiB) on a free inactive APPS SMMU context bank,
+ * leaving bank 0 (GPI) and banks-1 (UFS) untouched.  Matches SM8850
+ * QcomUsbDmaDomain.c register programming (CBA2R=1, CBAR=0x1f300, TCR=0x803520,
+ * MAIR0=0xff, SCTLR=0x27).
  */
 
-#define BALDUR_SMMU_SMR(i)       (0x800u + 4u * (i))
-#define BALDUR_SMMU_S2CR(i)      (0xc00u + 4u * (i))
-#define BALDUR_SMMU_CBAR(i)      (0x1000u + 4u * (i))
-#define BALDUR_SMMU_CBA2R(i)     (0x1800u + 4u * (i))
-#define BALDUR_SMMU_SCTLR(p, i)  (((p) + (i)) * 4096u)
-#define BALDUR_SMMU_BYPASS_CBAR  0x10000u
+#define BALDUR_SMMU_SMR(i)          (0x800u + 4u * (i))
+#define BALDUR_SMMU_S2CR(i)         (0xc00u + 4u * (i))
+#define BALDUR_SMMU_LEAF_FLAGS      0x0060000000000f43ULL
+#define BALDUR_SMMU_SCTLR_S1        0x27u
+#define BALDUR_SMMU_CBAR_S1         0x1f300u
+#define BALDUR_SMMU_TCR_S1          0x803520u
+#define BALDUR_SMMU_TCR2_CRIT       0x38017u
+#define BALDUR_SMMU_FSR_FAULT       0xc00001feu
 
 static uint32_t
 smmu_addr_bits (uint32_t code)
@@ -293,45 +323,58 @@ smmu_addr_bits (uint32_t code)
 }
 
 static const char *
-smmu_claim (uint64_t dma, uint64_t bytes)
+smmu_claim_s1 (uint64_t dma, uint64_t bytes, uint64_t pt)
 {
   uint32_t cr0 = rd (smmu, 0), id0 = rd (smmu, 0x20), id1 = rd (smmu, 0x24), id2 = rd (smmu, 0x28);
   uint32_t streams = id0 & 255u, banks = id1 & 255u, stage2 = (id1 >> 16) & 255u;
-  uint32_t pages = 1u << (((id1 >> 28) & 7u) + 1u);
-  uint32_t i, shift, slot = 0xffffffffu, free_slot = 0xffffffffu, matches = 0u, match_mask = 0u;
-  uint32_t s2cr = 0u, mask, type, bank = 0xffffffffu;
-  uint32_t sctlr, cbar, cba2r;
+  uint32_t exids = (cr0 >> 3) & 1u;
+  uint32_t shift = (id1 & 0x80000000u) ? 16u : 12u;
+  uint32_t pages = 2u << ((id1 >> 28) & 7u);
+  uint32_t gr1 = 1u << shift;
+  uint32_t i, j, slot = 0xffffffffu, free_slot = 0xffffffffu, matches = 0u, match_mask = 0u;
+  uint32_t bank = 0xffffffffu, asid = 0u, ps, pa_bits, cb, tcr2_old;
   uint8_t used[128];
+  uint16_t used_asid[256];
 
-  if ((cr0 & 9u) != 0u || (id0 & 0x48000000u) != 0x48000000u || (id2 & 0x1000u) == 0u ||
-      (id1 & 0x80000000u) != 0u || streams == 0u || banks == 0u || banks > pages ||
-      stage2 > banks || pages * 8192u > BALDUR_USB_SMMU_BYTES) {
+  if ((cr0 & 1u) != 0u || (id0 & 0x48000000u) != 0x48000000u || (id2 & 0x1000u) == 0u ||
+      (exids && !(id0 & (1u << 8))) || streams == 0u || streams > 128u ||
+      banks == 0u || banks > 128u || stage2 >= banks ||
+      ((uint64_t)(pages + banks) << shift) > BALDUR_USB_SMMU_BYTES) {
     return "smmu-id";
   }
-  for (shift = 0u; shift <= 8u; shift += 4u) {
-    uint32_t bits = smmu_addr_bits ((id2 >> shift) & 15u);
-    if (bits == 0u || dma >= (1ULL << bits) || bytes > (1ULL << bits) - dma) {
-      return "smmu-width";
-    }
+  ps = (id2 & 15u) < ((id2 >> 4) & 15u) ? (id2 & 15u) : ((id2 >> 4) & 15u);
+  pa_bits = smmu_addr_bits (ps);
+  if (pa_bits == 0u || dma >= (1ULL << pa_bits) || bytes > (1ULL << pa_bits) - dma ||
+      pt >= (1ULL << pa_bits) || sizeof (usb_pt) > (1ULL << pa_bits) - pt) {
+    return "smmu-width";
   }
   smmu_pages = pages;
 
+  memset (used, 0, sizeof (used));
+  memset (used_asid, 0, sizeof (used_asid));
+
   for (i = 0u; i < streams; i++) {
     uint32_t v = rd (smmu, BALDUR_SMMU_SMR (i));
-    if ((v & 0x80000000u) == 0u) {
+    uint32_t c = rd (smmu, BALDUR_SMMU_S2CR (i));
+    uint32_t valid = exids ? ((c >> 10) & 1u) : ((v >> 31) & 1u);
+    uint32_t mask, sid;
+    if (!valid) {
       if (free_slot == 0xffffffffu) {
         free_slot = i;
       }
       continue;
     }
-    mask = (v >> 16) & 0x7fffu;
-    if ((((v ^ BALDUR_USB_SID) & 0xffffu) & ~mask) != 0u) {
+    if ((c & 0xffu) < banks) {
+      used[c & 0xffu] = 1u;
+    }
+    mask = (v >> 16) & (exids ? 0xffffu : 0x7fffu);
+    sid = v & (exids ? 0xffffu : 0x7fffu);
+    if ((BALDUR_USB_SID & ~mask) != (sid & ~mask)) {
       continue;
     }
     matches++;
     slot = i;
     match_mask = mask;
-    s2cr = rd (smmu, BALDUR_SMMU_S2CR (i));
   }
   if (matches > 1u) {
     return "smmu-multi";
@@ -344,71 +387,97 @@ smmu_claim (uint64_t dma, uint64_t bytes)
       return "smmu-noslot";
     }
     slot = free_slot;
-    s2cr = 0u;
-  }
-  type = (s2cr >> 16) & 3u;
-  if (matches == 1u && type == 1u) {
-    smmu_slot = slot;               /* a real TYPE=BYPASS S2CR: already done */
-    smmu_claim_state = 2u;
-    return NULL;
-  }
-  if (matches == 1u && type != 0u) {
-    return "smmu-type";
   }
 
-  /* Banks referenced by another valid stream are off limits. */
-  memset (used, 0, sizeof (used));
-  for (i = 0u; i < streams; i++) {
-    uint32_t v, c;
-    if (i == slot) {
+  for (i = 0u; i < banks; i++) {
+    uint32_t cbar;
+    if (!used[i]) {
       continue;
     }
-    v = rd (smmu, BALDUR_SMMU_SMR (i));
-    if ((v & 0x80000000u) == 0u) {
+    cbar = rd (smmu, gr1 + 4u * i);
+    if (((cbar >> 16) & 3u) == 3u && ((cbar >> 8) & 0xffu) < banks) {
+      used[(cbar >> 8) & 0xffu] = 1u;
+    }
+    if (((cbar >> 16) & 3u) == 0u) {
       continue;
     }
-    c = rd (smmu, BALDUR_SMMU_S2CR (i));
-    if (((c >> 16) & 3u) == 0u && (c & 0xffu) < banks) {
-      used[c & 0xffu] = 1u;
-    }
+    cb = (pages + i) << shift;
+    used_asid[2u * i] = (uint16_t)(rd64 (smmu, cb + 0x20u) >> 48);
+    used_asid[2u * i + 1u] = (uint16_t)(rd64 (smmu, cb + 0x28u) >> 48);
   }
 
-  if (matches == 1u) {
-    bank = s2cr & 0xffu;
-    if (bank >= banks || bank < stage2 || used[bank] != 0u) {
-      return "smmu-bank";
-    }
-  } else {
-    for (i = 1u; i < banks; i++) {
-      uint32_t candidate = banks - i;   /* banks-1 down to 1; bank 0 stays for GPI */
-      if (used[candidate] != 0u || candidate < stage2) {
+  /* Scan downward from banks-2 (leaving top bank for UFS and bank 0 for GPI). */
+  if (banks > stage2 + 1u) {
+    for (i = banks - 1u; i-- > stage2;) {
+      uint32_t fsr;
+      if (i == 0u || used[i]) {
         continue;
       }
-      if ((rd (smmu, BALDUR_SMMU_SCTLR (pages, candidate)) & 1u) != 0u) {
-        continue;                       /* translation enabled: a live bank */
+      cb = (pages + i) << shift;
+      if ((rd (smmu, cb) & 1u) != 0u) {
+        continue;
       }
-      bank = candidate;
-      break;
+      fsr = rd (smmu, cb + 0x58u);
+      if ((fsr & BALDUR_SMMU_FSR_FAULT) == 0u) {
+        bank = i;
+        break;
+      }
     }
-    if (bank == 0xffffffffu) {
-      return "smmu-nobank";
-    }
+  }
+  if (bank == 0xffffffffu) {
+    return "smmu-nobank";
   }
 
-  sctlr = rd (smmu, BALDUR_SMMU_SCTLR (pages, bank));
-  cbar = rd (smmu, BALDUR_SMMU_CBAR (bank));
-  cba2r = rd (smmu, BALDUR_SMMU_CBA2R (bank));
-  if ((sctlr & 1u) != 0u) {
-    return "smmu-bank";             /* a live S1 translation, not a bypass */
+  for (i = 0xff00u; i > 0xfd00u; i--) {
+    for (j = 0u; j < 2u * banks; j++) {
+      if (used_asid[j] == i) {
+        break;
+      }
+    }
+    if (j == 2u * banks) {
+      asid = i;
+      break;
+    }
   }
-  if (cba2r != 1u) {
-    wr (smmu, BALDUR_SMMU_CBA2R (bank), 1u);              /* VA64: full address range */
+  if (asid == 0u) {
+    return "smmu-noasid";
   }
-  if (((cbar >> 16) & 3u) != 1u) {
-    wr (smmu, BALDUR_SMMU_CBAR (bank), BALDUR_SMMU_BYPASS_CBAR);  /* S1_TRANS_S2_BYPASS */
+
+  /* Build 3-page 4 KiB Stage-1 LPAE table mapping BALDUR_USB_IOVA -> dma. */
+  memset (usb_pt, 0, sizeof (usb_pt));
+  usb_pt[(BALDUR_USB_IOVA >> 30) & 511u] = (pt + 4096ULL) | 3ULL;
+  usb_pt[512u + ((BALDUR_USB_IOVA >> 21) & 511u)] = (pt + 8192ULL) | 3ULL;
+  for (i = 0u; i < bytes / 4096u; i++) {
+    usb_pt[1024u + i] = (dma + 4096ULL * i) | BALDUR_SMMU_LEAF_FLAGS;
   }
-  if (matches == 0u) {
-    wr (smmu, BALDUR_SMMU_S2CR (slot), bank);              /* TYPE=TRANSLATE -> bypass bank */
+  clean_range (usb_pt, sizeof (usb_pt));
+
+  cb = (pages + bank) << shift;
+  wr (smmu, gr1 + 0x800u + 4u * bank, 1u);
+  wr (smmu, gr1 + 4u * bank, BALDUR_SMMU_CBAR_S1);
+  tcr2_old = rd (smmu, cb + 0x10u);
+  wr (smmu, cb + 0x10u, (tcr2_old & ~BALDUR_SMMU_TCR2_CRIT) | 0x38010u | (id2 & 15u));
+  wr (smmu, cb + 0x30u, BALDUR_SMMU_TCR_S1);
+  wr64 (smmu, cb + 0x20u, pt | ((uint64_t)asid << 48));
+  wr64 (smmu, cb + 0x28u, (uint64_t)asid << 48);
+  wr (smmu, cb + 0x38u, 0xffu);
+  wr (smmu, cb + 0x3cu, 0u);
+  wr (smmu, cb + 0x34u, 0u);
+  wr (smmu, cb + 0x610u, asid);
+  wr (smmu, cb + 0x7f0u, 0xffffffffu);
+  for (i = 0u; i < 1000u; i++) {
+    if ((rd (smmu, cb + 0x7f4u) & 1u) == 0u) {
+      break;
+    }
+    spin_us (1u);
+  }
+  wr (smmu, cb, BALDUR_SMMU_SCTLR_S1);
+
+  if (exids) {
+    wr (smmu, BALDUR_SMMU_SMR (slot), BALDUR_USB_SID);
+    wr (smmu, BALDUR_SMMU_S2CR (slot), bank | (1u << 10));
+  } else {
+    wr (smmu, BALDUR_SMMU_S2CR (slot), bank);
     wr (smmu, BALDUR_SMMU_SMR (slot), 0x80000000u | BALDUR_USB_SID);
   }
   __asm__ volatile ("dsb sy" ::: "memory");
@@ -464,13 +533,29 @@ hw_init (void)
     return "device-role";
   }
   dma_phys = ml_static_vtop ((vm_offset_t)dma_buf);
+  pt_phys = ml_static_vtop ((vm_offset_t)usb_pt);
   if ((dma_phys & 4095u) ||
       ml_static_vtop ((vm_offset_t)dma_buf + DWC3_DMA_BYTES - 1) != dma_phys + DWC3_DMA_BYTES - 1 ||
-      (width < 64 && dma_phys + DWC3_DMA_BYTES > (1ULL << width))) {
+      (pt_phys & 4095u) ||
+      ml_static_vtop ((vm_offset_t)usb_pt + sizeof (usb_pt) - 1) != pt_phys + sizeof (usb_pt) - 1 ||
+      (width < 64 && BALDUR_USB_IOVA + DWC3_DMA_BYTES > (1ULL << width))) {
     return "dma-contiguity";
   }
+  /* Halt any inherited ABL device activity before installing the Stage-1 SMMU domain. */
   {
-    const char *m = smmu_claim (dma_phys, DWC3_DMA_BYTES);
+    uint32_t dctl = rd (regs, 0xc704);
+    if (dctl & (1u << 31)) {
+      wr (regs, 0xc704, dctl & ~(1u << 31));
+    }
+    for (unsigned t = 0; t < 500u; t++) {
+      if (rd (regs, 0xc70c) & (1u << 22)) {
+        break;
+      }
+      spin_us (100u);
+    }
+  }
+  {
+    const char *m = smmu_claim_s1 (dma_phys, DWC3_DMA_BYTES, pt_phys);
     if (m != NULL) {
       return m;
     }
@@ -484,10 +569,10 @@ hw_init (void)
   static const struct dwc3_identity ident = {
     BALDUR_USB_VID, BALDUR_USB_PID, "Baldur Lab", "TB323FU XNU Debug", "BALDUR-MACOS"
   };
-  /* The SID 0x40 bypass is in place: dwc3_init stops the controller, soft
-   * resets it (DCTL.CSFTRST) and dwc3_start sets RUN_STOP=1, so the host
-   * re-enumerates 1209:323f with the bypass mapping active. */
-  if (dwc3_init (ctx, sizeof (ctx), &io, &ident, dma_buf, dma_phys, DWC3_DMA_BYTES)) {
+  /* The SID 0x40 Stage-1 translation (IOVA 0x90000000 -> dma_phys) is live:
+   * dwc3_init soft-resets the controller and dwc3_start sets RUN_STOP=1 so the
+   * host enumerates 1209:323f over the short-edge USB-C port. */
+  if (dwc3_init (ctx, sizeof (ctx), &io, &ident, dma_buf, BALDUR_USB_IOVA, DWC3_DMA_BYTES)) {
     return "dwc3-init";
   }
   /* Qualcomm VBUS/session-valid override, other fields preserved. */

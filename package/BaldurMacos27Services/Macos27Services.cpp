@@ -285,6 +285,13 @@ extern "C" void native_exit_trace(int pid, const char *name, int status)
         return;
     }
     const bool isGui = (strcmp(name, "WindowServer") == 0 || strcmp(name, "loginwindow") == 0);
+    const bool isSpam = (strcmp(name, "xpcproxy") == 0 || strcmp(name, "bluetoothd") == 0);
+    if (isSpam) {
+        static uint32_t spamExits = 0;
+        if (__atomic_fetch_add(&spamExits, 1u, __ATOMIC_RELAXED) >= 6u) {
+            return;
+        }
+    }
     if (status != 0 || isGui || strcmp(name, "launchd") == 0) {
         printf("BALDUR EXIT: pid=%d proc=%s status=0x%x\n", pid, name, (unsigned)status);
     }

@@ -205,7 +205,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 	case NativeAdrenoMethodBoMap: {
 		NativeAdrenoAbiBoMap a;
 		memcpy(&a, in, sizeof(a));
-		if (a.reserved || a.writeback || a.shareability != 2) {
+		if (a.reserved || a.writeback > 1 || (a.shareability != 2 && a.shareability != 3)) {
 			return kIOReturnUnsupported;
 		}
 		NativeAdrenoAbiBoMapReply r = { a.iova };
@@ -508,11 +508,67 @@ baldur_a840_new_client(IOService *owner, task_t owningTask, void *securityID,
 		return kIOReturnBadArgument;
 	}
 	if ((type & 0xffff0000u) == 0x41470000u) {
+		const uint32_t v = type & 0xffffu;
+		static char txt_buf[128];
+		static char txt_who[24];
+		static uint32_t txt_len = 0;
+		static uint32_t txt_lines = 0;
+		static char row_buf[128];
+		static uint32_t row_id = 0xffffffffu;
+		static uint32_t row_len = 0;
+		static uint32_t row_lines = 0;
 		static uint32_t mark_logs = 0;
-		if (++mark_logs <= 128u) {
-			char mname[32] = {};
-			proc_selfname(mname, sizeof(mname));
-			uc_log("[BALDUR-A840-MARK] %s 0x%04x\n", mname, (unsigned)(type & 0xffffu));
+		char mname[24] = {};
+		proc_selfname(mname, sizeof(mname));
+		if (v >= 0x8000u) {
+			if (v >= 0xc000u) {
+				if (row_len > 0 && row_lines < 64u) {
+					row_buf[row_len] = '\0';
+					uc_log("[BALDUR-A840-ROW%u] %s: %s\n", row_id, mname, row_buf);
+					row_lines++;
+				}
+				row_id = v & 0x3fu;
+				row_len = 0;
+			} else if (row_id != 0xffffffffu) {
+				const char pair[2] = { (char)((v >> 7) & 0x7fu), (char)(v & 0x7fu) };
+				for (unsigned i = 0; i < 2; i++) {
+					if (pair[i] >= 0x20 && pair[i] < 0x7f && row_len < sizeof(row_buf) - 1) {
+						row_buf[row_len++] = pair[i];
+					}
+				}
+			}
+			return kIOReturnUnsupported;
+		}
+		if (v >= 0x7000u && v < 0x8000u) {
+			if (v == 0x7fffu || v == 0x7ffeu) {
+				if (txt_len > 0 && txt_lines < 64u) {
+					txt_buf[txt_len] = '\0';
+					uc_log("[BALDUR-A840-TXT] %s: %s\n", txt_who, txt_buf);
+					txt_lines++;
+				}
+				strlcpy(txt_who, mname, sizeof(txt_who));
+				txt_len = 0;
+			} else if (v < 0x7100u && txt_len < sizeof(txt_buf) - 1) {
+				const char ch = (char)(v & 0xffu);
+				if (ch >= 0x20 && ch < 0x7f) {
+					txt_buf[txt_len++] = ch;
+				} else if (ch == '\n' && txt_len > 0 && txt_lines < 64u) {
+					txt_buf[txt_len] = '\0';
+					uc_log("[BALDUR-A840-TXT] %s: %s\n", txt_who, txt_buf);
+					txt_lines++;
+					txt_len = 0;
+				}
+			}
+			return kIOReturnUnsupported;
+		}
+		if (txt_len > 0 && txt_lines < 64u) {
+			txt_buf[txt_len] = '\0';
+			uc_log("[BALDUR-A840-TXT] %s: %s\n", txt_who, txt_buf);
+			txt_lines++;
+			txt_len = 0;
+		}
+		if (++mark_logs <= 48u) {
+			uc_log("[BALDUR-A840-MARK] %s 0x%04x\n", mname, (unsigned)v);
 		}
 		return kIOReturnUnsupported;
 	}
