@@ -2638,8 +2638,8 @@ baldur_a840_wait(uint64_t fence, uint64_t timeout_ns)
 			}
 		}
 		if (trace) {
-			printf("[BALDUR-A840] WAIT#%u exit: fence=%u rc=%d retired=%u rbbm=%08x cp_int=%08x\n",
-			    tidx, seq, rc, gpu_retired(), gr(RBBM_STATUS_A8XX), gr(CP_INTERRUPT_STATUS_GLOBAL));
+			printf("[BALDUR-A840] WAIT#%u exit: fence=%u rc=%d retired=%u\n",
+			    tidx, seq, rc, gpu_retired());
 		}
 		return rc;
 	}
@@ -3171,7 +3171,7 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		bool strace = false;
 		uint32_t sidx = 0;
 		const bool is_ws = strcmp(gpu_clients[client].name, "WindowServer") == 0;
-		if (gpu_seqno >= 4u && (sub_trace < 8u || (is_ws && ws_trace < 8u))) {
+		if (gpu_seqno >= 4u && (sub_trace < 16u || (is_ws && ws_trace < 16u))) {
 			sidx = sub_trace++;
 			if (is_ws) {
 				ws_trace++;

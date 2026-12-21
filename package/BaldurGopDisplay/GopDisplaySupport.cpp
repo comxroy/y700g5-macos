@@ -776,7 +776,13 @@ uint32_t scanoutWord(volatile uint32_t *base, uint32_t offset)
 
 extern "C" bool native_legacy_prepare_scanout(void)
 {
-    if (gScanoutDisabled) return true;
+    static int scanoutWait = -1;
+    if (scanoutWait < 0) {
+        int v = 0;
+        (void)PE_parse_boot_argn("baldur-gop-scanout-wait", &v, sizeof(v));
+        scanoutWait = (v != 0) ? 1 : 0;
+    }
+    if (!scanoutWait || gScanoutDisabled) return true;
     volatile uint32_t *ctl = scanoutCtl();
     if (!ctl) return true;   /* no window: keep the previous behaviour rather than fail a swap */
 
