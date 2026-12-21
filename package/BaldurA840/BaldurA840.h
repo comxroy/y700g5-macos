@@ -22,6 +22,7 @@ uint32_t baldur_a840_chip_id(void);
 uint32_t baldur_a840_issued(void);
 uint32_t baldur_a840_retired(void);
 uint32_t baldur_a840_prop_reads(void);
+bool baldur_a840_owned_coherent(void);
 
 /* Fence synchronization hooks for BaldurGopDisplay (M4-CONTRACT.md section 2.3) */
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);

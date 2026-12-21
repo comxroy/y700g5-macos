@@ -185,7 +185,8 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 			NativeAdrenoAbiVersion,
 			baldur_a840_input_bits(),
 			36u,
-			NativeAdrenoParamsHostImport,
+			NativeAdrenoParamsHostImport |
+			    (baldur_a840_owned_coherent() ? NativeAdrenoParamsOwnedCoherent : 0u),
 			BALDUR_MAX_BO_BYTES
 		};
 		memcpy(out, &p, sizeof(p));
@@ -392,7 +393,8 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		d.ubwc_swizzle = 6;
 		d.macrotile_mode = 1;
 		d.ubwc_version = 6;
-		d.flags = NativeAdrenoDeviceClientIova;
+		d.flags = NativeAdrenoDeviceClientIova |
+		    (baldur_a840_owned_coherent() ? NativeAdrenoDeviceCachedCoherent : 0u);
 		memcpy(out, &d, sizeof(d));
 		return kIOReturnSuccess;
 	}

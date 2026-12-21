@@ -1923,10 +1923,12 @@ smmu_map(struct smmu_ctx *c, uint64_t iova, uint64_t pa, uint64_t bytes, unsigne
 }
 
 static bool
-smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *pages, uint64_t bytes,
-    unsigned perm)
+smmu_map_pages_attr(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *pages, uint64_t bytes,
+    unsigned perm, bool coherent)
 {
-	uint64_t pool = c->tables.root_physical, attr = (1u << 11) | (1u << 10) | 3 | (2u << 8);
+	/* MAIR0=0xff44: AttrIndx=0 is Normal-NC (SH=OS 2), AttrIndx=1 is Normal-WBWA (SH=IS 3). */
+	uint64_t pool = c->tables.root_physical;
+	uint64_t attr = (1u << 11) | (1u << 10) | 3u | (coherent ? ((3u << 8) | (1u << 2)) : (2u << 8));
 	unsigned in = c->tcfg.input_bits, start = c->tables.start_level;
 	if (((iova | pa | bytes) & 0xfff) || !bytes || iova + bytes > (1ull << in) || !(perm & ArmSmmu4KRead)) {
 		return false;
@@ -1986,6 +1988,13 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
 	smmu_clean_run(run, run_end);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	return !smmu_legacy_on() || smmu_tlb_legacy(c);
+}
+
+static bool
+smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *pages, uint64_t bytes,
+    unsigned perm)
+{
+	return smmu_map_pages_attr(c, iova, pa, pages, bytes, perm, false);
 }
 
 #define GPU_POOL_MIN      (64ull << 20)
@@ -2357,6 +2366,7 @@ struct gpu_bo {
 	uint64_t *pages;
 	void *ref;
 	bool readonly;
+	bool coherent;
 	uint32_t meta_len;
 	char meta[64];
 	uint32_t map_seq;
@@ -2785,6 +2795,14 @@ baldur_a840_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *
 	return err;
 }
 
+static volatile uint32_t gpu_io_coherent_val;
+
+bool
+baldur_a840_owned_coherent(void)
+{
+	return __atomic_load_n(&gpu_io_coherent_val, __ATOMIC_ACQUIRE) != 0u;
+}
+
 int
 baldur_a840_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
 {
@@ -2795,16 +2813,18 @@ baldur_a840_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
 	lck_mtx_lock(&gpu_lock);
 	struct gpu_bo *b = gpu_bo_get(client, handle);
 	uint64_t ws = gpu_clients[client].va_start, we = ws + gpu_clients[client].va_size;
+	const bool coh = (b != NULL && !b->pages && !gpu_pool_carved && baldur_a840_owned_coherent());
 	if (!b || (iova & 0xfff) || !(perm & 1) || (perm & ~3u) || iova < ws || iova + b->bytes > we) {
 		err = EINVAL;
 	} else if (b->iova) {
 		err = EBUSY;
-	} else if (!smmu_map_pages(&gpu_smmu, iova, gpu_pool_pa + b->off, b->pages, b->bytes,
-	    ArmSmmu4KRead | ((perm & 2) && !b->readonly ? ArmSmmu4KWrite : 0))) {
+	} else if (!smmu_map_pages_attr(&gpu_smmu, iova, gpu_pool_pa + b->off, b->pages, b->bytes,
+	    ArmSmmu4KRead | ((perm & 2) && !b->readonly ? ArmSmmu4KWrite : 0), coh)) {
 		err = EEXIST;
 	} else {
 		b->iova = iova;
 		b->perm = perm;
+		b->coherent = coh;
 		b->map_seq = gpu_seqno;
 		gpu_clients[client].maps++;
 	}
@@ -3093,7 +3113,9 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 			    iova[i] + bytes[i] <= b->iova + b->bytes) {
 				if (i == 0 && !b->pages) {
 					uint64_t pa = gpu_pool_pa + b->off + (iova[i] - b->iova);
-					gpu_pool_sync(pa - gpu_pool_pa, 4, true);
+					if (!b->coherent) {
+						gpu_pool_sync(pa - gpu_pool_pa, 4, true);
+					}
 					vm_offset_t fv = gpu_pool_map(pa - gpu_pool_pa, 4);
 					first = fv ? *(const volatile uint32_t *)fv : 0;
 					gpu_pool_unmap(fv, pa - gpu_pool_pa, 4);
@@ -3129,7 +3151,7 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 					flush_dcache64((addr64_t)b->pages[k], 0x1000, TRUE);
 				}
 				gpu_stat_flushed += b->bytes;
-			} else if (!b->pages && do_pool) {
+			} else if (!b->pages && do_pool && !b->coherent) {
 				gpu_pool_sync(b->off, b->bytes, false);
 				gpu_stat_flushed += b->bytes;
 			}
@@ -3462,6 +3484,51 @@ gpu_level14(bool rest)
 	if (c >= 0) {
 		int f = h ? baldur_a840_bo_free(c, h) : 0;
 		printf("[BALDUR-A840]: self-test free -> %d\n", f);
+		/* Hardware IO-coherence probe (WBWA AttrIndx=1 + Inner-Shareable SH=3):
+		 * CPU writes IB + target word into dirty L1 cache with zero cache flush;
+		 * GPU fetches IB and overwrites target word; CPU reads back with zero invalidate. */
+		int coh_arg = 1;
+		(void)PE_parse_boot_argn("baldur-a840-coherent", &coh_arg, sizeof(coh_arg));
+		if (good && coh_arg != 0 && !gpu_pool_carved) {
+			uint64_t ch = 0, cfence = 0;
+			int cerr = baldur_a840_bo_alloc(c, 0x10000, 12, &ch);
+			if (!cerr) {
+				__atomic_store_n(&gpu_io_coherent_val, 1u, __ATOMIC_RELEASE);
+				cerr = baldur_a840_bo_map(c, ch, ws + 0x20000, 3);
+				__atomic_store_n(&gpu_io_coherent_val, 0u, __ATOMIC_RELEASE);
+			}
+			uint32_t cword = 0;
+			int cw = -1;
+			if (!cerr) {
+				const uint64_t cboff = gpu_bos[(uint32_t)ch - 1].off;
+				vm_offset_t cva = gpu_pool_map(cboff, 0x10000);
+				volatile uint32_t *cib = (volatile uint32_t *)cva;
+				volatile uint32_t *ctgt = (volatile uint32_t *)(cva + 0x8000);
+				*ctgt = 0xdeadbeefu;
+				cib[0] = pkt7(0x3d, 3);
+				cib[1] = (uint32_t)(ws + 0x28000);
+				cib[2] = (uint32_t)((ws + 0x28000) >> 32);
+				cib[3] = 0xc0ffee42u;
+				__asm__ volatile ("dsb ishst" ::: "memory");
+				const uint64_t cibva = ws + 0x20000, cibbytes = 16;
+				cerr = baldur_a840_submit(c, &cibva, &cibbytes, 1, &cfence);
+				cw = cerr ? cerr : baldur_a840_wait(cfence, 500000000ull);
+				__asm__ volatile ("dsb ishld" ::: "memory");
+				cword = *ctgt;
+				gpu_pool_unmap(cva, cboff, 0x10000);
+				(void)ring_idle(10);
+			}
+			const bool coh_ok = (!cerr && !cw && cword == 0xc0ffee42u);
+			if (coh_ok || coh_arg >= 2) {
+				__atomic_store_n(&gpu_io_coherent_val, 1u, __ATOMIC_RELEASE);
+			}
+			printf("[BALDUR-A840]: IO-coherence probe: submit=%d wait=%d word=%08x -> %s (enabled=%u)\n",
+			    cerr, cw, cword, coh_ok ? "PASS" : "FAIL",
+			    (unsigned)__atomic_load_n(&gpu_io_coherent_val, __ATOMIC_ACQUIRE));
+			if (ch) {
+				(void)baldur_a840_bo_free(c, ch);
+			}
+		}
 		baldur_a840_close(c);
 	}
 	return good;
