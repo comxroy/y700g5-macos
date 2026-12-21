@@ -86,8 +86,9 @@ bool registerAccelerator(void)
 void a840StartThread(void *arg)
 {
     const unsigned mode = (unsigned)(uintptr_t)arg;
-    uint32_t delaySec = 0;
-    if (PE_parse_boot_argn("baldur-a840-delay", &delaySec, sizeof(delaySec)) && delaySec > 0) {
+    uint32_t delaySec = 3u;
+    (void)PE_parse_boot_argn("baldur-a840-delay", &delaySec, sizeof(delaySec));
+    if (delaySec > 0) {
         if (delaySec > 60u) {
             delaySec = 60u;
         }

@@ -1595,6 +1595,44 @@ a840_mdt_loadable(const struct a840_elf32_phdr *ph)
 	return ph->p_type == 1u && mdt_type != 2u && ph->p_memsz != 0;
 }
 
+static void
+a840_io_copy(vm_offset_t dst, const uint8_t *src, size_t len)
+{
+	size_t i = 0;
+	while (i < len && (((dst + i) & 3u) != 0 || (len - i) < 4u)) {
+		*(volatile uint8_t *)(dst + i) = src[i];
+		i++;
+	}
+	while (i + 4u <= len) {
+		uint32_t w = 0;
+		memcpy(&w, src + i, sizeof(w));
+		*(volatile uint32_t *)(dst + i) = w;
+		i += 4u;
+	}
+	while (i < len) {
+		*(volatile uint8_t *)(dst + i) = src[i];
+		i++;
+	}
+}
+
+static void
+a840_io_zero(vm_offset_t dst, size_t len)
+{
+	size_t i = 0;
+	while (i < len && (((dst + i) & 3u) != 0 || (len - i) < 4u)) {
+		*(volatile uint8_t *)(dst + i) = 0;
+		i++;
+	}
+	while (i + 4u <= len) {
+		*(volatile uint32_t *)(dst + i) = 0;
+		i += 4u;
+	}
+	while (i < len) {
+		*(volatile uint8_t *)(dst + i) = 0;
+		i++;
+	}
+}
+
 static int
 baldur_pas_load_auth_blob(const uint8_t *blob, uint64_t fsize, unsigned pas, uint64_t mem_pa,
     uint64_t win_size)
@@ -1672,10 +1710,10 @@ baldur_pas_load_auth_blob(const uint8_t *blob, uint64_t fsize, unsigned pas, uin
 			break;
 		}
 		if (ph[i].p_filesz) {
-			memcpy((void *)(mem + off), blob + ph[i].p_offset, ph[i].p_filesz);
+			a840_io_copy(mem + (vm_offset_t)off, blob + ph[i].p_offset, ph[i].p_filesz);
 		}
 		if (ph[i].p_memsz > ph[i].p_filesz) {
-			bzero((void *)(mem + off + ph[i].p_filesz), ph[i].p_memsz - ph[i].p_filesz);
+			a840_io_zero(mem + (vm_offset_t)(off + ph[i].p_filesz), ph[i].p_memsz - ph[i].p_filesz);
 		}
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
@@ -1999,7 +2037,11 @@ gpu_pool_zero(uint64_t off, uint64_t len)
 		uint64_t n = MIN(GPU_POOL_WINDOW, len - at);
 		vm_offset_t va = gpu_pool_map(off + at, n);
 		if (va) {
-			bzero((void *)va, (size_t)n);
+			if (gpu_pool_carved) {
+				a840_io_zero(va, (size_t)n);
+			} else {
+				bzero((void *)va, (size_t)n);
+			}
 			gpu_pool_unmap(va, off + at, n);
 		}
 	}
