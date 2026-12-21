@@ -55,17 +55,14 @@ def apply_a840_turnip_hunks(mesa: Path) -> None:
     if "0x44050a31" not in knl_text:
         knl_text = knl_text.replace(chip_anchor, chip_add, 1)
 
+    # Keep has_cached_coherent_memory driven strictly by NativeAdrenoParamsOwnedCoherent
+    # (false while kgsl-smmu maps Normal-NC AttrIndx=0) so Turnip always flushes CPU cache
+    # before submitting IBs/shaders/descriptors to Adreno 840v2.
     coh_anchor = (
         "   device->has_cached_coherent_memory = !!(dw.params.flags & NativeAdrenoParamsOwnedCoherent);\n"
     )
-    coh_replace = (
-        "   device->has_cached_coherent_memory =\n"
-        "      !!(dw.params.flags & NativeAdrenoParamsOwnedCoherent) || info->chip_id == 0x44050a31 || info->chip_id == 0x44050a01;\n"
-    )
-    if coh_anchor not in knl_text and coh_replace not in knl_text:
+    if coh_anchor not in knl_text:
         raise SystemExit("tu_knl_darwin.cc: missing has_cached_coherent_memory anchor")
-    if coh_anchor in knl_text:
-        knl_text = knl_text.replace(coh_anchor, coh_replace, 1)
 
     # When a process's device connection lands in a different kernel slot than its enumeration
     # probe (e.g. concurrent clients), adopt this connection's own GPU VA window before seeding

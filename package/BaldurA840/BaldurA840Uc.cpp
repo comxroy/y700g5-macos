@@ -133,7 +133,15 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 	}
 	md->retain();
 	*memory = md;
-	*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+	static int uc_wc = -1;
+	if (uc_wc < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("baldur-a840-uc-wc", &v, sizeof(v));
+		uc_wc = v != 0;
+	}
+	if (uc_wc) {
+		*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+	}
 	return kIOReturnSuccess;
 }
 

@@ -2601,16 +2601,37 @@ baldur_a840_wait(uint64_t fence, uint64_t timeout_ns)
 	if (fence >> 32 || (int32_t)(seq - gpu_seqno) > 0) {
 		return EINVAL;
 	}
+	static uint32_t wait_trace;
+	bool trace = false;
+	uint32_t tidx = 0;
+	if (seq > 4u && __atomic_load_n(&wait_trace, __ATOMIC_RELAXED) < 12u) {
+		tidx = __atomic_fetch_add(&wait_trace, 1u, __ATOMIC_RELAXED);
+		if (tidx < 12u) {
+			trace = true;
+			printf("[BALDUR-A840] WAIT#%u enter: fence=%u timeout_ms=%llu retired=%u\n",
+			    tidx, seq, (unsigned long long)(timeout_ns / 1000000ull), gpu_retired());
+		}
+	}
 	if (!__atomic_load_n(&gpu_irq_on, __ATOMIC_ACQUIRE)) {
 		uint64_t t0 = mach_absolute_time(), ns = 0;
+		int rc = 0;
 		while (!gpu_fence_done(seq)) {
 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 			if (ns >= timeout_ns) {
-				return ETIMEDOUT;
+				rc = ETIMEDOUT;
+				break;
 			}
-			delay(100);
+			if (ns < 2000000ull) {
+				delay(100);
+			} else {
+				gpu_sleep(1);
+			}
 		}
-		return 0;
+		if (trace) {
+			printf("[BALDUR-A840] WAIT#%u exit: fence=%u rc=%d retired=%u rbbm=%08x cp_int=%08x\n",
+			    tidx, seq, rc, gpu_retired(), gr(RBBM_STATUS_A8XX), gr(CP_INTERRUPT_STATUS_GLOBAL));
+		}
+		return rc;
 	}
 	uint64_t now = mach_absolute_time(), span, slice;
 	nanoseconds_to_absolutetime(MIN(timeout_ns, 60ull * NSEC_PER_SEC), &span);
@@ -2917,8 +2938,19 @@ gpu_flush_all(void)
 {
 	static int on = -1;
 	if (on < 0) {
-		on = 0;
+		on = 1;
 		(void)PE_parse_boot_argn("baldur-a840-flushall", &on, sizeof(on));
+	}
+	return on != 0;
+}
+
+static bool
+gpu_pool_clean_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		on = 1;
+		(void)PE_parse_boot_argn("baldur-a840-pool-clean", &on, sizeof(on));
 	}
 	return on != 0;
 }
@@ -3074,13 +3106,21 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		}
 		delay(100);
 	}
-	if (!err && gpu_flush_all()) {
+	if (!err && (gpu_flush_all() || gpu_pool_clean_on())) {
+		const bool do_import = gpu_flush_all();
+		const bool do_pool = gpu_pool_clean_on() && !gpu_pool_carved;
 		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
 			struct gpu_bo *b = &gpu_bos[j];
-			if (b->used && b->client == client && b->pages && b->iova) {
+			if (!b->used || b->client != client || !b->iova) {
+				continue;
+			}
+			if (b->pages && do_import) {
 				for (uint64_t k = 0; k < b->bytes >> 12; k++) {
 					flush_dcache64((addr64_t)b->pages[k], 0x1000, TRUE);
 				}
+				gpu_stat_flushed += b->bytes;
+			} else if (!b->pages && do_pool) {
+				gpu_pool_sync(b->off, b->bytes, false);
 				gpu_stat_flushed += b->bytes;
 			}
 		}
@@ -3095,7 +3135,21 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		}
 		const bool reset = gpu_clients[client].reset || (ctxsw && last >= 0 && client != last);
 		last = client;
+		static uint32_t sub_trace;
+		bool strace = false;
+		uint32_t sidx = 0;
+		if (gpu_seqno >= 4u && sub_trace < 12u) {
+			sidx = sub_trace++;
+			strace = true;
+			printf("[BALDUR-A840] SUB#%u pre: client=%d(%s) n=%u thr=%u rst=%d ib0=%llx+%u first=%08x\n",
+			    sidx, client, gpu_clients[client].name, n, thread, reset ? 1 : 0,
+			    (unsigned long long)ib[0], dw[0], first);
+		}
 		*fence = gpu_submit(ib, dw, n, thread, reset);
+		if (strace) {
+			printf("[BALDUR-A840] SUB#%u post: fence=%llu wptr=%u\n",
+			    sidx, (unsigned long long)*fence, ring_wptr);
+		}
 		__atomic_store_n(&gpu_submitted_seqno, (uint32_t)*fence, __ATOMIC_RELEASE);
 		struct gpu_hist *h = &gpu_hist[(uint32_t)*fence % GPU_HIST];
 		*h = (struct gpu_hist){ .seq = (uint32_t)*fence, .client = client, .thread = thread, .n = n,
@@ -3634,6 +3688,7 @@ gpu_watch_thread(void *arg, wait_result_t result)
 	(void)result;
 	char last[GPU_MAX_CLIENTS][160] = { { 0 } };
 	uint32_t last_ring = ~0u, last_fsr = 0, dumped = ~0u, last_issued = 0;
+	printf("[BALDUR-A840] WATCH: thread started\n");
 	for (unsigned t = 0; ; t++) {
 		gpu_sleep(5000);
 		lck_mtx_lock(&gpu_lock);

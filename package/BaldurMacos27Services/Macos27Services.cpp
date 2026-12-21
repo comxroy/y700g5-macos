@@ -251,6 +251,10 @@ extern "C" void native_baldur_services_start(void)
         }
     }
 
+    const char *usbErr = baldur_usb_cdc_error();
+    printf("BALDUR Services: usb_cdc ready=%d err=%s\n",
+           baldur_usb_cdc_ready(), usbErr ? usbErr : "ok");
+
     (void)startSoftGpu(resources, 1);
 
     if (native_baldur_a840_start) {
