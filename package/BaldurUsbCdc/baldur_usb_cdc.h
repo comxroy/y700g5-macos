@@ -33,6 +33,13 @@ void baldur_usb_cdc_thread_start (void);
 int baldur_usb_cdc_ready (void);
 const char *baldur_usb_cdc_error (void);
 
+/* Stop DWC3 device activity and pause CDC poll_worker cleanly before host takeover. */
+void baldur_usb_cdc_quiesce (void);
+
+/* Flip the CDC-claimed SID 0x40 APPS SMMU Context Bank to SCTLR=0 (1:1 physical bypass).
+ * Returns 0 on success, negative if CDC never claimed an SMMU bank. */
+int baldur_usb_cdc_smmu_bypass (void);
+
 #endif /* !__ASSEMBLER__ */
 
 #endif /* BALDUR_USB_CDC_H */

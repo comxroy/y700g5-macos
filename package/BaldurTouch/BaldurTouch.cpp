@@ -1,0 +1,1046 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// BALDUR (Lenovo Legion Tab Y700 Gen 5, TB323FU / SM8850P) Novatek NT36536 SPI touchscreen driver.
+//
+// Hardware facts (M4.5-CONTRACT.md §1.2 + xbl_cfg_3_1116c.dts + sm8850_hw.h):
+//   - Bus: QUP4 SE0 (spi19) at 0x01a80000 (0x4000 B), QUP4 wrapper at 0x01ac0000 (0x2000 B)
+//   - GCC: 0x00100000 (map 0xb0000), vote 0x52018 bits (0x1f << 22);
+//          branch CBCRs {0x23548, 0x2354c, 0x23550, 0x23564, 0xa9004}; SE0 RCG 0xa9014
+//   - TLMM: 0x0f100000 (SM8850_TLMM_BASE / xbl_cfg_3_1116c.dts pinctrl@f100000):
+//           gpio48 MISO, gpio49 MOSI, gpio50 CLK (pull-down), gpio51 CS (pull-up) -> func 1, 6 mA;
+//           gpio158 IRQ -> func 0 input (no pull, auto-detected idle polarity); gpio66 RESET untouched
+//   - Panel coordinates: X in 0..19040 -> 0..1903, Y in 0..30400 -> 0..3039, rotated via baldur-rotate
+//   - Firmware: pre-cached NGPUADD2 entry "novatek_ts_fw.bin" via baldur_addon_fw_get_cached()
+//   - HID: runtime-adopted IOHIDDevice (VID 0x1af4, PID 0x5054) via BaldurHidDevice
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "BaldurAddonFw.h"
+#include "BaldurGeniSpi.h"
+#include "BaldurHidDevice.h"
+#include "BaldurTouchHid.h"
+
+namespace {
+
+constexpr uint64_t kGccBasePa = 0x00100000ull;
+constexpr uint64_t kGccBytes = 0x000b0000ull;
+constexpr uint64_t kSe0BasePa = 0x01a80000ull;
+constexpr uint64_t kSe0Bytes = 0x4000ull;
+constexpr uint64_t kQup4BasePa = 0x01ac0000ull;
+constexpr uint64_t kQup4Bytes = 0x2000ull;
+// SM8850P TLMM pin register window starts at 0x0f100000 (0x0f000000 + 0x100000 tile offset;
+// verified in sm8850_hw.h, xbl_cfg_3_1116c.dts pinctrl@f100000, and BaldurButtonsDxe).
+constexpr uint64_t kTlmmBasePa = 0x0f100000ull;
+
+constexpr uint32_t kGccVoteOff = 0x52018u;
+constexpr uint32_t kGccVoteBits = 0x1fu << 22;
+constexpr uint32_t kBranchCbcrs[5] = {0x23548u, 0x2354cu, 0x23550u, 0x23564u, 0xa9004u};
+constexpr uint32_t kSe0RcgOff = 0xa9014u;
+
+constexpr uint32_t kPinMiso = 48u;
+constexpr uint32_t kPinMosi = 49u;
+constexpr uint32_t kPinClk = 50u;
+constexpr uint32_t kPinCs = 51u;
+constexpr uint32_t kPinIrq = 158u;
+
+// NT36536 registers & constants
+constexpr uint32_t kNvtPointDataLen = 108u;
+constexpr uint32_t kNvtChecksumLen = 65u;
+constexpr uint32_t kNvtMaxTouches = 10u;
+constexpr uint32_t kNvtTouchRecLen = 6u;
+constexpr uint32_t kNvtFwChunkLen = 4096u;
+constexpr uint32_t kNvtMaxPartitions = 32u;
+
+constexpr uint32_t kNvtEventBuf = 0x130900u;
+constexpr uint8_t kNvtEventResetComplete = 0x60u;
+constexpr uint8_t kNvtEventFwInfo = 0x78u;
+constexpr uint8_t kNvtEventHostCmd = 0x50u;
+constexpr uint8_t kNvtResetInit = 0xa0u;
+constexpr uint8_t kNvtResetMax = 0xafu;
+
+constexpr uint32_t kNvtEngRst = 0x7fff80u;
+constexpr uint32_t kNvtChipVerTrim = 0x1fb104u;
+constexpr uint32_t kNvtSwRstN8 = 0x1fb43eu;
+constexpr uint32_t kNvtBootRdy = 0x1fb50du;
+constexpr uint32_t kNvtTxAutoCopyEn = 0x1fc825u;
+constexpr uint32_t kNvtEnbCasc = 0x1fb12cu;
+constexpr uint32_t kNvtIlmDes = 0x1fcc30u;
+constexpr uint32_t kNvtIlmLen = 0x1fcc34u;
+constexpr uint32_t kNvtGIlmCrc = 0x1fcc38u;
+constexpr uint32_t kNvtDlmDes = 0x1fcc40u;
+constexpr uint32_t kNvtDlmLen = 0x1fcc44u;
+constexpr uint32_t kNvtGDlmCrc = 0x1fcc48u;
+
+constexpr int32_t kRawMaxX = 19040;
+constexpr int32_t kRawMaxY = 30400;
+
+struct NvtPartition {
+    uint32_t binAddr;
+    uint32_t sramAddr;
+    uint32_t size;
+    uint32_t crc;
+};
+
+struct MmioMap {
+    IOMemoryMap *map = nullptr;
+    uintptr_t va = 0;
+};
+
+uint32_t gTouchStarted = 0;
+uint32_t gTouchMode = 2u;
+
+MmioMap gGcc, gSe0, gQup4;
+MmioMap gPinMap[5];  // MISO, MOSI, CLK, CS, IRQ
+struct baldur_geni_spi gSpi = {};
+uint8_t *gFwBuf = nullptr;
+uint8_t gTxSmall[kNvtPointDataLen + 4u];
+uint8_t gRxSmall[kNvtPointDataLen + 4u];
+uint8_t gPointData[kNvtPointDataLen + 1u];
+
+inline uint32_t rd32(uintptr_t addr)
+{
+    uint32_t v;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
+    return v;
+}
+
+inline void wr32(uintptr_t addr, uint32_t v)
+{
+    __asm__ volatile("str %w0, [%1]" : : "r"(v), "r"(addr) : "memory");
+}
+
+inline void dsb()
+{
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+uint64_t nowMs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ull;
+}
+
+void delayUs(unsigned us)
+{
+    if (us >= 2000u) {
+        IOSleep(us / 1000u);
+        us %= 1000u;
+    }
+    if (us) {
+        uint64_t interval = 0;
+        nanoseconds_to_absolutetime(uint64_t(us) * 1000ull, &interval);
+        const uint64_t start = mach_absolute_time();
+        while (mach_absolute_time() - start < interval) {
+            __asm__ volatile("yield");
+        }
+    }
+}
+
+bool mapMmio(MmioMap &m, uint64_t pa, uint64_t bytes)
+{
+    IODeviceMemory *mem = IODeviceMemory::withRange(pa, bytes);
+    m.map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(mem);
+    m.va = m.map ? uintptr_t(m.map->getVirtualAddress()) : 0;
+    return m.va != 0;
+}
+
+uint32_t geniRd(void *ctx, uint32_t reg)
+{
+    return rd32(uintptr_t(ctx) + reg);
+}
+
+void geniWr(void *ctx, uint32_t reg, uint32_t val)
+{
+    wr32(uintptr_t(ctx) + reg, val);
+    dsb();
+}
+
+void geniDelay(void *, unsigned us)
+{
+    delayUs(us);
+}
+
+// gcc_parent_map_0 on SM8850P: 0 = 19.2 MHz TCXO, 1 = 600 MHz GPLL0, 6 = 300 MHz GPLL0_OUT_EVEN
+uint32_t decodeRcgRate(uint32_t cfg, uint32_t m, uint32_t notNMinusM)
+{
+    static const uint32_t kParents[8] = {19200000u, 600000000u, 0u, 0u, 0u, 0u, 300000000u, 0u};
+    uint64_t hz = kParents[(cfg >> 8) & 7u];
+    if (!hz) {
+        return 0;
+    }
+    const uint32_t div = cfg & 0x1fu;
+    const uint32_t mode = (cfg >> 12) & 3u;
+    if (div) {
+        hz = (hz * 2ull) / (div + 1u);
+    }
+    if (mode) {
+        const uint32_t mm = m & 0xffffu;
+        const uint32_t n = ((~notNMinusM) & 0xffffu) + mm;
+        if (!mm || !n || mm > n) {
+            return 0;
+        }
+        hz = (hz * mm) / n;
+    }
+    return uint32_t(hz);
+}
+
+uint32_t configureSe0Clock(uint32_t *outClkSel)
+{
+    const uint32_t dfs = rd32(gGcc.va + kSe0RcgOff + 0x14u);
+    const bool dfsOn = (dfs & 1u) != 0;
+    uint32_t sel = 0u;
+    uint32_t hz = 0u;
+
+    if (dfsOn) {
+        // Pick the highest DFS performance level <= 38.4 MHz (or fall back to level 0).
+        uint32_t bestHz = 0u;
+        uint32_t bestSel = 0u;
+        for (uint32_t lvl = 0; lvl < 8u; ++lvl) {
+            const uint32_t cfg = rd32(gGcc.va + kSe0RcgOff + 0x1cu + 4u * lvl);
+            const uint32_t m = rd32(gGcc.va + kSe0RcgOff + 0x5cu + 4u * lvl);
+            const uint32_t n = rd32(gGcc.va + kSe0RcgOff + 0x9cu + 4u * lvl);
+            const uint32_t rate = decodeRcgRate(cfg, m, n);
+            if (rate && rate <= 38400000u && rate >= bestHz) {
+                bestHz = rate;
+                bestSel = lvl;
+            }
+        }
+        if (bestHz) {
+            sel = bestSel;
+            hz = bestHz;
+        } else {
+            const uint32_t cfg = rd32(gGcc.va + kSe0RcgOff + 0x1cu);
+            const uint32_t m = rd32(gGcc.va + kSe0RcgOff + 0x5cu);
+            const uint32_t n = rd32(gGcc.va + kSe0RcgOff + 0x9cu);
+            hz = decodeRcgRate(cfg, m, n);
+        }
+        IOLog("BALDUR Touch: SE0 RCG DFS on (dfs=%#x sel=%u rate=%u Hz)\n", dfs, sel, hz);
+    } else {
+        const uint32_t cfg = rd32(gGcc.va + kSe0RcgOff + 0x4u);
+        const uint32_t m = rd32(gGcc.va + kSe0RcgOff + 0x8u);
+        const uint32_t n = rd32(gGcc.va + kSe0RcgOff + 0xcu);
+        hz = decodeRcgRate(cfg, m, n);
+        if (!hz) {
+            // Switch to safe TCXO 19.2 MHz undivided (source=0, div=1 -> cfg=1).
+            const uint32_t newCfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;
+            wr32(gGcc.va + kSe0RcgOff + 0x4u, newCfg);
+            dsb();
+            wr32(gGcc.va + kSe0RcgOff, rd32(gGcc.va + kSe0RcgOff) | 1u);
+            dsb();
+            for (unsigned i = 0; i < 5000u; ++i) {
+                if ((rd32(gGcc.va + kSe0RcgOff) & 1u) == 0u) {
+                    break;
+                }
+                delayUs(1u);
+            }
+            hz = 19200000u;
+        }
+        IOLog("BALDUR Touch: SE0 RCG dfs=0 cfg=%#x m=%#x n=%#x -> %u Hz\n", cfg, m, n, hz);
+    }
+
+    if (outClkSel) {
+        *outClkSel = sel;
+    }
+    return hz ? hz : 19200000u;
+}
+
+void writeTlmmCtl(uintptr_t pinVa, int pull, uint32_t func, uint32_t driveMa, bool output)
+{
+    const uint32_t pullBits = pull < 0 ? 1u : (pull > 0 ? 3u : 0u);
+    const uint32_t drive = (driveMa >= 2u && driveMa <= 16u) ? ((driveMa / 2u) - 1u) : 0u;
+    const uint32_t cur = rd32(pinVa);
+    uint32_t next = (cur & ~0x3ffu) | pullBits | ((func & 0xfu) << 2) |
+                    ((drive & 7u) << 6) | (output ? (1u << 9) : 0u);
+    if (next & (1u << 11)) {
+        next |= (1u << 12);
+    }
+    wr32(pinVa, next);
+}
+
+bool setupBus()
+{
+    if (!mapMmio(gGcc, kGccBasePa, kGccBytes) ||
+        !mapMmio(gSe0, kSe0BasePa, kSe0Bytes) ||
+        !mapMmio(gQup4, kQup4BasePa, kQup4Bytes)) {
+        IOLog("BALDUR Touch: MMIO map failed\n");
+        return false;
+    }
+
+    const uint32_t pins[5] = {kPinMiso, kPinMosi, kPinClk, kPinCs, kPinIrq};
+    for (unsigned i = 0; i < 5u; ++i) {
+        if (!mapMmio(gPinMap[i], kTlmmBasePa + uint64_t(pins[i]) * 0x1000ull, 0x1000u)) {
+            IOLog("BALDUR Touch: TLMM pin %u map failed\n", pins[i]);
+            return false;
+        }
+    }
+
+    // Enable QUP4 wrapper + SE0 GCC branch clocks via vote register 0x52018.
+    const uint32_t vBefore = rd32(gGcc.va + kGccVoteOff);
+    wr32(gGcc.va + kGccVoteOff, vBefore | kGccVoteBits);
+    dsb();
+
+    bool clocksOk = false;
+    for (unsigned tries = 0; tries < 200u; ++tries) {
+        clocksOk = true;
+        for (unsigned i = 0; i < 5u; ++i) {
+            const uint32_t cbcr = rd32(gGcc.va + kBranchCbcrs[i]);
+            if (!(cbcr & 2u) && (cbcr & (1u << 31))) {
+                clocksOk = false;
+            }
+        }
+        if (clocksOk) {
+            break;
+        }
+        delayUs(20u);
+    }
+    if (!clocksOk) {
+        IOLog("BALDUR Touch: QUP4/SE0 clocks failed to start (vote=%#x->%#x cbcr4=%#x)\n",
+              vBefore, rd32(gGcc.va + kGccVoteOff), rd32(gGcc.va + kBranchCbcrs[4]));
+        return false;
+    }
+
+    // Mux QUP4 SE0 SPI pins (gpio48..51 -> func 1, 6 mA) and IRQ pin (gpio158 -> func 0 input, no pull).
+    // gpio66 RESET is left untouched per baldur-touch.dtsi.
+    writeTlmmCtl(gPinMap[0].va,  0, 1u, 6u, false);  // MISO
+    writeTlmmCtl(gPinMap[1].va,  0, 1u, 6u, false);  // MOSI
+    writeTlmmCtl(gPinMap[2].va, -1, 1u, 6u, false);  // CLK (pull-down)
+    writeTlmmCtl(gPinMap[3].va,  1, 1u, 6u, false);  // CS (pull-up)
+    writeTlmmCtl(gPinMap[4].va,  0, 0u, 2u, false);  // IRQ (input, bias-disable)
+    dsb();
+
+    bzero(&gSpi, sizeof(gSpi));
+    gSpi.se.ctx = reinterpret_cast<void *>(gSe0.va);
+    gSpi.se.rd = geniRd;
+    gSpi.se.wr = geniWr;
+    gSpi.se.delay_us = geniDelay;
+    gSpi.wrapper.ctx = reinterpret_cast<void *>(gQup4.va);
+    gSpi.wrapper.rd = geniRd;
+    gSpi.wrapper.wr = geniWr;
+    gSpi.wrapper.delay_us = geniDelay;
+    gSpi.allow_fifo_disabled = 1u;
+    gSpi.poll_limit = 500000u;
+
+    int rc = baldur_geni_spi_init(&gSpi);
+    if (rc) {
+        IOLog("BALDUR Touch: baldur_geni_spi_init failed rc=%d proto=%u fifo_dis=%u depth=%u width=%u\n",
+              rc, gSpi.info.protocol, gSpi.info.fifo_disabled,
+              gSpi.info.tx_fifo_depth, gSpi.info.fifo_width_bits);
+        return false;
+    }
+
+    uint32_t clkSel = 0u;
+    const uint32_t seHz = configureSe0Clock(&clkSel);
+    rc = baldur_geni_spi_setup(&gSpi, 0u, 0u);
+    if (!rc) {
+        const uint32_t targetHz = seHz >= 9600000u ? 9600000u : seHz;
+        rc = baldur_geni_spi_set_clock(&gSpi, targetHz, seHz, clkSel);
+    }
+    if (rc) {
+        IOLog("BALDUR Touch: baldur_geni_spi_setup/clock failed rc=%d\n", rc);
+        return false;
+    }
+
+    IOLog("BALDUR Touch: QUP4 SE0 ready (fw=%#x qup=%#x fifo_dis=%u depth=%u seHz=%u speed=%u)\n",
+          gSpi.info.fw_revision, gSpi.info.qup_hw_version, gSpi.info.fifo_disabled,
+          gSpi.info.tx_fifo_depth, seHz, gSpi.cur_speed_hz);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// NT36536 SPI framing & firmware upload
+// ---------------------------------------------------------------------------
+inline uint32_t getLe32(const uint8_t *p)
+{
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+int nvtSpiRead(uint8_t *buf, size_t len)
+{
+    if (len < 2u || len > kNvtPointDataLen + 1u) {
+        return -1;
+    }
+    bzero(gTxSmall, len + 1u);
+    bzero(gRxSmall, len + 1u);
+    memcpy(gTxSmall, buf, len);
+    gTxSmall[0] &= 0x7fu;
+    const int rc = baldur_geni_spi_transfer(&gSpi, gTxSmall, gRxSmall, len + 1u, 0u);
+    if (rc) {
+        return rc;
+    }
+    memcpy(buf + 1u, gRxSmall + 2u, len - 1u);
+    return 0;
+}
+
+int nvtSpiWrite(const uint8_t *buf, size_t len)
+{
+    if (!len || len > kNvtFwChunkLen + 1u) {
+        return -1;
+    }
+    memcpy(gFwBuf, buf, len);
+    gFwBuf[0] |= 0x80u;
+    return baldur_geni_spi_transfer(&gSpi, gFwBuf, nullptr, len, 0u);
+}
+
+int nvtSpiWriteChunk(uint8_t addr, const uint8_t *data, size_t len)
+{
+    if (!len || len > kNvtFwChunkLen) {
+        return -1;
+    }
+    gFwBuf[0] = uint8_t((addr & 0x7fu) | 0x80u);
+    memcpy(gFwBuf + 1u, data, len);
+    return baldur_geni_spi_transfer(&gSpi, gFwBuf, nullptr, len + 1u, 0u);
+}
+
+int nvtSetPage(uint32_t addr)
+{
+    const uint8_t buf[3] = {
+        0xffu,
+        uint8_t((addr >> 15) & 0xffu),
+        uint8_t((addr >> 7) & 0xffu),
+    };
+    return nvtSpiWrite(buf, sizeof(buf));
+}
+
+int nvtWriteAddr(uint32_t addr, uint8_t value)
+{
+    const uint8_t buf[2] = {uint8_t(addr & 0x7fu), value};
+    int rc = nvtSetPage(addr);
+    return rc ? rc : nvtSpiWrite(buf, sizeof(buf));
+}
+
+int nvtReadAddr(uint32_t addr, uint8_t *value)
+{
+    uint8_t buf[2] = {uint8_t(addr & 0x7fu), 0u};
+    int rc = nvtSetPage(addr);
+    if (rc) {
+        return rc;
+    }
+    rc = nvtSpiRead(buf, sizeof(buf));
+    if (!rc) {
+        *value = buf[1];
+    }
+    return rc;
+}
+
+int nvtWriteLe24(uint32_t addr, uint32_t value)
+{
+    const uint8_t buf[4] = {
+        uint8_t(addr & 0x7fu),
+        uint8_t(value & 0xffu),
+        uint8_t((value >> 8) & 0xffu),
+        uint8_t((value >> 16) & 0xffu),
+    };
+    int rc = nvtSetPage(addr);
+    return rc ? rc : nvtSpiWrite(buf, sizeof(buf));
+}
+
+int nvtWriteLe32(uint32_t addr, uint32_t value)
+{
+    const uint8_t buf[5] = {
+        uint8_t(addr & 0x7fu),
+        uint8_t(value & 0xffu),
+        uint8_t((value >> 8) & 0xffu),
+        uint8_t((value >> 16) & 0xffu),
+        uint8_t((value >> 24) & 0xffu),
+    };
+    int rc = nvtSetPage(addr);
+    return rc ? rc : nvtSpiWrite(buf, sizeof(buf));
+}
+
+int nvtBootloaderReset()
+{
+    int rc = nvtWriteAddr(kNvtSwRstN8, 0x69u);
+    if (!rc) {
+        IOSleep(6);
+    }
+    return rc;
+}
+
+int nvtCheckFwInfo(uint16_t *outPid)
+{
+    uint8_t buf[39] = {kNvtEventFwInfo};
+    int rc = nvtSetPage(kNvtEventBuf | kNvtEventFwInfo);
+    if (rc) {
+        return rc;
+    }
+    rc = nvtSpiRead(buf, sizeof(buf));
+    if (rc) {
+        return rc;
+    }
+    if (uint8_t(buf[1] + buf[2]) != 0xffu) {
+        IOLog("BALDUR Touch: NT36536 fw info bad checksum %02x+%02x\n", buf[1], buf[2]);
+        return -2;
+    }
+    const uint16_t pid = uint16_t((uint16_t(buf[36]) << 8) | buf[35]);
+    if (outPid) {
+        *outPid = pid;
+    }
+    IOLog("BALDUR Touch: NT36536 fw_ver=%02x res=%02x proto=%02x PID=%04x\n",
+          buf[1], buf[14], buf[13], pid);
+    return 0;
+}
+
+bool nvtAlreadyRunning()
+{
+    uint8_t buf[6] = {kNvtEventResetComplete, 0, 0, 0, 0, 0};
+    if (nvtSetPage(kNvtEventBuf)) {
+        return false;
+    }
+    if (nvtSpiRead(buf, sizeof(buf))) {
+        return false;
+    }
+    if (buf[1] < kNvtResetInit || buf[1] > kNvtResetMax) {
+        return false;
+    }
+    uint16_t pid = 0;
+    return nvtCheckFwInfo(&pid) == 0;
+}
+
+bool nvtAddPartition(uint32_t fwSize, NvtPartition *parts, unsigned *numParts,
+                     uint32_t binAddr, uint32_t sramAddr, uint32_t size, uint32_t crc)
+{
+    if (!size) {
+        return true;
+    }
+    if (*numParts >= kNvtMaxPartitions) {
+        return false;
+    }
+    if (binAddr >= fwSize || size >= fwSize - binAddr) {
+        return false;
+    }
+    if (sramAddr > 0x7fffffu || size > 0x7fffffu - sramAddr) {
+        return false;
+    }
+    NvtPartition &p = parts[(*numParts)++];
+    p.binAddr = binAddr;
+    p.sramAddr = sramAddr;
+    p.size = size;
+    p.crc = crc;
+    return true;
+}
+
+bool nvtParseFirmware(const uint8_t *data, uint32_t fwSize,
+                      NvtPartition *parts, unsigned *numParts, bool *cascade)
+{
+    if (fwSize < 4096u || memcmp(data + fwSize - 3u, "NVT", 3u) != 0) {
+        return false;
+    }
+    if (uint8_t(data[fwSize - 4096u] + data[fwSize - 4095u]) != 0xffu) {
+        return false;
+    }
+    const uint32_t headerEnd = getLe32(data);
+    if (headerEnd < 0x30u || headerEnd > fwSize || (headerEnd % 16u) != 0) {
+        return false;
+    }
+    if (data[0x28] & (1u << 4)) {
+        return false;
+    }
+    *cascade = (data[0x20] & (1u << 1)) != 0;
+    if (*cascade && (data[0x29] & 1u)) {
+        return false;
+    }
+    *numParts = 0;
+
+    uint32_t limit = headerEnd;
+    for (uint32_t pos = 0x30u; pos <= headerEnd - 0x10u; pos += 0x10u) {
+        if (getLe32(data + pos + 4u) && !getLe32(data + pos + 8u)) {
+            limit = pos + 0x10u;
+            break;
+        }
+    }
+    if (*cascade && limit > headerEnd / 2u) {
+        return false;
+    }
+
+    for (unsigned i = 0; i < 2u; ++i) {
+        const uint32_t pos = i * 12u;
+        const uint32_t binAddr = getLe32(data + pos);
+        const uint32_t sramAddr = getLe32(data + pos + 4u);
+        const uint32_t size = getLe32(data + pos + 8u);
+        const uint32_t crc = getLe32(data + 0x18u + i * 4u);
+        if (!size || !nvtAddPartition(fwSize, parts, numParts, binAddr, sramAddr, size, crc)) {
+            return false;
+        }
+    }
+
+    for (uint32_t pos = 0x30u; pos <= limit - 0x10u; pos += 0x10u) {
+        const uint32_t sramAddr = getLe32(data + pos);
+        const uint32_t size = getLe32(data + pos + 4u);
+        const uint32_t binAddr = getLe32(data + pos + 8u);
+        const uint32_t crc = getLe32(data + pos + 12u);
+        if (!nvtAddPartition(fwSize, parts, numParts, binAddr, sramAddr, size, crc)) {
+            return false;
+        }
+    }
+
+    if (*cascade) {
+        const uint32_t pos = 2u * limit - 0x10u;
+        const uint32_t sramAddr = getLe32(data + pos);
+        const uint32_t size = getLe32(data + pos + 4u);
+        const uint32_t binAddr = getLe32(data + pos + 8u);
+        const uint32_t crc = getLe32(data + pos + 12u);
+        if (!size || binAddr != limit ||
+            !nvtAddPartition(fwSize, parts, numParts, binAddr, sramAddr, size, crc)) {
+            return false;
+        }
+    }
+    return *numParts >= 2u;
+}
+
+bool nvtUploadFirmware(const uint8_t *fwData, uint32_t fwLen)
+{
+    NvtPartition parts[kNvtMaxPartitions];
+    unsigned numParts = 0;
+    bool cascade = false;
+    if (!nvtParseFirmware(fwData, fwLen, parts, &numParts, &cascade)) {
+        IOLog("BALDUR Touch: firmware header parse failed (len=%u)\n", fwLen);
+        return false;
+    }
+
+    if (nvtWriteAddr(kNvtEngRst, 0x5au)) {
+        IOLog("BALDUR Touch: ENG_RST failed\n");
+        return false;
+    }
+    IOSleep(12);
+    if (nvtBootloaderReset()) {
+        IOLog("BALDUR Touch: bootloader reset failed\n");
+        return false;
+    }
+
+    uint8_t trim[7] = {uint8_t(kNvtChipVerTrim & 0x7fu), 0, 0, 0, 0, 0, 0};
+    if (nvtSetPage(kNvtChipVerTrim) || nvtSpiWrite(trim, sizeof(trim))) {
+        IOLog("BALDUR Touch: trim write failed\n");
+        return false;
+    }
+    trim[0] = uint8_t(kNvtChipVerTrim & 0x7fu);
+    if (nvtSpiRead(trim, sizeof(trim))) {
+        IOLog("BALDUR Touch: trim read failed\n");
+        return false;
+    }
+    IOLog("BALDUR Touch: trim ID %02x %02x %02x %02x %02x %02x\n",
+          trim[1], trim[2], trim[3], trim[4], trim[5], trim[6]);
+    if (trim[1] != 0x15u || trim[4] != 0x23u || trim[5] != 0x65u || trim[6] != 0x03u) {
+        IOLog("BALDUR Touch: unexpected NT36536 trim ID\n");
+        return false;
+    }
+
+    uint8_t cascReg = 0;
+    (void)nvtReadAddr(kNvtEnbCasc, &cascReg);
+    IOLog("BALDUR Touch: downloading %u partitions (cascade=%u strap=%02x)\n",
+          numParts, cascade ? 1u : 0u, cascReg);
+
+    if (nvtBootloaderReset()) {
+        return false;
+    }
+
+    if (nvtWriteLe24(kNvtIlmDes, parts[0].sramAddr) ||
+        nvtWriteLe24(kNvtIlmLen, parts[0].size) ||
+        nvtWriteLe32(kNvtGIlmCrc, parts[0].crc) ||
+        nvtWriteLe24(kNvtDlmDes, parts[1].sramAddr) ||
+        nvtWriteLe24(kNvtDlmLen, parts[1].size) ||
+        nvtWriteLe32(kNvtGDlmCrc, parts[1].crc)) {
+        IOLog("BALDUR Touch: CRC bank setup failed\n");
+        return false;
+    }
+
+    if (cascade && nvtWriteAddr(kNvtTxAutoCopyEn, 0x56u)) {
+        IOLog("BALDUR Touch: TX_AUTO_COPY_EN failed\n");
+        return false;
+    }
+
+    for (unsigned i = 0; i < numParts; ++i) {
+        size_t rem = parts[i].size + 1u;
+        uint32_t binAddr = parts[i].binAddr;
+        uint32_t sramAddr = parts[i].sramAddr;
+        while (rem) {
+            const size_t chunk = rem > kNvtFwChunkLen ? kNvtFwChunkLen : rem;
+            if (nvtSetPage(sramAddr) ||
+                nvtSpiWriteChunk(uint8_t(sramAddr & 0x7fu), fwData + binAddr, chunk)) {
+                IOLog("BALDUR Touch: partition %u write failed at sram=%#x\n", i, sramAddr);
+                return false;
+            }
+            sramAddr += uint32_t(chunk);
+            binAddr += uint32_t(chunk);
+            rem -= chunk;
+        }
+    }
+
+    if (cascade) {
+        uint8_t val = 0xffu;
+        bool dmaOk = false;
+        for (unsigned tries = 0; tries < 200u; ++tries) {
+            if (!nvtReadAddr(kNvtTxAutoCopyEn, &val) && val == 0u) {
+                dmaOk = true;
+                break;
+            }
+            IOSleep(2);
+        }
+        if (!dmaOk) {
+            IOLog("BALDUR Touch: cascade auto-copy timeout (val=%02x)\n", val);
+            return false;
+        }
+    }
+
+    const uint8_t resetStatus[7] = {kNvtEventResetComplete, 0, 0, 0, 0, 0, 0};
+    const uint8_t crcCmd[3] = {kNvtEventHostCmd, 0xaeu, 0};
+    if (nvtSetPage(kNvtEventBuf) ||
+        nvtSpiWrite(resetStatus, sizeof(resetStatus)) ||
+        nvtSpiWrite(crcCmd, sizeof(crcCmd)) ||
+        nvtWriteAddr(kNvtBootRdy, 1u)) {
+        IOLog("BALDUR Touch: boot-ready sequence failed\n");
+        return false;
+    }
+
+    // Wait for RESET_STATE_REK [0xa0..0xaf].
+    if (nvtSetPage(kNvtEventBuf)) {
+        return false;
+    }
+    bool ready = false;
+    uint8_t rbuf[6] = {};
+    for (unsigned tries = 0; tries < 100u; ++tries) {
+        IOSleep(10);
+        bzero(rbuf, sizeof(rbuf));
+        rbuf[0] = kNvtEventResetComplete;
+        if (!nvtSpiRead(rbuf, sizeof(rbuf)) &&
+            rbuf[1] >= kNvtResetInit && rbuf[1] <= kNvtResetMax) {
+            ready = true;
+            break;
+        }
+    }
+    if (!ready) {
+        IOLog("BALDUR Touch: reset-state timeout (%02x %02x %02x)\n", rbuf[1], rbuf[2], rbuf[3]);
+        return false;
+    }
+
+    uint16_t pid = 0;
+    if (nvtCheckFwInfo(&pid) != 0) {
+        IOLog("BALDUR Touch: fw info verification failed (pid=%04x)\n", pid);
+        return false;
+    }
+    IOSleep(35);
+    return true;
+}
+
+bool validChecksum(const uint8_t *data)
+{
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < kNvtChecksumLen - 1u; ++i) {
+        sum = uint8_t(sum + data[i + 1u]);
+    }
+    return uint8_t(uint8_t(~sum) + 1u) == data[kNvtChecksumLen];
+}
+
+bool isRecoveryFrame(const uint8_t *data)
+{
+    for (unsigned i = 1u; i <= 6u; ++i) {
+        if (data[i] != 0x77u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint32_t detectIrqActiveLevel(uint32_t polArg)
+{
+    // Drain one event buffer read so any post-boot edge settles before sampling idle state.
+    bzero(gPointData, sizeof(gPointData));
+    gPointData[0] = 0;
+    (void)nvtSpiRead(gPointData, sizeof(gPointData));
+    IOSleep(10);
+
+    unsigned highCount = 0u;
+    for (unsigned s = 0; s < 5u; ++s) {
+        if ((rd32(gPinMap[4].va + 4u) & 1u) != 0u) {
+            ++highCount;
+        }
+        if (s + 1u < 5u) {
+            IOSleep(2);
+        }
+    }
+    const uint32_t idleLevel = (highCount >= 3u) ? 1u : 0u;
+    uint32_t activeLevel = 0u;
+    if (polArg == 1u) {
+        activeLevel = 1u;
+    } else if (polArg == 2u) {
+        activeLevel = 0u;
+    } else {
+        activeLevel = idleLevel ? 0u : 1u;
+    }
+    IOLog("BALDUR Touch: gpio158 IRQ pol=%u idle=%u active=%u (high=%u/5)\n",
+          polArg, idleLevel, activeLevel, highCount);
+    return activeLevel;
+}
+
+void emitGestureReports(IOService *hidDev, IOBufferMemoryDescriptor *reportDesc,
+                        uint8_t *reportBytes, const baldurtouch::GestureOut &out,
+                        uint64_t &totalReports)
+{
+    for (unsigned r = 0; r < out.count; ++r) {
+        uint8_t buf[baldurtouch::kPointerBytes] = {};
+        baldurtouch::encodePointerReport(out.events[r], buf);
+        memcpy(reportBytes, buf, baldurtouch::kPointerBytes);
+        (void)baldur_hid_handle_report(hidDev, reportDesc, 0, 0);
+        ++totalReports;
+    }
+}
+
+void touchWorker(void *, wait_result_t)
+{
+    IOSleep(1500);
+
+    IOService *platform = IOService::getPlatform();
+    for (unsigned tries = 0; !platform && tries < 50u; ++tries) {
+        IOSleep(100);
+        platform = IOService::getPlatform();
+    }
+    if (!platform) {
+        IOLog("BALDUR Touch: IOPlatformExpert unavailable\n");
+        thread_terminate(current_thread());
+        return;
+    }
+
+    gFwBuf = reinterpret_cast<uint8_t *>(IOMallocData(kNvtFwChunkLen + 4u));
+    if (!gFwBuf) {
+        IOLog("BALDUR Touch: failed to allocate SPI transfer buffer\n");
+        thread_terminate(current_thread());
+        return;
+    }
+
+    if (!setupBus()) {
+        thread_terminate(current_thread());
+        return;
+    }
+
+    const uint8_t *cachedFw = nullptr;
+    uint8_t *ownedFw = nullptr;
+    uint32_t fwLen = 0u;
+    if (baldur_addon_fw_get_cached("novatek_ts_fw.bin", &cachedFw, &fwLen) != 0 || !cachedFw) {
+        if (baldur_addon_fw_load_any("firmware/novatek_ts_fw.bin", &ownedFw, &fwLen) == 0 && ownedFw) {
+            cachedFw = ownedFw;
+        }
+    }
+
+    bool fwReady = nvtAlreadyRunning();
+    if (fwReady) {
+        IOLog("BALDUR Touch: NT36536 firmware already running\n");
+    } else if (cachedFw && fwLen) {
+        for (unsigned attempt = 1u; attempt <= 3u && !fwReady; ++attempt) {
+            IOLog("BALDUR Touch: firmware upload attempt %u/3 (len=%u)\n", attempt, fwLen);
+            fwReady = nvtUploadFirmware(cachedFw, fwLen);
+            if (!fwReady) {
+                IOSleep(250);
+            }
+        }
+    } else {
+        IOLog("BALDUR Touch: novatek_ts_fw.bin unavailable in BaldurAddonFw\n");
+    }
+
+    if (ownedFw) {
+        cachedFw = nullptr;
+        IOFreeData(ownedFw, fwLen);
+        ownedFw = nullptr;
+    }
+
+    if (!fwReady) {
+        IOLog("BALDUR Touch: NT36536 firmware init failed after 3 attempts\n");
+        thread_terminate(current_thread());
+        return;
+    }
+
+    // Leave page pointed at EVENT_BUF for fast IRQ packet reads.
+    (void)nvtSetPage(kNvtEventBuf);
+
+    uint32_t irqPolArg = 0u;
+    (void)PE_parse_boot_argn("baldur-touch-irq-pol", &irqPolArg, sizeof(irqPolArg));
+    const uint32_t irqActiveLevel = detectIrqActiveLevel(irqPolArg);
+
+    uint32_t pollAlways = 0u;
+    (void)PE_parse_boot_argn("baldur-touch-poll-always", &pollAlways, sizeof(pollAlways));
+
+    uint32_t rotateArg = 0u;
+    (void)PE_parse_boot_argn("baldur-rotate", &rotateArg, sizeof(rotateArg));
+    const uint32_t rotateDeg = baldurtouch::normalizeRotation(rotateArg);
+
+    bool hidReady = false;
+    for (unsigned tries = 0; tries < 25u; ++tries) {
+        if (baldur_hid_ensure_ready()) {
+            hidReady = true;
+            break;
+        }
+        IOSleep(200);
+    }
+    if (!hidReady) {
+        IOLog("BALDUR Touch: IOHIDDevice adoption unavailable\n");
+        thread_terminate(current_thread());
+        return;
+    }
+    (void)baldur_hid_register_event_driver_match(baldurtouch::kVendorId, baldurtouch::kProductId, false);
+
+    static constexpr baldurtouch::TouchDescriptor kDesc = baldurtouch::kTouchDescriptor;
+    BaldurHidConfig cfg = {};
+    cfg.transport = "SPI";
+    cfg.manufacturer = "Novatek";
+    cfg.product = "BALDUR Touchscreen";
+    cfg.vendorId = baldurtouch::kVendorId;
+    cfg.productId = baldurtouch::kProductId;
+    cfg.locationId = baldurtouch::kLocationId;
+    cfg.primaryUsagePage = 0x01u;  // Generic Desktop
+    cfg.primaryUsage = 0x02u;      // Mouse / Pointer
+    cfg.reportDescriptor = kDesc.bytes;
+    cfg.reportDescriptorLen = kDesc.length;
+    cfg.digitizer = false;
+
+    IOService *hidDev = baldur_hid_create_device(platform, &cfg);
+    if (!hidDev) {
+        IOLog("BALDUR Touch: failed to publish IOHIDDevice\n");
+        thread_terminate(current_thread());
+        return;
+    }
+
+    IOBufferMemoryDescriptor *reportDesc = IOBufferMemoryDescriptor::withCapacity(
+        baldurtouch::kPointerBytes, kIODirectionOut, false);
+    if (!reportDesc) {
+        IOLog("BALDUR Touch: failed to allocate HID report buffer\n");
+        thread_terminate(current_thread());
+        return;
+    }
+    reportDesc->setLength(baldurtouch::kPointerBytes);
+    uint8_t *reportBytes = static_cast<uint8_t *>(reportDesc->getBytesNoCopy());
+
+    const baldurtouch::LogicalPoint dims = baldurtouch::rotateTouchPoint(rotateDeg, 0, 0);
+    baldurtouch::GestureMachine gesture;
+    baldurtouch::GestureConfig gcfg;
+    gcfg.gestures = (gTouchMode >= 2u);
+    gcfg.slopPx = 28;
+    gcfg.scrollPx = 14;
+    gcfg.longPressMs = 550u;
+    baldurtouch::gestureReset(gesture, gcfg, dims.width, dims.height);
+
+    bool hadContacts = false;
+    uint64_t lastPacketMs = 0;
+    uint64_t totalPackets = 0;
+    uint64_t totalReports = 0;
+
+    IOLog("BALDUR Touch: active (mode=%u rot=%u logical=%dx%d irqActive=%u pollAlways=%u)\n",
+          gTouchMode, rotateDeg, dims.width, dims.height, irqActiveLevel, pollAlways ? 1u : 0u);
+
+    for (;;) {
+        const uint32_t pinLevel = rd32(gPinMap[4].va + 4u) & 1u;
+        const bool irqActive = (pinLevel == irqActiveLevel);
+        const uint64_t now = nowMs();
+
+        if (irqActive || pollAlways) {
+            bzero(gPointData, sizeof(gPointData));
+            gPointData[0] = 0;
+            if (nvtSpiRead(gPointData, sizeof(gPointData)) == 0) {
+                if (isRecoveryFrame(gPointData)) {
+                    if (hadContacts) {
+                        hadContacts = false;
+                        baldurtouch::GestureOut out;
+                        baldurtouch::gestureUpdate(gesture, nullptr, 0u, now, out);
+                        emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
+                    }
+                    if (cachedFw && fwLen && nvtUploadFirmware(cachedFw, fwLen)) {
+                        (void)nvtSetPage(kNvtEventBuf);
+                    }
+                    IOSleep(10);
+                    continue;
+                }
+
+                if (validChecksum(gPointData)) {
+                    ++totalPackets;
+                    lastPacketMs = now;
+
+                    bool seenSlot[kNvtMaxTouches] = {};
+                    baldurtouch::GestureContact contacts[kNvtMaxTouches];
+                    unsigned count = 0;
+
+                    for (unsigned i = 0; i < kNvtMaxTouches; ++i) {
+                        const unsigned off = 1u + kNvtTouchRecLen * i;
+                        const uint8_t status = gPointData[off] & 0x7u;
+                        const uint8_t rawId = uint8_t((gPointData[off] >> 3) - 1u);
+                        if (rawId >= kNvtMaxTouches || (status != 1u && status != 2u) || seenSlot[rawId]) {
+                            continue;
+                        }
+                        const uint32_t rx = (uint32_t(gPointData[off + 1u]) << 8) | gPointData[off + 2u];
+                        const uint32_t ry = (uint32_t(gPointData[off + 3u]) << 8) | gPointData[off + 4u];
+                        if (rx > uint32_t(kRawMaxX) || ry > uint32_t(kRawMaxY)) {
+                            continue;
+                        }
+                        seenSlot[rawId] = true;
+
+                        const int32_t px = int32_t((uint64_t(rx) * uint64_t(baldurtouch::kPanelWidth - 1)) /
+                                                   uint64_t(kRawMaxX));
+                        const int32_t py = int32_t((uint64_t(ry) * uint64_t(baldurtouch::kPanelHeight - 1)) /
+                                                   uint64_t(kRawMaxY));
+                        const baldurtouch::LogicalPoint lp = baldurtouch::rotateTouchPoint(rotateDeg, px, py);
+                        contacts[count++] = baldurtouch::GestureContact{uint8_t(rawId + 1u), lp.x, lp.y};
+                    }
+
+                    if (count > 0u || hadContacts) {
+                        hadContacts = (count > 0u);
+                        baldurtouch::GestureOut out;
+                        baldurtouch::gestureUpdate(gesture, contacts, count, now, out);
+                        emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
+                        if (totalPackets == 1u && count > 0u) {
+                            IOLog("BALDUR Touch: first contact (count=%u reports=%llu)\n",
+                                  count, (unsigned long long)totalReports);
+                        }
+                    }
+                }
+            }
+            if (irqActive) {
+                IOSleep(2);
+                continue;
+            }
+        }
+
+        if (hadContacts) {
+            if ((now - lastPacketMs) >= 40u) {
+                hadContacts = false;
+                baldurtouch::GestureOut out;
+                baldurtouch::gestureUpdate(gesture, nullptr, 0u, now, out);
+                emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
+            } else {
+                baldurtouch::GestureOut out;
+                baldurtouch::gestureTick(gesture, now, out);
+                emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
+            }
+        }
+        IOSleep(hadContacts ? 2 : 4);
+    }
+}
+
+}  // namespace
+
+extern "C" void native_baldur_touch_start(void)
+{
+    uint32_t mode = 2u;
+    if (!PE_parse_boot_argn("baldur-touch", &mode, sizeof(mode))) {
+        mode = 2u;
+    }
+    if (!mode) {
+        return;
+    }
+    if (__atomic_exchange_n(&gTouchStarted, 1u, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    gTouchMode = mode;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(touchWorker, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+        printf("BALDUR Touch: worker launched (baldur-touch=%u)\n", mode);
+    } else {
+        printf("BALDUR Touch: worker launch failed\n");
+    }
+}

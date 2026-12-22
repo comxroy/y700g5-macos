@@ -35,6 +35,7 @@ DEFAULT_STOCK_BOOT = ROOT / "dumps" / "backup-2.0.12.088" / "boot_a.img"
 PACK_PHASE2 = ROOT / "scripts" / "pack-phase2-boot.py"
 GPU_FW_REQUIRED = ("gen80200_gmu.bin", "gen80200_sqe.fw", "gen80200_aqe.fw")
 GPU_FW_ZAP = "gen80200_zap.mbn"
+TOUCH_FW = "novatek_ts_fw.bin"
 
 
 def sha256_file(path: Path) -> str:
@@ -142,6 +143,10 @@ def inject_gpu_firmware(
             "(pass --allow-missing-zap to proceed without ZAP firmware)"
         )
 
+    touch_fw_path = gpu_fw_dir / TOUCH_FW
+    if touch_fw_path.is_file():
+        fw_files.append(touch_fw_path)
+
     raw = gpuaddon_path.read_bytes()
     if len(raw) < 24 or raw[:8] != b"NGPUADD2":
         raise SystemExit(f"ERROR: invalid NGPUADD2 magic in {gpuaddon_path}")
@@ -164,7 +169,7 @@ def inject_gpu_firmware(
         cursor += name_pad
         packed = raw[cursor : cursor + packed_size]
         cursor += packed_pad
-        if name.startswith("firmware/gen80200_"):
+        if name.startswith("firmware/gen80200_") or (touch_fw_path.is_file() and name == f"firmware/{TOUCH_FW}"):
             continue
         entries.append((name, mode, raw_size, packed))
 

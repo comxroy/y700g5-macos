@@ -101,7 +101,7 @@ DS3_REQUIRED = [
     ".github/workflows/macos-m3-release.yml",
 ]
 
-# The exact M4 archive order of board.toml [kernel].archives (M4 contract 3.1).
+# The exact M4.5 archive order of board.toml [kernel].archives (M4.5 contract 3).
 EXPECTED_ARCHIVES = [
     "build-corecrypto-14.py",
     "build-corecrypto-14.py --namespace",
@@ -115,6 +115,8 @@ EXPECTED_ARCHIVES = [
     "build-baldur-macos27-services.py",
     "build-baldur-a840.py",
     "build-baldur-gop-display.py",
+    "build-baldur-touch.py",
+    "build-baldur-usbhost.py",
 ]
 
 BALDUR_ARCHIVE_SCRIPTS = (
@@ -125,6 +127,8 @@ BALDUR_ARCHIVE_SCRIPTS = (
     "build-baldur-macos27-services.py",
     "build-baldur-a840.py",
     "build-baldur-gop-display.py",
+    "build-baldur-touch.py",
+    "build-baldur-usbhost.py",
 )
 
 M3_LD_ARCHIVES = (
@@ -134,6 +138,8 @@ M3_LD_ARCHIVES = (
     "{tree}/build/baldur-macos27-services/libBaldurMacos27Services.a",
     "{tree}/build/baldur-a840/libBaldurA840.a",
     "{tree}/build/baldur-gop-display/libBaldurGopDisplay.a",
+    "{tree}/build/baldur-touch/libBaldurTouch.a",
+    "{tree}/build/baldur-usbhost/libBaldurUsbHost.a",
 )
 
 M3_CFLAGS = (
@@ -143,6 +149,8 @@ M3_CFLAGS = (
     "-DXNU_BALDUR_OWNER_AUTH_OPEN=1",
     "-DXNU_BALDUR_MACOS27_SERVICES=1",
     "-DXNU_BALDUR_A840=1",
+    "-DXNU_BALDUR_TOUCH=1",
+    "-DXNU_BALDUR_USBHOST=1",
 )
 
 M3_KCONFIG = (
@@ -178,6 +186,8 @@ M3_PKG_DIRS = (
     "package/BaldurA840",
     "package/BaldurGopDisplay",
     "package/BaldurSoftMetal",
+    "package/BaldurTouch",
+    "package/BaldurUsbHost",
 )
 M3_PKG_FILES = (
     "scripts/build-baldur-source-storage.py",
@@ -186,6 +196,10 @@ M3_PKG_FILES = (
     "scripts/build-baldur-adreno-metal.py",
     "scripts/build-baldur-gop-display.py",
     "scripts/build-baldur-soft-metal.py",
+    "scripts/baldur_hid_abi.py",
+    "scripts/build-baldur-touch.py",
+    "scripts/baldur_xhci_abi.py",
+    "scripts/build-baldur-usbhost.py",
     "scripts/legacy-display-26C5035r.json",
     "scripts/net-ether-26C5035r.json",
 )
@@ -200,6 +214,10 @@ M3_STRONG_SYMBOLS = (
     ("package/BaldurMacos27Services", "native_baldur_services_start"),
     ("package/BaldurMacos27Services", "native_exit_trace"),
     ("package/BaldurA840", "native_baldur_a840_start"),
+    ("package/BaldurUsbCdc", "baldur_usb_cdc_quiesce"),
+    ("package/BaldurUsbCdc", "baldur_usb_cdc_smmu_bypass"),
+    ("package/BaldurTouch", "native_baldur_touch_start"),
+    ("package/BaldurUsbHost", "native_baldur_usbhost_start"),
 )
 
 EARLY_CONSOLE_FALLBACK_SYMBOLS = (
@@ -216,6 +234,13 @@ RESIDUE_SCOPE = (
     "dts",
     "package/BaldurEarlyConsole",
     "package/BaldurUsbCdc",
+    "package/BaldurGopDisplay",
+    "package/BaldurMacos27Services",
+    "package/BaldurTouch",
+    "package/BaldurUsbHost",
+    "scripts/build-baldur-gop-display.py",
+    "scripts/build-baldur-touch.py",
+    "scripts/build-baldur-usbhost.py",
     "scripts/pack-m3-stage2-boot.py",
     "tools/baldur_bootargs.py",
     "tools/ci_audit.py",
@@ -248,6 +273,8 @@ WORKFLOW_BALDUR_ARCHIVES = (
     "libBaldurMacos27Services.a",
     "libBaldurA840.a",
     "libBaldurGopDisplay.a",
+    "libBaldurTouch.a",
+    "libBaldurUsbHost.a",
 )
 
 M3_ARTIFACTS = (
@@ -490,7 +517,7 @@ def check_references(root: Path, skip_ds2: bool, skip_m3_pkgs: bool, errors: lis
                 archives = []
             if list(archives) != EXPECTED_ARCHIVES:
                 errors.append(
-                    "board.toml [kernel].archives is not the exact 12-entry M4 order: "
+                    "board.toml [kernel].archives is not the exact 14-entry M4.5 order: "
                     f"got {archives!r}"
                 )
             scripts = set()
@@ -678,7 +705,8 @@ def check_m3_packages(root: Path, skip_m3_pkgs: bool, errors: list[str]) -> None
         return
 
     for script in ("build-baldur-source-storage.py", "build-baldur-macos27-services.py",
-                   "build-baldur-a840.py", "build-baldur-gop-display.py"):
+                   "build-baldur-a840.py", "build-baldur-gop-display.py",
+                   "build-baldur-touch.py", "build-baldur-usbhost.py"):
         text = read_text(root / "scripts" / script)
         if "coalesce_weak_for_fixup_chains" not in text:
             errors.append(f"scripts/{script} does not call coalesce_weak_for_fixup_chains()")

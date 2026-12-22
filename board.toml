@@ -43,6 +43,8 @@ archives = [
   "build-baldur-macos27-services.py",
   "build-baldur-a840.py",
   "build-baldur-gop-display.py",
+  "build-baldur-touch.py",
+  "build-baldur-usbhost.py",
 ]
 
 [package.defconfig]
@@ -126,6 +128,11 @@ kernel_args = [
   "acm_fastsim=1",
   "kc-segment-release=0",
   "baldur-gop=1",
+  "baldur-rotate=90",
+  "baldur-touch=2",
+  "baldur-usbhost=1",
+  "baldur-usbhost-delay=8",
+  "baldur-usb-port=2",
   "offline-legacy-gop=1",
   "offline-legacy-unit-scale=2",
   "offline-legacy-validate=1",

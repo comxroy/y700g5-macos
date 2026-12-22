@@ -39,13 +39,22 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 
-/* Build a 128-byte EDID 1.4 block for the TB323FU 8.8-inch 1904x3040@60 Hz
- * internal portrait panel (369.50 MHz, 12x19 cm) so CoreDisplay / WindowServer
- * attaches IODisplayConnect cleanly without depending on UEFI EDID handoff. */
-static OSData *baldur_display_edid(void)
+static unsigned baldur_rotate_mode(void)
+{
+    unsigned rot = 0;
+    PE_parse_boot_argn("baldur-rotate", &rot, sizeof(rot));
+    return (rot == 90u || rot == 180u || rot == 270u) ? rot : 0u;
+}
+
+/* Build a 128-byte EDID 1.4 block for the TB323FU 8.8-inch internal panel
+ * (portrait 1904x3040@60 Hz or landscape 3040x1904@60 Hz when rotated 90/270)
+ * so CoreDisplay / WindowServer attaches IODisplayConnect cleanly without
+ * depending on UEFI EDID handoff. */
+static OSData *baldur_display_edid(unsigned rot)
 {
     uint8_t e[128] = {0};
     uint32_t sum = 0;
+    const bool landscape = (rot == 90u || rot == 270u);
 
     e[0] = 0x00; e[1] = 0xFF; e[2] = 0xFF; e[3] = 0xFF;
     e[4] = 0xFF; e[5] = 0xFF; e[6] = 0xFF; e[7] = 0x00;
@@ -55,19 +64,32 @@ static OSData *baldur_display_edid(void)
     e[16] = 0x01; e[17] = 0x1E;            /* week 1, 2026 */
     e[18] = 0x01; e[19] = 0x04;            /* EDID 1.4 */
     e[20] = 0xA5;                          /* digital, 8 bpc, DisplayPort */
-    e[21] = 12; e[22] = 19;                /* 12 x 19 cm (8.8" portrait) */
+    if (landscape) {
+        e[21] = 19; e[22] = 12;            /* 19 x 12 cm (8.8" landscape) */
+    } else {
+        e[21] = 12; e[22] = 19;            /* 12 x 19 cm (8.8" portrait) */
+    }
     e[23] = 120;                           /* gamma 2.2 */
     e[24] = 0x06;                          /* RGB 4:4:4, standard sRGB default (0x04), preferred timing (0x02) */
     e[25] = 0xEE; e[26] = 0x91; e[27] = 0xA3; e[28] = 0x54; e[29] = 0x4C;
     e[30] = 0x99; e[31] = 0x26; e[32] = 0x0F; e[33] = 0x50; e[34] = 0x54;
     /* no established or standard timings */
     for (int i = 38; i < 54; i += 2) { e[i] = 0x01; e[i + 1] = 0x01; }
-    /* detailed timing: 1904x3040@60, 1984x3104 total, 369.50 MHz (0x9056 * 10 kHz) */
-    e[54] = 0x56; e[55] = 0x90;
-    e[56] = 0x70; e[57] = 0x50; e[58] = 0x70;
-    e[59] = 0xE0; e[60] = 0x40; e[61] = 0xB0;
-    e[62] = 0x18; e[63] = 0x20; e[64] = 0x88; e[65] = 0x00;
-    e[66] = 0x77; e[67] = 0xBE; e[68] = 0x00;
+    if (landscape) {
+        /* detailed timing: 3040x1904@60, 3120x1968 total, 368.41 MHz (0x8FE9 * 10 kHz) */
+        e[54] = 0xE9; e[55] = 0x8F;
+        e[56] = 0xE0; e[57] = 0x50; e[58] = 0xB0;
+        e[59] = 0x70; e[60] = 0x40; e[61] = 0x70;
+        e[62] = 0x18; e[63] = 0x20; e[64] = 0x88; e[65] = 0x00;
+        e[66] = 0xBE; e[67] = 0x78; e[68] = 0x00;
+    } else {
+        /* detailed timing: 1904x3040@60, 1984x3104 total, 369.50 MHz (0x9056 * 10 kHz) */
+        e[54] = 0x56; e[55] = 0x90;
+        e[56] = 0x70; e[57] = 0x50; e[58] = 0x70;
+        e[59] = 0xE0; e[60] = 0x40; e[61] = 0xB0;
+        e[62] = 0x18; e[63] = 0x20; e[64] = 0x88; e[65] = 0x00;
+        e[66] = 0x77; e[67] = 0xBE; e[68] = 0x00;
+    }
     e[69] = 0x00; e[70] = 0x00; e[71] = 0x1E;
     /* monitor name descriptor */
     e[72] = 0x00; e[73] = 0x00; e[74] = 0x00; e[75] = 0xFC; e[76] = 0x00;
@@ -674,11 +696,12 @@ extern "C" void native_baldur_gop_display_start(void)
     display->setName("IOMobileFramebuffer");
     /* pl50: NativeLegacyDisplay's IODisplay attach reads this before it builds
      * the panel object; without it the post-start attach thread bails out. */
-    OSData *edid = baldur_display_edid();
+    const unsigned rot = baldur_rotate_mode();
+    OSData *edid = baldur_display_edid(rot);
     if (edid) {
         bool published = display->setProperty("NativeDisplayEDID", edid);
-        printf("BALDUR GopDisplay: NativeDisplayEDID %u bytes -> %d\n",
-               (unsigned)edid->getLength(), published ? 1 : 0);
+        printf("BALDUR GopDisplay: NativeDisplayEDID %u bytes (rotate=%u) -> %d\n",
+               (unsigned)edid->getLength(), rot, published ? 1 : 0);
         edid->release();
     } else {
         printf("BALDUR GopDisplay: NativeDisplayEDID allocation failed\n");

@@ -1,0 +1,921 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// BALDUR (TB323FU / SM8850P) DWC3 xHCI USB Host driver:
+//  - Registers the 3 macOS 27.3 USB HID IOCatalogue personalities
+//    (IOUSBHostHIDDevice class 3 subclass 0/1 + IOHIDEventDriver Transport=USB).
+//  - Quiesces BaldurUsbCdc and switches APPS SMMU SID 0x40 to Stage-1 bypass
+//    (CBA2R=1, CBAR=0x1f300, SCTLR=0) for full 1:1 physical DMA pass-through.
+//  - Switches DWC3 (0x0a600000) + QSCRATCH (0x0a6f8800) cleanly to Host mode,
+//    halts and HCRST-resets xHCI, and attaches runtime-adopted BaldurXhciHost
+//    onto deferred BaldurUsbHostNub ("usb-host0").
+//  - Controls TB323FU dual USB-C HS port mux on TLMM GPIO 30 (0x0f100000 + 30*0x1000):
+//      0 = short-edge bottom (USB 3.2 + HS)
+//      1 = long-edge side (USB 2.0)
+//      2 = auto-scan (default: start at 0, toggle every 4s when all ports CCS==0,
+//          latch onto connected port and only resume toggling if disconnected > 8s).
+#include <IOKit/IOCatalogue.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <libkern/OSKextLib.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSSymbol.h>
+#include <machine/machine_routines.h>
+#include <mach/kmod.h>
+#include <pexpert/pexpert.h>
+#include <stdint.h>
+#include <string.h>
+
+extern kmod_info_t g_kernel_kmod_info;
+extern "C" void baldur_usbhost_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurUsbHost.cpp");
+extern "C" bool baldur_xhcihost_register(void);
+extern "C" void baldur_usb_cdc_quiesce(void) __attribute__((weak_import));
+extern "C" int baldur_usb_cdc_smmu_bypass(void) __attribute__((weak_import));
+
+namespace {
+
+constexpr uint64_t kDwc3Phys = 0x0a600000ull;
+constexpr uint32_t kDwc3MapBytes = 0x10000u;
+constexpr uint32_t kXhciWindowBytes = 0x8000u;
+
+constexpr uint64_t kQscratchPhys = 0x0a6f8800ull;
+constexpr uint64_t kTlmmBasePhys = 0x0f100000ull;
+constexpr uint32_t kUsbMuxGpio = 30u;
+
+constexpr uint64_t kAppsSmmuPhys = 0x15000000ull;
+constexpr uint32_t kAppsSmmuBytes = 0x200000u;
+constexpr uint32_t kUsbSmmuSid = 0x40u;
+
+/* DWC3 global & device register offsets */
+constexpr uint32_t kDwcGctl = 0xc110u;
+constexpr uint32_t kDwcGsts = 0xc118u;
+constexpr uint32_t kDwcGuctl1 = 0xc11cu;
+constexpr uint32_t kDwcGsnpsid = 0xc120u;
+constexpr uint32_t kDwcGuctl = 0xc12cu;
+constexpr uint32_t kDwcGusb2PhyCfg = 0xc200u;
+constexpr uint32_t kDwcGusb3PipeCtl = 0xc2c0u;
+constexpr uint32_t kDwcGevntSiz0 = 0xc408u;
+constexpr uint32_t kDwcDctl = 0xc704u;
+constexpr uint32_t kDwcDsts = 0xc70cu;
+
+/* xHCI operational registers (from CAPLENGTH) */
+constexpr uint32_t kXhciOpUsbCmd = 0x00u;
+constexpr uint32_t kXhciOpUsbSts = 0x04u;
+constexpr uint32_t kXhciOpPortBase = 0x400u;
+constexpr uint32_t kXhciOpPortStride = 0x10u;
+
+/* APPS SMMU (qsmmu-v500) registers */
+constexpr uint32_t kSmmuSmrBase = 0x800u;
+constexpr uint32_t kSmmuS2crBase = 0xc00u;
+constexpr uint32_t kSmmuCbarBypass = 0x1f300u;
+constexpr uint32_t kSmmuFsrFaultMask = 0xc00001feu;
+
+uint32_t gUsbHostStarted = 0;
+bool gHidPersonalitiesAdded = false;
+
+IOMemoryMap *gDwcMap = nullptr;
+IOMemoryMap *gQsMap = nullptr;
+IOMemoryMap *gTlmmMap = nullptr;
+uintptr_t gDwcVa = 0;
+uintptr_t gQsVa = 0;
+uintptr_t gTlmmVa = 0;
+
+uint32_t gPortMode = 2u;   /* 0 = short-edge, 1 = long-edge, 2 = auto */
+uint32_t gActivePort = 0u;
+
+struct PolledIrqState {
+    IOInterruptAction action;
+    OSObject *target;
+    void *refCon;
+    IOService *nub;
+    volatile uint32_t enabled;
+    volatile uint32_t inFlight;
+    volatile uint32_t closed;
+    volatile uint32_t pollThreadStarted;
+    volatile uint64_t delivered;
+};
+PolledIrqState gIrq = {nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0};
+uint32_t gIrqWaitToken = 0;
+
+inline uint32_t rd32(uintptr_t addr)
+{
+    uint32_t val = 0;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(val) : "r"(addr) : "memory");
+    return val;
+}
+
+inline void wr32(uintptr_t addr, uint32_t val)
+{
+    __asm__ volatile("str %w0, [%1]" : : "r"(val), "r"(addr) : "memory");
+}
+
+inline void dsbSy(void)
+{
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+uint64_t nowMs(void)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ull;
+}
+
+bool mapMmioRange(uint64_t physAddr, uint32_t bytes, IOMemoryMap **outMap, uintptr_t *outVa)
+{
+    const uint64_t pageBase = physAddr & ~0xfffull;
+    const uint32_t offset = (uint32_t)(physAddr - pageBase);
+    const uint32_t mapLen = (offset + bytes + 0xfffu) & ~0xfffu;
+    IODeviceMemory *mem = IODeviceMemory::withRange(pageBase, mapLen);
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(mem);
+    if (!map) {
+        return false;
+    }
+    *outMap = map;
+    *outVa = (uintptr_t)map->getVirtualAddress() + offset;
+    return true;
+}
+
+void pollIrqWorker(void *, wait_result_t)
+{
+    thread_set_thread_name(current_thread(), "baldur-usbhost-irq");
+    for (;;) {
+        const uint32_t closed = __atomic_load_n(&gIrq.closed, __ATOMIC_SEQ_CST);
+        const uint32_t enabled = __atomic_load_n(&gIrq.enabled, __ATOMIC_SEQ_CST);
+        const IOInterruptAction act = __atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE);
+        if (closed || !enabled || !act) {
+            assert_wait_timeout((event_t)&gIrqWaitToken, THREAD_UNINT, 50u, NSEC_PER_MSEC);
+            thread_block(THREAD_CONTINUE_NULL);
+            continue;
+        }
+        IOSleep(1u);
+        const boolean_t wasInt = ml_set_interrupts_enabled(FALSE);
+        __atomic_add_fetch(&gIrq.inFlight, 1u, __ATOMIC_SEQ_CST);
+        IOInterruptAction liveAct = nullptr;
+        OSObject *tgt = nullptr;
+        void *rc = nullptr;
+        IOService *n = nullptr;
+        if (!__atomic_load_n(&gIrq.closed, __ATOMIC_SEQ_CST) &&
+            __atomic_load_n(&gIrq.enabled, __ATOMIC_SEQ_CST)) {
+            liveAct = __atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE);
+            tgt = gIrq.target;
+            rc = gIrq.refCon;
+            n = gIrq.nub;
+        }
+        if (liveAct) {
+            liveAct(tgt, rc, n, 0);
+            __atomic_add_fetch(&gIrq.delivered, 1u, __ATOMIC_RELAXED);
+        }
+        __atomic_sub_fetch(&gIrq.inFlight, 1u, __ATOMIC_SEQ_CST);
+        ml_set_interrupts_enabled(wasInt);
+    }
+}
+
+void ensurePollThreadStarted(void)
+{
+    if (__atomic_exchange_n(&gIrq.pollThreadStarted, 1u, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    thread_t t = nullptr;
+    if (kernel_thread_start(pollIrqWorker, nullptr, &t) == KERN_SUCCESS) {
+        thread_deallocate(t);
+    } else {
+        __atomic_store_n(&gIrq.pollThreadStarted, 0u, __ATOMIC_RELEASE);
+        printf("BALDUR UsbHost: failed to start polled IRQ thread\n");
+    }
+}
+
+bool setDictStr(OSDictionary *d, const char *k, const char *v)
+{
+    OSString *s = OSString::withCString(v);
+    if (!s) {
+        return false;
+    }
+    const bool ok = d->setObject(k, s);
+    s->release();
+    return ok;
+}
+
+bool setDictU32(OSDictionary *d, const char *k, uint32_t v)
+{
+    OSNumber *n = OSNumber::withNumber(v, 32);
+    if (!n) {
+        return false;
+    }
+    const bool ok = d->setObject(k, n);
+    n->release();
+    return ok;
+}
+
+OSDictionary *makeUsbHidIfaceMatch(uint32_t subClass)
+{
+    OSDictionary *d = OSDictionary::withCapacity(8);
+    if (!d) {
+        return nullptr;
+    }
+    if (!setDictStr(d, "CFBundleIdentifier", "com.apple.driver.usb.IOUSBHostHIDDevice") ||
+        !setDictStr(d, "IOClass", "IOUSBHostHIDDevice") ||
+        !setDictStr(d, "IOProviderClass", "IOUSBHostInterface") ||
+        !setDictU32(d, "bInterfaceClass", 3u) ||
+        !setDictU32(d, "bInterfaceSubClass", subClass) ||
+        !setDictU32(d, "IOProbeScore", 2000u) ||
+        !setDictStr(d, "HIDDefaultBehavior", "")) {
+        d->release();
+        return nullptr;
+    }
+    return d;
+}
+
+OSDictionary *makeUsbHidEventDriverMatch(void)
+{
+    static const uint32_t kPairs[5][2] = {
+        {1u, 1u},   /* Generic Desktop: Pointer */
+        {1u, 2u},   /* Generic Desktop: Mouse */
+        {1u, 6u},   /* Generic Desktop: Keyboard */
+        {1u, 7u},   /* Generic Desktop: Keypad */
+        {12u, 1u},  /* Consumer: Consumer Control */
+    };
+    OSDictionary *d = OSDictionary::withCapacity(8);
+    OSDictionary *propMatch = OSDictionary::withCapacity(2);
+    OSArray *pairs = OSArray::withCapacity(5);
+    if (!d || !propMatch || !pairs) {
+        OSSafeReleaseNULL(d);
+        OSSafeReleaseNULL(propMatch);
+        OSSafeReleaseNULL(pairs);
+        return nullptr;
+    }
+    bool ok = setDictStr(propMatch, "Transport", "USB");
+    for (unsigned i = 0; ok && i < 5u; ++i) {
+        OSDictionary *p = OSDictionary::withCapacity(2);
+        ok = p && setDictU32(p, "DeviceUsagePage", kPairs[i][0]) &&
+             setDictU32(p, "DeviceUsage", kPairs[i][1]) && pairs->setObject(p);
+        OSSafeReleaseNULL(p);
+    }
+    ok = ok &&
+         setDictStr(d, "CFBundleIdentifier", "com.apple.iokit.IOHIDFamily") &&
+         setDictStr(d, "IOClass", "IOHIDEventDriver") &&
+         setDictStr(d, "IOProviderClass", "IOHIDInterface") &&
+         d->setObject("IOPropertyMatch", propMatch) &&
+         d->setObject("DeviceUsagePairs", pairs) &&
+         setDictU32(d, "IOProbeScore", 2000u);
+    propMatch->release();
+    pairs->release();
+    if (!ok) {
+        d->release();
+        return nullptr;
+    }
+    return d;
+}
+
+void registerUsbHidPersonalities(void)
+{
+    if (gHidPersonalitiesAdded || !gIOCatalogue) {
+        return;
+    }
+    OSArray *arr = OSArray::withCapacity(3);
+    OSDictionary *m0 = makeUsbHidIfaceMatch(0u);
+    OSDictionary *m1 = makeUsbHidIfaceMatch(1u);
+    OSDictionary *m2 = makeUsbHidEventDriverMatch();
+    if (arr && m0 && m1 && m2) {
+        arr->setObject(m0);
+        arr->setObject(m1);
+        arr->setObject(m2);
+        const bool added = gIOCatalogue->addDrivers(arr, true);
+        gHidPersonalitiesAdded = added;
+        printf("BALDUR UsbHost: registered 3 USB HID IOCatalogue personalities -> %s\n",
+               added ? "OK" : "FAILED");
+    } else {
+        printf("BALDUR UsbHost: failed to build USB HID personality dicts\n");
+    }
+    OSSafeReleaseNULL(m0);
+    OSSafeReleaseNULL(m1);
+    OSSafeReleaseNULL(m2);
+    OSSafeReleaseNULL(arr);
+}
+
+bool setupAppsSmmuBypass(void)
+{
+    IOMemoryMap *smmuMap = nullptr;
+    uintptr_t smmu = 0;
+    if (!mapMmioRange(kAppsSmmuPhys, kAppsSmmuBytes, &smmuMap, &smmu)) {
+        printf("BALDUR UsbHost: APPS SMMU map failed\n");
+        return false;
+    }
+
+    const uint32_t cr0 = rd32(smmu + 0x00u);
+    const uint32_t id0 = rd32(smmu + 0x20u);
+    const uint32_t id1 = rd32(smmu + 0x24u);
+    const uint32_t id2 = rd32(smmu + 0x28u);
+    const uint32_t streams = id0 & 0xffu;
+    const uint32_t banks = id1 & 0xffu;
+    const uint32_t stage2 = (id1 >> 16) & 0xffu;
+    const uint32_t exids = (cr0 >> 3) & 1u;
+    const uint32_t shift = (id1 & 0x80000000u) ? 16u : 12u;
+    const uint32_t pages = 2u << ((id1 >> 28) & 7u);
+    const uint32_t gr1 = 1u << shift;
+
+    if ((cr0 & 1u) != 0u || (id0 & 0x48000000u) != 0x48000000u || (id2 & 0x1000u) == 0u ||
+        (exids && !(id0 & (1u << 8))) || streams == 0u || streams > 128u ||
+        banks == 0u || banks > 128u || stage2 >= banks ||
+        ((uint64_t)(pages + banks) << shift) > kAppsSmmuBytes) {
+        printf("BALDUR UsbHost: SMMU ID unsupported cr0=%08x id0=%08x id1=%08x id2=%08x\n",
+               cr0, id0, id1, id2);
+        smmuMap->release();
+        return false;
+    }
+
+    uint8_t used[128];
+    memset(used, 0, sizeof(used));
+    uint32_t slot = 0xffffffffu;
+    uint32_t freeSlot = 0xffffffffu;
+    uint32_t matches = 0u;
+    uint32_t matchMask = 0u;
+
+    for (uint32_t i = 0u; i < streams; ++i) {
+        const uint32_t v = rd32(smmu + kSmmuSmrBase + 4u * i);
+        const uint32_t c = rd32(smmu + kSmmuS2crBase + 4u * i);
+        const uint32_t valid = exids ? ((c >> 10) & 1u) : ((v >> 31) & 1u);
+        if (!valid) {
+            if (freeSlot == 0xffffffffu) {
+                freeSlot = i;
+            }
+            continue;
+        }
+        if ((c & 0xffu) < banks) {
+            used[c & 0xffu] = 1u;
+        }
+        const uint32_t mask = (v >> 16) & (exids ? 0xffffu : 0x7fffu);
+        const uint32_t sid = v & (exids ? 0xffffu : 0x7fffu);
+        if ((kUsbSmmuSid & ~mask) == (sid & ~mask)) {
+            ++matches;
+            slot = i;
+            matchMask = mask;
+        }
+    }
+
+    if (matches > 1u || (matches == 1u && matchMask != 0u)) {
+        printf("BALDUR UsbHost: SMMU SID 0x%x ambiguous matches=%u mask=%#x\n",
+               kUsbSmmuSid, matches, matchMask);
+        smmuMap->release();
+        return false;
+    }
+    if (matches == 0u) {
+        if (freeSlot == 0xffffffffu) {
+            printf("BALDUR UsbHost: SMMU no free stream slot\n");
+            smmuMap->release();
+            return false;
+        }
+        slot = freeSlot;
+    }
+
+    for (uint32_t i = 0u; i < banks; ++i) {
+        if (!used[i]) {
+            continue;
+        }
+        const uint32_t cbar = rd32(smmu + gr1 + 4u * i);
+        if (((cbar >> 16) & 3u) == 3u && ((cbar >> 8) & 0xffu) < banks) {
+            used[(cbar >> 8) & 0xffu] = 1u;
+        }
+    }
+
+    uint32_t bank = 0xffffffffu;
+    if (banks > stage2 + 1u) {
+        for (uint32_t i = banks - 1u; i-- > stage2;) {
+            if (i == 0u || used[i]) {
+                continue;
+            }
+            const uint32_t cb = (pages + i) << shift;
+            if ((rd32(smmu + cb) & 1u) != 0u) {
+                continue;
+            }
+            if ((rd32(smmu + cb + 0x58u) & kSmmuFsrFaultMask) == 0u) {
+                bank = i;
+                break;
+            }
+        }
+    }
+    if (bank == 0xffffffffu) {
+        printf("BALDUR UsbHost: SMMU no free context bank for SID 0x%x\n", kUsbSmmuSid);
+        smmuMap->release();
+        return false;
+    }
+
+    const uint32_t cb = (pages + bank) << shift;
+    wr32(smmu + gr1 + 0x800u + 4u * bank, 1u);           /* CBA2R = 1 */
+    dsbSy();
+    wr32(smmu + gr1 + 4u * bank, kSmmuCbarBypass);        /* CBAR = 0x1f300 */
+    dsbSy();
+    wr32(smmu + cb + 0x58u, 0xffffffffu);                 /* clear stale FSR */
+    wr32(smmu + cb, 0u);                                  /* SCTLR = 0 (1:1 bypass) */
+    dsbSy();
+
+    if (exids) {
+        wr32(smmu + kSmmuSmrBase + 4u * slot, kUsbSmmuSid);
+        dsbSy();
+        wr32(smmu + kSmmuS2crBase + 4u * slot, bank | (1u << 10));
+    } else {
+        wr32(smmu + kSmmuS2crBase + 4u * slot, bank);
+        dsbSy();
+        wr32(smmu + kSmmuSmrBase + 4u * slot, 0x80000000u | kUsbSmmuSid);
+    }
+    dsbSy();
+
+    printf("BALDUR UsbHost: SMMU SID 0x%x direct bypass slot=%u bank=%u (CBA2R=1 CBAR=0x%x SCTLR=0)\n",
+           kUsbSmmuSid, slot, bank, kSmmuCbarBypass);
+    smmuMap->release();
+    return true;
+}
+
+void selectUsbPort(uint32_t port)
+{
+    const uint32_t sel = port ? 1u : 0u;
+    if (!gTlmmVa) {
+        return;
+    }
+    const uint32_t io = (rd32(gTlmmVa + 0x04u) & ~(1u << 1)) | (sel << 1);
+    wr32(gTlmmVa + 0x04u, io);
+    dsbSy();
+    /* Preserve drive [8:6], set func=0 [5:2], pull-down=1 [1:0], OE=1 (bit 9). */
+    const uint32_t cfg = (rd32(gTlmmVa + 0x00u) & ~((0xfu << 2) | 0x3u)) | 0x1u | (1u << 9);
+    wr32(gTlmmVa + 0x00u, cfg);
+    dsbSy();
+    gActivePort = sel;
+    printf("BALDUR UsbHost: TLMM GPIO %u -> %u (%s)\n",
+           kUsbMuxGpio, sel, sel ? "long-edge side HS" : "short-edge bottom SS+HS");
+}
+
+bool switchDwc3ToHost(uint32_t *outMaxPorts, uintptr_t *outOpBase)
+{
+    const uint32_t gsnpsid = rd32(gDwcVa + kDwcGsnpsid);
+    const uint32_t ip = gsnpsid >> 16;
+    if (ip != 0x5533u && ip != 0x3331u && ip != 0x3332u) {
+        printf("BALDUR UsbHost: unexpected DWC3 GSNPSID=%08x\n", gsnpsid);
+        return false;
+    }
+
+    /* Mask DWC3 device event interrupt during role transition. */
+    wr32(gDwcVa + kDwcGevntSiz0, rd32(gDwcVa + kDwcGevntSiz0) | (1u << 31));
+    dsbSy();
+
+    /* 1. Clear DCTL.RUN_STOP (bit 31 at 0xc704), wait DSTS.DEVCTRLHLT (bit 22 at 0xc70c) up to 50 ms. */
+    uint32_t dctl = rd32(gDwcVa + kDwcDctl) & ~(0xfu << 5);
+    if (dctl & (1u << 31)) {
+        wr32(gDwcVa + kDwcDctl, dctl & ~(1u << 31));
+        dsbSy();
+    }
+    bool halted = false;
+    for (unsigned t = 0; t < 500u; ++t) {
+        if (rd32(gDwcVa + kDwcDsts) & (1u << 22)) {
+            halted = true;
+            break;
+        }
+        IODelay(100u);
+    }
+    if (!halted) {
+        printf("BALDUR UsbHost: warning DWC3 DSTS.DEVCTRLHLT not set within 50 ms (dsts=%08x)\n",
+               rd32(gDwcVa + kDwcDsts));
+    }
+
+    /* 2. Clear QSCRATCH device VBUS overrides. */
+    wr32(gQsVa + 0x10u, rd32(gQsVa + 0x10u) & ~((1u << 20) | (1u << 28)));
+    dsbSy();
+    wr32(gQsVa + 0x30u, rd32(gQsVa + 0x30u) & ~(1u << 24));
+    dsbSy();
+
+    /* 3. Pulse DCTL.CSFTRST (bit 30 at 0xc704), wait clear up to 100 ms. */
+    dctl = (rd32(gDwcVa + kDwcDctl) & ~((1u << 31) | (0xfu << 5))) | (1u << 30);
+    wr32(gDwcVa + kDwcDctl, dctl);
+    dsbSy();
+    bool csftrstOk = false;
+    for (unsigned t = 0; t < 100u; ++t) {
+        if ((rd32(gDwcVa + kDwcDctl) & (1u << 30)) == 0u) {
+            csftrstOk = true;
+            break;
+        }
+        IOSleep(1u);
+    }
+    if (!csftrstOk) {
+        printf("BALDUR UsbHost: DCTL.CSFTRST timeout (dctl=%08x)\n", rd32(gDwcVa + kDwcDctl));
+        return false;
+    }
+    IOSleep(50u);
+
+    /* 4. Clear GUSB2PHYCFG (0xc200) SUSPHY/ENBLSLPM; clear GUSB3PIPECTL (0xc2c0) SUSPHY. */
+    wr32(gDwcVa + kDwcGusb2PhyCfg, rd32(gDwcVa + kDwcGusb2PhyCfg) & ~((1u << 6) | (1u << 8)));
+    dsbSy();
+    wr32(gDwcVa + kDwcGusb3PipeCtl, rd32(gDwcVa + kDwcGusb3PipeCtl) & ~(1u << 17));
+    dsbSy();
+
+    /* 5. Set GCTL (0xc110): PRTCAPDIR=1 (bits 13:12 = 1), DSBLCLKGTNG=1 (bit 0). */
+    uint32_t gctl = rd32(gDwcVa + kDwcGctl);
+    gctl = (gctl & ~(3u << 12)) | (1u << 12) | (1u << 0);
+    wr32(gDwcVa + kDwcGctl, gctl);
+    dsbSy();
+
+    /* 6. Set GUCTL (0xc12c) HSTINAUTORETRY (bit 14); set GUCTL1 (0xc11c) RESUME_OPMODE_HS_HOST (bit 10). */
+    wr32(gDwcVa + kDwcGuctl, rd32(gDwcVa + kDwcGuctl) | (1u << 14));
+    dsbSy();
+    wr32(gDwcVa + kDwcGuctl1, rd32(gDwcVa + kDwcGuctl1) | (1u << 10));
+    dsbSy();
+
+    bool curmodHost = false;
+    for (unsigned t = 0; t < 100u; ++t) {
+        if ((rd32(gDwcVa + kDwcGsts) & 3u) == 1u) {
+            curmodHost = true;
+            break;
+        }
+        IODelay(100u);
+    }
+
+    /* 7. Halt xHCI (USBCMD bit 0 = 0, wait USBSTS bit 0 = 1) and run HCRST (USBCMD bit 1 = 1, wait HCRST==0 && CNR==0). */
+    const uint32_t capLen = rd32(gDwcVa + 0x00u) & 0xffu;
+    const uint32_t hcsParams1 = rd32(gDwcVa + 0x04u);
+    const uint32_t maxPorts = (hcsParams1 >> 24) & 0xffu;
+    if (capLen < 0x20u || capLen >= 0x400u || maxPorts == 0u) {
+        printf("BALDUR UsbHost: invalid xHCI capLen=%#x maxPorts=%u\n", capLen, maxPorts);
+        return false;
+    }
+    const uintptr_t op = gDwcVa + capLen;
+
+    for (unsigned t = 0; t < 500u; ++t) {
+        if ((rd32(op + kXhciOpUsbSts) & (1u << 11)) == 0u) {
+            break;
+        }
+        IOSleep(1u);
+    }
+
+    if ((rd32(op + kXhciOpUsbSts) & 1u) == 0u) {
+        wr32(op + kXhciOpUsbCmd, rd32(op + kXhciOpUsbCmd) & ~((1u << 0) | (1u << 2)));
+        dsbSy();
+        bool xhciHalted = false;
+        for (unsigned t = 0; t < 100u; ++t) {
+            if (rd32(op + kXhciOpUsbSts) & 1u) {
+                xhciHalted = true;
+                break;
+            }
+            IOSleep(1u);
+        }
+        if (!xhciHalted) {
+            printf("BALDUR UsbHost: xHCI halt timeout (usbsts=%08x)\n", rd32(op + kXhciOpUsbSts));
+            return false;
+        }
+    }
+
+    wr32(op + kXhciOpUsbCmd, (rd32(op + kXhciOpUsbCmd) & ~((1u << 0) | (1u << 2))) | (1u << 1));
+    dsbSy();
+    IOSleep(1u);
+
+    bool hcrstDone = false;
+    for (unsigned t = 0; t < 1000u; ++t) {
+        const uint32_t cmd = rd32(op + kXhciOpUsbCmd);
+        const uint32_t sts = rd32(op + kXhciOpUsbSts);
+        if ((cmd & (1u << 1)) == 0u && (sts & (1u << 11)) == 0u) {
+            hcrstDone = true;
+            break;
+        }
+        IOSleep(1u);
+    }
+    if (!hcrstDone) {
+        printf("BALDUR UsbHost: xHCI HCRST/CNR timeout (cmd=%08x sts=%08x)\n",
+               rd32(op + kXhciOpUsbCmd), rd32(op + kXhciOpUsbSts));
+        return false;
+    }
+
+    printf("BALDUR UsbHost: DWC3 host switch OK (gsnpsid=%08x gsts=%08x curmod=%u cap=%#x ports=%u)\n",
+           gsnpsid, rd32(gDwcVa + kDwcGsts), curmodHost ? 1u : 0u, capLen, maxPorts);
+    *outMaxPorts = maxPorts;
+    *outOpBase = op;
+    return true;
+}
+
+void ensureUsbHostStackLoaded(void)
+{
+    const OSReturn rc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOUSBHostFamily");
+    IOService *resources = nullptr;
+    const char *const names[2] = {"AppleUSBHostResources", "AppleUSBHostResourcesTypeC"};
+    for (unsigned i = 0; i < 2u && !resources; ++i) {
+        OSDictionary *match = IOService::serviceMatching(names[i]);
+        if (match) {
+            resources = IOService::waitForMatchingService(match, 2ull * kSecondScale);
+            match->release();
+        }
+    }
+    printf("BALDUR UsbHost: IOUSBHostFamily load=%#x resources=%s\n",
+           rc, resources ? resources->getMetaClass()->getClassName() : "none (non-fatal)");
+    OSSafeReleaseNULL(resources);
+}
+
+void runAutoPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
+{
+    const uint32_t count = maxPorts < 16u ? maxPorts : 16u;
+    bool everConnected = false;
+    uint64_t lastConnectedMs = nowMs();
+
+    printf("BALDUR UsbHost: auto port mux watch active (ports=%u, interval=4s)\n", count);
+    for (;;) {
+        IOSleep(4000u);
+        bool anyConnected = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t portsc = rd32(opBase + kXhciOpPortBase + kXhciOpPortStride * i);
+            if (portsc & 1u) { /* CCS */
+                anyConnected = true;
+                break;
+            }
+        }
+        const uint64_t now = nowMs();
+        if (anyConnected) {
+            everConnected = true;
+            lastConnectedMs = now;
+            continue;
+        }
+        if (!everConnected || (now - lastConnectedMs) > 8000ull) {
+            const uint32_t nextPort = gActivePort ? 0u : 1u;
+            selectUsbPort(nextPort);
+            everConnected = false;
+        }
+    }
+}
+
+}  // namespace
+
+class BaldurUsbHostNub : public IOService {
+    OSDeclareDefaultStructors(BaldurUsbHostNub)
+
+public:
+    IOReturn getInterruptType(int source, int *interruptType) override;
+    IOReturn registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon) override;
+    IOReturn unregisterInterrupt(int source) override;
+    IOReturn enableInterrupt(int source) override;
+    IOReturn disableInterrupt(int source) override;
+};
+OSDefineMetaClassAndStructors(BaldurUsbHostNub, IOService)
+
+IOReturn BaldurUsbHostNub::getInterruptType(int source, int *interruptType)
+{
+    if (source != 0 || !interruptType) {
+        return kIOReturnNoInterrupt;
+    }
+    *interruptType = kIOInterruptTypeLevel;
+    return kIOReturnSuccess;
+}
+
+IOReturn BaldurUsbHostNub::registerInterrupt(
+    int source, OSObject *target, IOInterruptAction handler, void *refCon)
+{
+    if (source != 0 || !handler) {
+        return kIOReturnNoInterrupt;
+    }
+    if (__atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE) != nullptr) {
+        return kIOReturnNoResources;
+    }
+    __atomic_store_n(&gIrq.enabled, 0u, __ATOMIC_SEQ_CST);
+    gIrq.target = target;
+    gIrq.refCon = refCon;
+    gIrq.nub = this;
+    __atomic_store_n(&gIrq.action, handler, __ATOMIC_RELEASE);
+    ensurePollThreadStarted();
+    return kIOReturnSuccess;
+}
+
+IOReturn BaldurUsbHostNub::unregisterInterrupt(int source)
+{
+    if (source != 0) {
+        return kIOReturnNoInterrupt;
+    }
+    if (__atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE) != nullptr && gIrq.nub != this) {
+        return kIOReturnSuccess;
+    }
+    __atomic_store_n(&gIrq.enabled, 0u, __ATOMIC_SEQ_CST);
+    for (unsigned i = 0; i < 1000u && __atomic_load_n(&gIrq.inFlight, __ATOMIC_SEQ_CST) != 0u; ++i) {
+        IOSleep(1u);
+    }
+    const bool idle = __atomic_load_n(&gIrq.inFlight, __ATOMIC_SEQ_CST) == 0u;
+    __atomic_store_n(&gIrq.action, (IOInterruptAction)nullptr, __ATOMIC_RELEASE);
+    gIrq.target = nullptr;
+    gIrq.refCon = nullptr;
+    gIrq.nub = nullptr;
+    return idle ? kIOReturnSuccess : kIOReturnBusy;
+}
+
+IOReturn BaldurUsbHostNub::enableInterrupt(int source)
+{
+    if (source != 0) {
+        return kIOReturnNoInterrupt;
+    }
+    if (__atomic_load_n(&gIrq.closed, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE) == nullptr ||
+        gIrq.nub != this) {
+        return __atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE) ? kIOReturnNotReady : kIOReturnNoInterrupt;
+    }
+    __atomic_store_n(&gIrq.enabled, 1u, __ATOMIC_SEQ_CST);
+    thread_wakeup((event_t)&gIrqWaitToken);
+    return kIOReturnSuccess;
+}
+
+IOReturn BaldurUsbHostNub::disableInterrupt(int source)
+{
+    if (source != 0) {
+        return kIOReturnNoInterrupt;
+    }
+    if (__atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE) != nullptr && gIrq.nub != this) {
+        return kIOReturnSuccess;
+    }
+    __atomic_store_n(&gIrq.enabled, 0u, __ATOMIC_SEQ_CST);
+    return kIOReturnSuccess;
+}
+
+namespace {
+
+void usbHostWorker(void *, wait_result_t)
+{
+    uint32_t delaySec = 8u;
+    if (PE_parse_boot_argn("baldur-usbhost-delay", &delaySec, sizeof(delaySec))) {
+        if (delaySec > 600u) {
+            delaySec = 600u;
+        }
+    }
+    if (delaySec > 0u) {
+        IOSleep(delaySec * 1000u);
+    }
+
+    IOService *platform = IOService::getPlatform();
+    for (unsigned tries = 0; !platform && tries < 50u; ++tries) {
+        IOSleep(100u);
+        platform = IOService::getPlatform();
+    }
+    if (!platform) {
+        printf("BALDUR UsbHost: IOPlatformExpert unavailable\n");
+        thread_terminate(current_thread());
+        return;
+    }
+
+    /* (a) Register the 3 missing macOS 27.3 USB HID IOCatalogue personalities. */
+    registerUsbHidPersonalities();
+
+    /* (b) Quiesce BaldurUsbCdc and ensure SID 0x40 APPS SMMU 1:1 physical bypass. */
+    if (baldur_usb_cdc_quiesce) {
+        baldur_usb_cdc_quiesce();
+    }
+    const int cdcBypassRc = baldur_usb_cdc_smmu_bypass ? baldur_usb_cdc_smmu_bypass() : -1;
+    if (cdcBypassRc != 0) {
+        if (!setupAppsSmmuBypass()) {
+            printf("BALDUR UsbHost: APPS SMMU bypass failed; aborting host takeover\n");
+            thread_terminate(current_thread());
+            return;
+        }
+    } else {
+        printf("BALDUR UsbHost: BaldurUsbCdc flipped SID 0x40 CB to SCTLR=0 bypass\n");
+    }
+
+    /* (c) Map DWC3 (0x0a600000, 0x10000), QSCRATCH (0x0a6f8800), TLMM GPIO 30 (0x0f000000 + 30*0x1000). */
+    if (!mapMmioRange(kDwc3Phys, kDwc3MapBytes, &gDwcMap, &gDwcVa) ||
+        !mapMmioRange(kQscratchPhys, 0x100u, &gQsMap, &gQsVa) ||
+        !mapMmioRange(kTlmmBasePhys + (uint64_t)kUsbMuxGpio * 0x1000ull, 0x1000u, &gTlmmMap, &gTlmmVa)) {
+        printf("BALDUR UsbHost: MMIO map failed\n");
+        thread_terminate(current_thread());
+        return;
+    }
+
+    /* (d) Select initial USB-C port on TLMM GPIO 30. */
+    uint32_t portArg = 2u;
+    if (PE_parse_boot_argn("baldur-usb-port", &portArg, sizeof(portArg))) {
+        gPortMode = (portArg <= 2u) ? portArg : 2u;
+    } else {
+        gPortMode = 2u;
+    }
+    const uint32_t initialPort = (gPortMode == 1u) ? 1u : 0u;
+    selectUsbPort(initialPort);
+
+    /* (e) Switch DWC3 to Host mode cleanly and reset xHCI. */
+    uint32_t maxPorts = 0;
+    uintptr_t opBase = 0;
+    if (!switchDwc3ToHost(&maxPorts, &opBase)) {
+        printf("BALDUR UsbHost: DWC3 host switch failed\n");
+        thread_terminate(current_thread());
+        return;
+    }
+
+    /* (f) Ensure IOUSBHostFamily / AppleUSBHostResources is loaded (non-fatal). */
+    ensureUsbHostStackLoaded();
+
+    /* (g) Register BaldurXhciHost, create BaldurUsbHostNub, and attach/start BaldurXhciHost. */
+    if (!baldur_xhcihost_register()) {
+        printf("BALDUR UsbHost: baldur_xhcihost_register failed\n");
+        thread_terminate(current_thread());
+        return;
+    }
+
+    void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!modHandle) {
+        printf("BALDUR UsbHost: BaldurUsbHostNub preModLoad failed\n");
+        thread_terminate(current_thread());
+        return;
+    }
+    baldur_usbhost_meta_init();
+    const OSReturn postRc = OSMetaClass::postModLoad(modHandle);
+    if (postRc != kOSReturnSuccess) {
+        printf("BALDUR UsbHost: BaldurUsbHostNub postModLoad failed %x\n", postRc);
+        thread_terminate(current_thread());
+        return;
+    }
+
+    BaldurUsbHostNub *nub = OSTypeAlloc(BaldurUsbHostNub);
+    IODeviceMemory *range = IODeviceMemory::withRange(kDwc3Phys, kXhciWindowBytes);
+    const OSObject *rangeObj = range;
+    OSArray *ranges = range ? OSArray::withObjects(&rangeObj, 1u) : nullptr;
+    OSData *busNum = OSData::withBytes("\0\0\0\0", 4u);
+    bool nubOk = nub && nub->init() && ranges && busNum;
+    if (nubOk) {
+        nub->setDeviceMemory(ranges);
+        nub->setName("usb-host0");
+        nub->setProperty("bus-number", busNum);
+        nub->setProperty("UsbHostControllerUSB2LPMPolicy", uint64_t(0), 32);
+        nubOk = nub->attach(platform);
+    }
+    OSSafeReleaseNULL(ranges);
+    OSSafeReleaseNULL(range);
+    OSSafeReleaseNULL(busNum);
+    if (!nubOk) {
+        printf("BALDUR UsbHost: BaldurUsbHostNub init/attach failed\n");
+        OSSafeReleaseNULL(nub);
+        thread_terminate(current_thread());
+        return;
+    }
+
+    OSObject *xhciObj = OSMetaClass::allocClassWithName("BaldurXhciHost");
+    IOService *xhci = OSDynamicCast(IOService, xhciObj);
+    if (!xhci) {
+        printf("BALDUR UsbHost: allocClassWithName(BaldurXhciHost) failed\n");
+        OSSafeReleaseNULL(xhciObj);
+        nub->detach(platform);
+        nub->release();
+        thread_terminate(current_thread());
+        return;
+    }
+
+    OSDictionary *table = OSDictionary::withCapacity(4);
+    if (table) {
+        setDictStr(table, "IOClass", "BaldurXhciHost");
+        setDictStr(table, "IOProviderClass", "BaldurUsbHostNub");
+        setDictStr(table, "CFBundleIdentifier", "com.apple.driver.usb.AppleUSBXHCI");
+    }
+    const bool initOk = xhci->init(table);
+    OSSafeReleaseNULL(table);
+
+    bool started = false;
+    if (initOk && xhci->attach(nub)) {
+        started = xhci->start(nub);
+        if (!started) {
+            xhci->detach(nub);
+        }
+    }
+    if (!started) {
+        printf("BALDUR UsbHost: BaldurXhciHost init/attach/start failed (init=%u)\n", initOk ? 1u : 0u);
+        xhci->release();
+        nub->detach(platform);
+        nub->release();
+        thread_terminate(current_thread());
+        return;
+    }
+    xhci->registerService();
+    xhci->release();
+    nub->release();
+    printf("BALDUR UsbHost: BaldurXhciHost started and registered on usb-host0\n");
+
+    /* (h) If baldur-usb-port == 2 (auto), watch root ports and toggle GPIO 30 as needed. */
+    if (gPortMode == 2u) {
+        runAutoPortWatchLoop(opBase, maxPorts);
+    }
+
+    thread_terminate(current_thread());
+}
+
+}  // namespace
+
+extern "C" void native_baldur_usbhost_start(void)
+{
+    uint32_t on = 1u;
+    if (PE_parse_boot_argn("baldur-usbhost", &on, sizeof(on)) && on == 0u) {
+        return;
+    }
+    if (__atomic_exchange_n(&gUsbHostStarted, 1u, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    thread_t thread = nullptr;
+    if (kernel_thread_start(usbHostWorker, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+        printf("BALDUR UsbHost: worker launched\n");
+    } else {
+        __atomic_store_n(&gUsbHostStarted, 0u, __ATOMIC_RELEASE);
+        printf("BALDUR UsbHost: worker launch failed\n");
+    }
+}

@@ -625,7 +625,9 @@ drain (uint64_t us)
 void
 baldur_usb_cdc_poll (void)
 {
-  if (!capture || !trylock (&dev_lock)) {
+  if (!__atomic_load_n (&capture, __ATOMIC_ACQUIRE) ||
+      !__atomic_load_n (&active, __ATOMIC_ACQUIRE) ||
+      !trylock (&dev_lock)) {
     return;
   }
   pump (64);
@@ -635,7 +637,8 @@ baldur_usb_cdc_poll (void)
 void
 baldur_usb_cdc_flush (void)
 {
-  if (!capture) {
+  if (!__atomic_load_n (&capture, __ATOMIC_ACQUIRE) ||
+      !__atomic_load_n (&active, __ATOMIC_ACQUIRE)) {
     return;
   }
   if (!trylock (&dev_lock)) {
@@ -650,11 +653,11 @@ baldur_usb_cdc_flush (void)
 void
 baldur_usb_cdc_putc (int c)
 {
-  if (!capture) {
+  if (!__atomic_load_n (&capture, __ATOMIC_ACQUIRE)) {
     return;
   }
   ring_put ((uint8_t)c);
-  if (c != '\n' || panic_once) {
+  if (c != '\n' || panic_once || !__atomic_load_n (&active, __ATOMIC_ACQUIRE)) {
     return;
   }
   if (cpu_number () == ml_get_boot_cpu_number () && trylock (&dev_lock)) {
@@ -719,11 +722,18 @@ poll_worker (void *arg, wait_result_t wr_)
   thread_block (THREAD_CONTINUE_NULL);   /* migrate to the boot CPU */
   thread_running = 1u;
   for (;;) {
-    if (trylock (&dev_lock)) {
-      pump (64);
-      unlock (&dev_lock);
+    if (__atomic_load_n (&active, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n (&capture, __ATOMIC_ACQUIRE)) {
+      if (trylock (&dev_lock)) {
+        if (__atomic_load_n (&active, __ATOMIC_ACQUIRE)) {
+          pump (64);
+        }
+        unlock (&dev_lock);
+      }
+      assert_wait_timeout ((event_t)(uintptr_t)&thread_running, THREAD_UNINT, 1, NSEC_PER_MSEC);
+    } else {
+      assert_wait_timeout ((event_t)(uintptr_t)&thread_running, THREAD_UNINT, 100, NSEC_PER_MSEC);
     }
-    assert_wait_timeout ((event_t)(uintptr_t)&thread_running, THREAD_UNINT, 1, NSEC_PER_MSEC);
     thread_block (THREAD_CONTINUE_NULL);
   }
 }
@@ -793,4 +803,73 @@ const char *
 baldur_usb_cdc_error (void)
 {
   return hw_err;
+}
+
+/* ---- M4.5 USB host takeover quiesce & SMMU bypass ------------------------ */
+
+void
+baldur_usb_cdc_quiesce (void)
+{
+  int locked = 0;
+
+  __atomic_store_n (&active, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n (&capture, 0u, __ATOMIC_RELEASE);
+
+  if (regs == 0) {
+    return;
+  }
+
+  for (unsigned i = 0; i < 5000u; i++) {
+    if (trylock (&dev_lock)) {
+      locked = 1;
+      break;
+    }
+    if (freq != 0) {
+      spin_us (10u);
+    }
+  }
+
+  uint32_t dctl = rd (regs, 0xc704);
+  if (dctl & (1u << 31)) {
+    wr (regs, 0xc704, dctl & ~(1u << 31));
+  }
+  for (unsigned t = 0; t < 500u; t++) {
+    if (rd (regs, 0xc70c) & (1u << 22)) {
+      break;
+    }
+    if (freq != 0) {
+      spin_us (100u);
+    }
+  }
+
+  if (locked) {
+    unlock (&dev_lock);
+  }
+}
+
+int
+baldur_usb_cdc_smmu_bypass (void)
+{
+  if (smmu == 0 || smmu_claim_state == 0 || smmu_bank == 0xffffffffu) {
+    return -1;
+  }
+
+  uint32_t id1 = rd (smmu, 0x24);
+  uint32_t shift = (id1 & 0x80000000u) ? 16u : 12u;
+  uint32_t cb = (smmu_pages + smmu_bank) << shift;
+
+  wr (smmu, cb, 0u);
+  wr (smmu, cb + 0x600u, 0u);
+  wr (smmu, cb + 0x7f0u, 0xffffffffu);
+  for (unsigned i = 0; i < 1000u; i++) {
+    if ((rd (smmu, cb + 0x7f4u) & 1u) == 0u) {
+      break;
+    }
+    if (freq != 0) {
+      spin_us (1u);
+    }
+  }
+  __asm__ volatile ("dsb sy" ::: "memory");
+
+  return (rd (smmu, cb) == 0u) ? 0 : -1;
 }
