@@ -139,10 +139,14 @@ jobs:
         run: python3 tools/ci_kernel.py ${{ inputs.stage }}
 
       - name: Record XNU cache state
-        run: python3 tools/ci_cache.py record --key "${{ steps.cache-key.outputs.xnu-key }}"
+        if: (success() || failure()) && steps.restore-xnu.outputs.cache-hit != 'true'
+        run: |
+          if ls .work/UniXNU/out/baldur/*/baldur_macos/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/nonlto.o >/dev/null 2>&1; then
+            python3 tools/ci_cache.py record --key "${{ steps.cache-key.outputs.xnu-key }}"
+          fi
 
       - name: Save XNU object cache
-        if: success() && steps.restore-xnu.outputs.cache-hit != 'true'
+        if: (success() || failure()) && steps.restore-xnu.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -154,7 +158,7 @@ jobs:
           key: ${{ steps.cache-key.outputs.xnu-key }}
 
       - name: Save feeds cache
-        if: success() && steps.restore-feeds.outputs.cache-hit != 'true'
+        if: (success() || failure()) && steps.restore-feeds.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .work/UniXNU/out/feeds
