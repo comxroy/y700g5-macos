@@ -8,6 +8,11 @@ on:
         type: choice
         options: [native, prelink]
         default: prelink
+      runner:
+        description: GitHub-hosted macOS runner label (default macos-26; use macos-15-intel or macos-15 when macos-26 arm64 pool is congested)
+        type: choice
+        options: [macos-26, macos-15-intel, macos-15]
+        default: macos-26
 
 permissions:
   contents: read
@@ -23,9 +28,22 @@ env:
 
 jobs:
   kernel:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 180
     steps:
+      - name: Select Xcode 26 toolchain
+        run: |
+          if [ -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer" >> "$GITHUB_ENV"
+          else
+            best=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$best" ] && [ -d "$best/Contents/Developer" ]; then
+              echo "DEVELOPER_DIR=$best/Contents/Developer" >> "$GITHUB_ENV"
+            else
+              echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
+            fi
+          fi
+
       - name: Check out y700g5-macos
         uses: actions/checkout@v4
         with:
