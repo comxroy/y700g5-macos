@@ -261,10 +261,14 @@ ec_redraw_rows (uint32_t first, uint32_t last)
 static void
 ec_scroll_locked (void)
 {
-  /* Shift the cached text grid and redraw the text area from it.  Never
-   * reads the write-combined framebuffer: WC reads are not combined. */
-  if (g_rows > 1u) {
-    memmove (g_grid[0], g_grid[1], (size_t)(g_rows - 1u) * BALDUR_EC_MAX_COLS);
+  uint32_t r;
+
+  /* Shift the cached text grid row-by-row and redraw the text area from it.
+   * Row-by-row memcpy stays within each g_grid[r] subobject (128 bytes) so
+   * XNU _FORTIFY_SOURCE (__builtin_object_size(..., 1)) never traps with
+   * BRK #0xbffe on the first scroll.  Never reads the WC framebuffer. */
+  for (r = 0; r + 1u < g_rows; r++) {
+    memcpy (g_grid[r], g_grid[r + 1u], BALDUR_EC_MAX_COLS);
   }
   memset (g_grid[g_rows - 1u], ' ', g_cols);
   ec_redraw_rows (0, g_rows);

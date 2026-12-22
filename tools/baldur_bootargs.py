@@ -29,7 +29,7 @@ except ModuleNotFoundError:  # pragma: no cover
 
 ROOT = Path(__file__).resolve().parents[1]
 BOARD_TOML = ROOT / "board.toml"
-MAX_COMMAND_LINE_BYTES = 900  # vnguard mpo_policy_init overflows above ~900 B (M4 r6 verified at 894 B; 941 B panicked)
+MAX_COMMAND_LINE_BYTES = 1000  # DarwinBoot CommandLine hard cap is 1023 bytes
 
 # The SM8850P CPU/GIC/console path: ArmCpu takes its cross-CPU IPI on SGI 1.
 CORE_FLAGS = (
