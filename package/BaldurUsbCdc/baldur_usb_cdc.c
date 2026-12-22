@@ -569,11 +569,32 @@ hw_init (void)
   static const struct dwc3_identity ident = {
     BALDUR_USB_VID, BALDUR_USB_PID, "Baldur Lab", "TB323FU XNU Debug", "BALDUR-MACOS"
   };
+  /* Prepare SM8850P DWC3 clocks/PHY before CSFTRST: disable core clock gating,
+   * keep USB2/USB3 PHYs awake, and route UTMI clock as PIPE clock in QSCRATCH
+   * so DCTL.CSFTRST and ep0 commands never stall when the QMP SS PHY has no
+   * active PIPE clock (tb323fu-linux dwc3-qcom patches 0211/0213). */
+  wr (regs, 0xc110, rd (regs, 0xc110) | (1u << 0));
+  wr (regs, 0xc200, rd (regs, 0xc200) & ~((1u << 6) | (1u << 8)));
+  wr (regs, 0xc2c0, rd (regs, 0xc2c0) & ~(1u << 17));
+  wr (qs, 0x08, rd (qs, 0x08) | (1u << 8));
+  spin_us (200u);
+  wr (qs, 0x08, rd (qs, 0x08) | (1u << 0) | (1u << 3));
+  spin_us (200u);
+  wr (qs, 0x08, rd (qs, 0x08) & ~(1u << 8));
+  __asm__ volatile ("dsb sy" ::: "memory");
+
   /* The SID 0x40 Stage-1 translation (IOVA 0x90000000 -> dma_phys) is live:
    * dwc3_init soft-resets the controller and dwc3_start sets RUN_STOP=1 so the
    * host enumerates 1209:323f over the short-edge USB-C port. */
-  if (dwc3_init (ctx, sizeof (ctx), &io, &ident, dma_buf, BALDUR_USB_IOVA, DWC3_DMA_BYTES)) {
-    return "dwc3-init";
+  {
+    int rc = dwc3_init (ctx, sizeof (ctx), &io, &ident, dma_buf, BALDUR_USB_IOVA, DWC3_DMA_BYTES);
+    if (rc != 0) {
+      if (rc == -1) return "dwc3-init-arg";
+      if (rc == -2) return "dwc3-init-id";
+      if (rc == -3) return "dwc3-init-rst";
+      if (rc == -4) return "dwc3-init-ep";
+      return "dwc3-init";
+    }
   }
   /* Qualcomm VBUS/session-valid override, other fields preserved. */
   wr (qs, 0x10, rd (qs, 0x10) | (1u << 20) | (1u << 28));

@@ -64,6 +64,7 @@ constexpr uint8_t kNvtEventResetComplete = 0x60u;
 constexpr uint8_t kNvtEventFwInfo = 0x78u;
 constexpr uint8_t kNvtEventHostCmd = 0x50u;
 constexpr uint8_t kNvtResetInit = 0xa0u;
+constexpr uint8_t kNvtResetRek = 0xa1u;
 constexpr uint8_t kNvtResetMax = 0xafu;
 
 constexpr uint32_t kNvtEngRst = 0x7fff80u;
@@ -96,6 +97,11 @@ struct MmioMap {
 
 uint32_t gTouchStarted = 0;
 uint32_t gTouchMode = 2u;
+const char *volatile gTouchStep = "uninit";
+volatile uint32_t gTouchErr = 0u;
+volatile uint32_t gTouchTrim = 0u;
+volatile uint64_t gTouchPackets = 0u;
+volatile uint64_t gTouchReports = 0u;
 
 MmioMap gGcc, gSe0, gQup4;
 MmioMap gPinMap[5];  // MISO, MOSI, CLK, CS, IRQ
@@ -304,8 +310,10 @@ bool setupBus()
         delayUs(20u);
     }
     if (!clocksOk) {
+        gTouchStep = "clk-fail";
+        gTouchErr = rd32(gGcc.va + kBranchCbcrs[4]);
         IOLog("BALDUR Touch: QUP4/SE0 clocks failed to start (vote=%#x->%#x cbcr4=%#x)\n",
-              vBefore, rd32(gGcc.va + kGccVoteOff), rd32(gGcc.va + kBranchCbcrs[4]));
+              vBefore, rd32(gGcc.va + kGccVoteOff), gTouchErr);
         return false;
     }
 
@@ -332,6 +340,8 @@ bool setupBus()
 
     int rc = baldur_geni_spi_init(&gSpi);
     if (rc) {
+        gTouchStep = "spi-init-fail";
+        gTouchErr = (uint32_t)(rc & 0xff) | (uint32_t(gSpi.info.protocol) << 8) | (uint32_t(gSpi.info.fifo_disabled) << 16);
         IOLog("BALDUR Touch: baldur_geni_spi_init failed rc=%d proto=%u fifo_dis=%u depth=%u width=%u\n",
               rc, gSpi.info.protocol, gSpi.info.fifo_disabled,
               gSpi.info.tx_fifo_depth, gSpi.info.fifo_width_bits);
@@ -629,7 +639,14 @@ bool nvtUploadFirmware(const uint8_t *fwData, uint32_t fwLen)
     }
     IOLog("BALDUR Touch: trim ID %02x %02x %02x %02x %02x %02x\n",
           trim[1], trim[2], trim[3], trim[4], trim[5], trim[6]);
-    if (trim[1] != 0x15u || trim[4] != 0x23u || trim[5] != 0x65u || trim[6] != 0x03u) {
+    gTouchTrim = (uint32_t(trim[1]) << 24) | (uint32_t(trim[4]) << 16) |
+                 (uint32_t(trim[5]) << 8) | uint32_t(trim[6]);
+    // tb323fu-linux patch 0025 trim_id_table: NT36536 matches id[0] = 0x14 or 0x15
+    // with id[3..5] = {0x23, 0x65, 0x03}.
+    if ((trim[1] != 0x14u && trim[1] != 0x15u) ||
+        trim[4] != 0x23u || trim[5] != 0x65u || trim[6] != 0x03u) {
+        gTouchStep = "trim-mismatch";
+        gTouchErr = gTouchTrim;
         IOLog("BALDUR Touch: unexpected NT36536 trim ID\n");
         return false;
     }
@@ -701,7 +718,8 @@ bool nvtUploadFirmware(const uint8_t *fwData, uint32_t fwLen)
         return false;
     }
 
-    // Wait for RESET_STATE_REK [0xa0..0xaf].
+    // Wait for RESET_STATE_REK [0xa1..0xaf] (tb323fu-linux patch 0027: waiting only
+    // for 0xa0 RESET_STATE_INIT leaves NT36536 silent at boot without touch reports).
     if (nvtSetPage(kNvtEventBuf)) {
         return false;
     }
@@ -712,13 +730,15 @@ bool nvtUploadFirmware(const uint8_t *fwData, uint32_t fwLen)
         bzero(rbuf, sizeof(rbuf));
         rbuf[0] = kNvtEventResetComplete;
         if (!nvtSpiRead(rbuf, sizeof(rbuf)) &&
-            rbuf[1] >= kNvtResetInit && rbuf[1] <= kNvtResetMax) {
+            rbuf[1] >= kNvtResetRek && rbuf[1] <= kNvtResetMax) {
             ready = true;
             break;
         }
     }
     if (!ready) {
-        IOLog("BALDUR Touch: reset-state timeout (%02x %02x %02x)\n", rbuf[1], rbuf[2], rbuf[3]);
+        gTouchStep = "rek-timeout";
+        gTouchErr = (uint32_t(rbuf[1]) << 16) | (uint32_t(rbuf[2]) << 8) | uint32_t(rbuf[3]);
+        IOLog("BALDUR Touch: reset-state REK timeout (%02x %02x %02x)\n", rbuf[1], rbuf[2], rbuf[3]);
         return false;
     }
 
@@ -798,12 +818,14 @@ void touchWorker(void *, wait_result_t)
 {
     IOSleep(1500);
 
+    gTouchStep = "wait-platform";
     IOService *platform = IOService::getPlatform();
     for (unsigned tries = 0; !platform && tries < 50u; ++tries) {
         IOSleep(100);
         platform = IOService::getPlatform();
     }
     if (!platform) {
+        gTouchStep = "no-platform";
         IOLog("BALDUR Touch: IOPlatformExpert unavailable\n");
         thread_terminate(current_thread());
         return;
@@ -811,16 +833,22 @@ void touchWorker(void *, wait_result_t)
 
     gFwBuf = reinterpret_cast<uint8_t *>(IOMallocData(kNvtFwChunkLen + 4u));
     if (!gFwBuf) {
+        gTouchStep = "no-mem";
         IOLog("BALDUR Touch: failed to allocate SPI transfer buffer\n");
         thread_terminate(current_thread());
         return;
     }
 
+    gTouchStep = "bus-setup";
     if (!setupBus()) {
+        if (strcmp(gTouchStep, "bus-setup") == 0) {
+            gTouchStep = "bus-fail";
+        }
         thread_terminate(current_thread());
         return;
     }
 
+    gTouchStep = "fw-load";
     const uint8_t *cachedFw = nullptr;
     uint8_t *ownedFw = nullptr;
     uint32_t fwLen = 0u;
@@ -834,6 +862,7 @@ void touchWorker(void *, wait_result_t)
     if (fwReady) {
         IOLog("BALDUR Touch: NT36536 firmware already running\n");
     } else if (cachedFw && fwLen) {
+        gTouchStep = "fw-upload";
         for (unsigned attempt = 1u; attempt <= 3u && !fwReady; ++attempt) {
             IOLog("BALDUR Touch: firmware upload attempt %u/3 (len=%u)\n", attempt, fwLen);
             fwReady = nvtUploadFirmware(cachedFw, fwLen);
@@ -842,6 +871,7 @@ void touchWorker(void *, wait_result_t)
             }
         }
     } else {
+        gTouchStep = "no-fw";
         IOLog("BALDUR Touch: novatek_ts_fw.bin unavailable in BaldurAddonFw\n");
     }
 
@@ -852,6 +882,9 @@ void touchWorker(void *, wait_result_t)
     }
 
     if (!fwReady) {
+        if (strcmp(gTouchStep, "fw-upload") == 0) {
+            gTouchStep = "fw-fail";
+        }
         IOLog("BALDUR Touch: NT36536 firmware init failed after 3 attempts\n");
         thread_terminate(current_thread());
         return;
@@ -879,7 +912,9 @@ void touchWorker(void *, wait_result_t)
         }
         IOSleep(200);
     }
+    gTouchStep = "hid-ready";
     if (!hidReady) {
+        gTouchStep = "hid-unavail";
         IOLog("BALDUR Touch: IOHIDDevice adoption unavailable\n");
         thread_terminate(current_thread());
         return;
@@ -902,6 +937,7 @@ void touchWorker(void *, wait_result_t)
 
     IOService *hidDev = baldur_hid_create_device(platform, &cfg);
     if (!hidDev) {
+        gTouchStep = "hid-pub-fail";
         IOLog("BALDUR Touch: failed to publish IOHIDDevice\n");
         thread_terminate(current_thread());
         return;
@@ -931,6 +967,8 @@ void touchWorker(void *, wait_result_t)
     uint64_t totalPackets = 0;
     uint64_t totalReports = 0;
 
+    gTouchStep = "active";
+    gTouchErr = irqActiveLevel;
     IOLog("BALDUR Touch: active (mode=%u rot=%u logical=%dx%d irqActive=%u pollAlways=%u)\n",
           gTouchMode, rotateDeg, dims.width, dims.height, irqActiveLevel, pollAlways ? 1u : 0u);
 
@@ -959,6 +997,7 @@ void touchWorker(void *, wait_result_t)
 
                 if (validChecksum(gPointData)) {
                     ++totalPackets;
+                    gTouchPackets = totalPackets;
                     lastPacketMs = now;
 
                     bool seenSlot[kNvtMaxTouches] = {};
@@ -992,6 +1031,7 @@ void touchWorker(void *, wait_result_t)
                         baldurtouch::GestureOut out;
                         baldurtouch::gestureUpdate(gesture, contacts, count, now, out);
                         emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
+                        gTouchReports = totalReports;
                         if (totalPackets == 1u && count > 0u) {
                             IOLog("BALDUR Touch: first contact (count=%u reports=%llu)\n",
                                   count, (unsigned long long)totalReports);
@@ -1022,6 +1062,16 @@ void touchWorker(void *, wait_result_t)
 }
 
 }  // namespace
+
+extern "C" void baldur_touch_diag(const char **outStep, uint32_t *outErr,
+                                  uint32_t *outTrim, uint64_t *outPackets, uint64_t *outReports)
+{
+    if (outStep) *outStep = gTouchStep;
+    if (outErr) *outErr = gTouchErr;
+    if (outTrim) *outTrim = gTouchTrim;
+    if (outPackets) *outPackets = gTouchPackets;
+    if (outReports) *outReports = gTouchReports;
+}
 
 extern "C" void native_baldur_touch_start(void)
 {

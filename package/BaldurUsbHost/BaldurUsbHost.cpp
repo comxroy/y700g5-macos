@@ -90,6 +90,10 @@ uintptr_t gTlmmVa = 0;
 
 uint32_t gPortMode = 2u;   /* 0 = short-edge, 1 = long-edge, 2 = auto */
 uint32_t gActivePort = 0u;
+const char *volatile gUsbHostStep = "uninit";
+volatile uint32_t gUsbHostErr = 0u;
+volatile uint32_t gUsbHostPorts = 0u;
+volatile uint32_t gUsbHostPortsc0 = 0u;
 
 struct PolledIrqState {
     IOInterruptAction action;
@@ -485,10 +489,24 @@ bool switchDwc3ToHost(uint32_t *outMaxPorts, uintptr_t *outOpBase)
                rd32(gDwcVa + kDwcDsts));
     }
 
-    /* 2. Clear QSCRATCH device VBUS overrides. */
+    /* 2. Clear QSCRATCH device VBUS overrides and route UTMI clock as PIPE clock
+     * in QSCRATCH_GENERAL_CFG (0x08) before CSFTRST/HCRST so SM8850P DWC3 never
+     * stalls when the QMP USB3-DP combo PHY has no active PIPE clock. */
     wr32(gQsVa + 0x10u, rd32(gQsVa + 0x10u) & ~((1u << 20) | (1u << 28)));
     dsbSy();
     wr32(gQsVa + 0x30u, rd32(gQsVa + 0x30u) & ~(1u << 24));
+    dsbSy();
+    wr32(gDwcVa + kDwcGctl, rd32(gDwcVa + kDwcGctl) | (1u << 0));
+    wr32(gDwcVa + kDwcGusb2PhyCfg, rd32(gDwcVa + kDwcGusb2PhyCfg) & ~((1u << 6) | (1u << 8)));
+    wr32(gDwcVa + kDwcGusb3PipeCtl, rd32(gDwcVa + kDwcGusb3PipeCtl) & ~(1u << 17));
+    dsbSy();
+    wr32(gQsVa + 0x08u, rd32(gQsVa + 0x08u) | (1u << 8));
+    dsbSy();
+    IODelay(200u);
+    wr32(gQsVa + 0x08u, rd32(gQsVa + 0x08u) | (1u << 0) | (1u << 3));
+    dsbSy();
+    IODelay(200u);
+    wr32(gQsVa + 0x08u, rd32(gQsVa + 0x08u) & ~(1u << 8));
     dsbSy();
 
     /* 3. Pulse DCTL.CSFTRST (bit 30 at 0xc704), wait clear up to 100 ms. */
@@ -504,7 +522,9 @@ bool switchDwc3ToHost(uint32_t *outMaxPorts, uintptr_t *outOpBase)
         IOSleep(1u);
     }
     if (!csftrstOk) {
-        printf("BALDUR UsbHost: DCTL.CSFTRST timeout (dctl=%08x)\n", rd32(gDwcVa + kDwcDctl));
+        gUsbHostStep = "dwc3-csftrst-to";
+        gUsbHostErr = rd32(gDwcVa + kDwcDctl);
+        printf("BALDUR UsbHost: DCTL.CSFTRST timeout (dctl=%08x)\n", gUsbHostErr);
         return false;
     }
     IOSleep(50u);
@@ -565,7 +585,9 @@ bool switchDwc3ToHost(uint32_t *outMaxPorts, uintptr_t *outOpBase)
             IOSleep(1u);
         }
         if (!xhciHalted) {
-            printf("BALDUR UsbHost: xHCI halt timeout (usbsts=%08x)\n", rd32(op + kXhciOpUsbSts));
+            gUsbHostStep = "xhci-halt-to";
+            gUsbHostErr = rd32(op + kXhciOpUsbSts);
+            printf("BALDUR UsbHost: xHCI halt timeout (usbsts=%08x)\n", gUsbHostErr);
             return false;
         }
     }
@@ -585,13 +607,17 @@ bool switchDwc3ToHost(uint32_t *outMaxPorts, uintptr_t *outOpBase)
         IOSleep(1u);
     }
     if (!hcrstDone) {
+        gUsbHostStep = "xhci-hcrst-to";
+        gUsbHostErr = rd32(op + kXhciOpUsbSts);
         printf("BALDUR UsbHost: xHCI HCRST/CNR timeout (cmd=%08x sts=%08x)\n",
-               rd32(op + kXhciOpUsbCmd), rd32(op + kXhciOpUsbSts));
+               rd32(op + kXhciOpUsbCmd), gUsbHostErr);
         return false;
     }
 
-    printf("BALDUR UsbHost: DWC3 host switch OK (gsnpsid=%08x gsts=%08x curmod=%u cap=%#x ports=%u)\n",
-           gsnpsid, rd32(gDwcVa + kDwcGsts), curmodHost ? 1u : 0u, capLen, maxPorts);
+    gUsbHostPorts = maxPorts;
+    gUsbHostPortsc0 = rd32(op + kXhciOpPortBase);
+    printf("BALDUR UsbHost: DWC3 host switch OK (gsnpsid=%08x gsts=%08x curmod=%u cap=%#x ports=%u portsc0=%08x)\n",
+           gsnpsid, rd32(gDwcVa + kDwcGsts), curmodHost ? 1u : 0u, capLen, maxPorts, gUsbHostPortsc0);
     *outMaxPorts = maxPorts;
     *outOpBase = op;
     return true;
@@ -626,8 +652,12 @@ void runAutoPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
         bool anyConnected = false;
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t portsc = rd32(opBase + kXhciOpPortBase + kXhciOpPortStride * i);
+            if (i == 0u) {
+                gUsbHostPortsc0 = portsc;
+            }
             if (portsc & 1u) { /* CCS */
                 anyConnected = true;
+                gUsbHostPortsc0 = portsc;
                 break;
             }
         }
@@ -743,31 +773,37 @@ void usbHostWorker(void *, wait_result_t)
             delaySec = 600u;
         }
     }
+    gUsbHostStep = "delay";
     if (delaySec > 0u) {
         IOSleep(delaySec * 1000u);
     }
 
+    gUsbHostStep = "wait-platform";
     IOService *platform = IOService::getPlatform();
     for (unsigned tries = 0; !platform && tries < 50u; ++tries) {
         IOSleep(100u);
         platform = IOService::getPlatform();
     }
     if (!platform) {
+        gUsbHostStep = "no-platform";
         printf("BALDUR UsbHost: IOPlatformExpert unavailable\n");
         thread_terminate(current_thread());
         return;
     }
 
     /* (a) Register the 3 missing macOS 27.3 USB HID IOCatalogue personalities. */
+    gUsbHostStep = "hid-cat";
     registerUsbHidPersonalities();
 
     /* (b) Quiesce BaldurUsbCdc and ensure SID 0x40 APPS SMMU 1:1 physical bypass. */
+    gUsbHostStep = "smmu-bypass";
     if (baldur_usb_cdc_quiesce) {
         baldur_usb_cdc_quiesce();
     }
     const int cdcBypassRc = baldur_usb_cdc_smmu_bypass ? baldur_usb_cdc_smmu_bypass() : -1;
     if (cdcBypassRc != 0) {
         if (!setupAppsSmmuBypass()) {
+            gUsbHostStep = "smmu-fail";
             printf("BALDUR UsbHost: APPS SMMU bypass failed; aborting host takeover\n");
             thread_terminate(current_thread());
             return;
@@ -776,16 +812,19 @@ void usbHostWorker(void *, wait_result_t)
         printf("BALDUR UsbHost: BaldurUsbCdc flipped SID 0x40 CB to SCTLR=0 bypass\n");
     }
 
-    /* (c) Map DWC3 (0x0a600000, 0x10000), QSCRATCH (0x0a6f8800), TLMM GPIO 30 (0x0f000000 + 30*0x1000). */
+    /* (c) Map DWC3 (0x0a600000, 0x10000), QSCRATCH (0x0a6f8800), TLMM GPIO 30 (0x0f100000 + 30*0x1000). */
+    gUsbHostStep = "mmio-map";
     if (!mapMmioRange(kDwc3Phys, kDwc3MapBytes, &gDwcMap, &gDwcVa) ||
         !mapMmioRange(kQscratchPhys, 0x100u, &gQsMap, &gQsVa) ||
         !mapMmioRange(kTlmmBasePhys + (uint64_t)kUsbMuxGpio * 0x1000ull, 0x1000u, &gTlmmMap, &gTlmmVa)) {
+        gUsbHostStep = "mmio-fail";
         printf("BALDUR UsbHost: MMIO map failed\n");
         thread_terminate(current_thread());
         return;
     }
 
     /* (d) Select initial USB-C port on TLMM GPIO 30. */
+    gUsbHostStep = "port-mux";
     uint32_t portArg = 2u;
     if (PE_parse_boot_argn("baldur-usb-port", &portArg, sizeof(portArg))) {
         gPortMode = (portArg <= 2u) ? portArg : 2u;
@@ -796,19 +835,26 @@ void usbHostWorker(void *, wait_result_t)
     selectUsbPort(initialPort);
 
     /* (e) Switch DWC3 to Host mode cleanly and reset xHCI. */
+    gUsbHostStep = "dwc3-host";
     uint32_t maxPorts = 0;
     uintptr_t opBase = 0;
     if (!switchDwc3ToHost(&maxPorts, &opBase)) {
+        if (strcmp(gUsbHostStep, "dwc3-host") == 0) {
+            gUsbHostStep = "dwc3-host-fail";
+        }
         printf("BALDUR UsbHost: DWC3 host switch failed\n");
         thread_terminate(current_thread());
         return;
     }
 
     /* (f) Ensure IOUSBHostFamily / AppleUSBHostResources is loaded (non-fatal). */
+    gUsbHostStep = "usb-family";
     ensureUsbHostStackLoaded();
 
     /* (g) Register BaldurXhciHost, create BaldurUsbHostNub, and attach/start BaldurXhciHost. */
+    gUsbHostStep = "xhci-reg";
     if (!baldur_xhcihost_register()) {
+        gUsbHostStep = "xhci-reg-fail";
         printf("BALDUR UsbHost: baldur_xhcihost_register failed\n");
         thread_terminate(current_thread());
         return;
@@ -816,6 +862,7 @@ void usbHostWorker(void *, wait_result_t)
 
     void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!modHandle) {
+        gUsbHostStep = "premod-fail";
         printf("BALDUR UsbHost: BaldurUsbHostNub preModLoad failed\n");
         thread_terminate(current_thread());
         return;
@@ -823,6 +870,8 @@ void usbHostWorker(void *, wait_result_t)
     baldur_usbhost_meta_init();
     const OSReturn postRc = OSMetaClass::postModLoad(modHandle);
     if (postRc != kOSReturnSuccess) {
+        gUsbHostStep = "postmod-fail";
+        gUsbHostErr = (uint32_t)postRc;
         printf("BALDUR UsbHost: BaldurUsbHostNub postModLoad failed %x\n", postRc);
         thread_terminate(current_thread());
         return;
@@ -845,6 +894,7 @@ void usbHostWorker(void *, wait_result_t)
     OSSafeReleaseNULL(range);
     OSSafeReleaseNULL(busNum);
     if (!nubOk) {
+        gUsbHostStep = "nub-fail";
         printf("BALDUR UsbHost: BaldurUsbHostNub init/attach failed\n");
         OSSafeReleaseNULL(nub);
         thread_terminate(current_thread());
@@ -854,6 +904,7 @@ void usbHostWorker(void *, wait_result_t)
     OSObject *xhciObj = OSMetaClass::allocClassWithName("BaldurXhciHost");
     IOService *xhci = OSDynamicCast(IOService, xhciObj);
     if (!xhci) {
+        gUsbHostStep = "xhci-alloc-fail";
         printf("BALDUR UsbHost: allocClassWithName(BaldurXhciHost) failed\n");
         OSSafeReleaseNULL(xhciObj);
         nub->detach(platform);
@@ -871,6 +922,7 @@ void usbHostWorker(void *, wait_result_t)
     const bool initOk = xhci->init(table);
     OSSafeReleaseNULL(table);
 
+    gUsbHostStep = "xhci-start";
     bool started = false;
     if (initOk && xhci->attach(nub)) {
         started = xhci->start(nub);
@@ -879,6 +931,8 @@ void usbHostWorker(void *, wait_result_t)
         }
     }
     if (!started) {
+        gUsbHostStep = "xhci-start-fail";
+        gUsbHostErr = initOk ? 1u : 0u;
         printf("BALDUR UsbHost: BaldurXhciHost init/attach/start failed (init=%u)\n", initOk ? 1u : 0u);
         xhci->release();
         nub->detach(platform);
@@ -889,6 +943,8 @@ void usbHostWorker(void *, wait_result_t)
     xhci->registerService();
     xhci->release();
     nub->release();
+    gUsbHostStep = "active";
+    gUsbHostErr = 0u;
     printf("BALDUR UsbHost: BaldurXhciHost started and registered on usb-host0\n");
 
     /* (h) If baldur-usb-port == 2 (auto), watch root ports and toggle GPIO 30 as needed. */
@@ -900,6 +956,16 @@ void usbHostWorker(void *, wait_result_t)
 }
 
 }  // namespace
+
+extern "C" void baldur_usbhost_diag(const char **outStep, uint32_t *outErr,
+                                    uint32_t *outPort, uint32_t *outPorts, uint32_t *outPortsc0)
+{
+    if (outStep) *outStep = gUsbHostStep;
+    if (outErr) *outErr = gUsbHostErr;
+    if (outPort) *outPort = gActivePort;
+    if (outPorts) *outPorts = gUsbHostPorts;
+    if (outPortsc0) *outPortsc0 = gUsbHostPortsc0;
+}
 
 extern "C" void native_baldur_usbhost_start(void)
 {

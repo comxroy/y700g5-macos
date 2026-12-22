@@ -35,6 +35,15 @@ extern "C" uint32_t baldur_a840_chip_id(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_issued(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_retired(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_prop_reads(void) __attribute__((weak_import));
+extern "C" void baldur_touch_diag(const char **outStep, uint32_t *outErr,
+                                  uint32_t *outTrim, uint64_t *outPackets,
+                                  uint64_t *outReports) __attribute__((weak_import));
+extern "C" void baldur_usbhost_diag(const char **outStep, uint32_t *outErr,
+                                    uint32_t *outPort, uint32_t *outPorts,
+                                    uint32_t *outPortsc0) __attribute__((weak_import));
+extern "C" void baldur_gop_diag(uint32_t *outRot, uint64_t *outFrames,
+                                uint64_t *outTransfers,
+                                uint64_t *outRejected) __attribute__((weak_import));
 extern "C" volatile uint32_t native_aes_kat_status;
 extern "C" volatile uint32_t native_aes_registered;
 extern "C" volatile uint32_t native_aes_interface_status;
@@ -169,6 +178,40 @@ void gopDisplayStartThread(void *)
     }
     IOExitThread();
 }
+
+void m45DiagThread(void *)
+{
+    const unsigned waits[3] = {20000u, 25000u, 30000u};
+    for (unsigned i = 0; i < 3u; ++i) {
+        IOSleep(waits[i]);
+        const char *tStep = "na";
+        uint32_t tErr = 0, tTrim = 0;
+        uint64_t tPkt = 0, tRpt = 0;
+        if (baldur_touch_diag) {
+            baldur_touch_diag(&tStep, &tErr, &tTrim, &tPkt, &tRpt);
+        }
+        const char *uStep = "na";
+        uint32_t uErr = 0, uPort = 0, uPorts = 0, uSc = 0;
+        if (baldur_usbhost_diag) {
+            baldur_usbhost_diag(&uStep, &uErr, &uPort, &uPorts, &uSc);
+        }
+        uint32_t gRot = 0;
+        uint64_t gFrm = 0, gXfr = 0, gRej = 0;
+        if (baldur_gop_diag) {
+            baldur_gop_diag(&gRot, &gFrm, &gXfr, &gRej);
+        }
+        const char *cErr = baldur_usb_cdc_error();
+        printf("BALDUR M45-DIAG#%u: cdc=%d(%s) touch=%s(e=%x,id=%08x,p=%llu/%llu) "
+               "usbhost=%s(e=%x,p=%u/%u,sc=%08x) gop=rot%u(f=%llu,t=%llu,rej=%llu)\n",
+               i + 1u, baldur_usb_cdc_ready(), cErr ? cErr : "ok",
+               tStep ? tStep : "?", tErr, tTrim,
+               (unsigned long long)tPkt, (unsigned long long)tRpt,
+               uStep ? uStep : "?", uErr, uPort, uPorts, uSc,
+               gRot, (unsigned long long)gFrm, (unsigned long long)gXfr,
+               (unsigned long long)gRej);
+    }
+    IOExitThread();
+}
 }
 
 extern "C" const OSMetaClass *native_baldur_aes_parent(void)
@@ -279,6 +322,8 @@ extern "C" void native_baldur_services_start(void)
         IOThread thr = IOCreateThread(gopDisplayStartThread, nullptr);
         printf("BALDUR Services: GopDisplay async thread=%p\n", (void *)thr);
     }
+
+    (void)IOCreateThread(m45DiagThread, nullptr);
 }
 
 /* ---- macOS 27.3 OS profile symbol contract ---------------------------------
@@ -307,6 +352,28 @@ extern "C" void native_exit_trace(int pid, const char *name, int status)
     }
     if (isGui) {
         const char *uerr = baldur_usb_cdc_error();
+        const char *tStep = "na";
+        uint32_t tErr = 0, tTrim = 0;
+        uint64_t tPkt = 0, tRpt = 0;
+        if (baldur_touch_diag) {
+            baldur_touch_diag(&tStep, &tErr, &tTrim, &tPkt, &tRpt);
+        }
+        const char *hStep = "na";
+        uint32_t hErr = 0, hPort = 0, hPorts = 0, hSc = 0;
+        if (baldur_usbhost_diag) {
+            baldur_usbhost_diag(&hStep, &hErr, &hPort, &hPorts, &hSc);
+        }
+        uint32_t gRot = 0;
+        uint64_t gFrm = 0, gXfr = 0, gRej = 0;
+        if (baldur_gop_diag) {
+            baldur_gop_diag(&gRot, &gFrm, &gXfr, &gRej);
+        }
+        printf("BALDUR M45: touch=%s(e=%x,id=%08x,p=%llu/%llu) usbhost=%s(e=%x,p=%u/%u,sc=%08x) gop=rot%u(f=%llu,t=%llu,rej=%llu)\n",
+               tStep ? tStep : "?", tErr, tTrim,
+               (unsigned long long)tPkt, (unsigned long long)tRpt,
+               hStep ? hStep : "?", hErr, hPort, hPorts, hSc,
+               gRot, (unsigned long long)gFrm, (unsigned long long)gXfr,
+               (unsigned long long)gRej);
         if (baldur_a840_ready) {
             printf("BALDUR DIAG: softgpu=%u(try=%u,rc=%x,sz=%x,step=%s) reads=%u "
                    "a840=%d/%d(id=%x,f=%u/%u,r=%u) addon=%d/%d prot=%d/%d usb=%d(%s)\n",
