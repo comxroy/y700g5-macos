@@ -493,17 +493,17 @@ bool switchDwc3ToHost(uint32_t *outMaxPorts, uintptr_t *outOpBase)
                rd32(gDwcVa + kDwcDsts));
     }
 
-    /* 2. Clear QSCRATCH device VBUS overrides, keep USB2 PHY awake and SS PHY
-     * suspended, and route UTMI clock as PIPE clock in QSCRATCH_GENERAL_CFG
-     * (0x08) before CSFTRST/HCRST so SM8850P DWC3 never stalls when the QMP
-     * USB3-DP combo PHY has no active PIPE clock. */
+    /* 2. Clear QSCRATCH device VBUS overrides, wake BOTH USB2 and USB3 PHY
+     * interfaces (GUSB3PIPECTL.SUSPHY MUST be 0 during CSFTRST!), and route
+     * UTMI clock as PIPE clock in QSCRATCH_GENERAL_CFG (0x08) before
+     * CSFTRST/HCRST so SM8850P DWC3 never stalls without QMP PIPE clock. */
     wr32(gQsVa + 0x10u, rd32(gQsVa + 0x10u) & ~((1u << 20) | (1u << 28)));
     dsbSy();
     wr32(gQsVa + 0x30u, rd32(gQsVa + 0x30u) & ~(1u << 24));
     dsbSy();
     wr32(gDwcVa + kDwcGctl, rd32(gDwcVa + kDwcGctl) | (1u << 0));
     wr32(gDwcVa + kDwcGusb2PhyCfg, rd32(gDwcVa + kDwcGusb2PhyCfg) & ~((1u << 6) | (1u << 8)));
-    wr32(gDwcVa + kDwcGusb3PipeCtl, rd32(gDwcVa + kDwcGusb3PipeCtl) | (1u << 17));
+    wr32(gDwcVa + kDwcGusb3PipeCtl, rd32(gDwcVa + kDwcGusb3PipeCtl) & ~(1u << 17));
     dsbSy();
     wr32(gQsVa + 0x08u, rd32(gQsVa + 0x08u) | (1u << 8));
     dsbSy();
@@ -513,13 +513,14 @@ bool switchDwc3ToHost(uint32_t *outMaxPorts, uintptr_t *outOpBase)
     IODelay(200u);
     wr32(gQsVa + 0x08u, rd32(gQsVa + 0x08u) & ~(1u << 8));
     dsbSy();
+    IOSleep(1u);
 
-    /* 3. Pulse DCTL.CSFTRST (bit 30 at 0xc704), wait clear up to 100 ms. */
+    /* 3. Pulse DCTL.CSFTRST (bit 30 at 0xc704), wait clear up to 250 ms. */
     dctl = (rd32(gDwcVa + kDwcDctl) & ~((1u << 31) | (0xfu << 5))) | (1u << 30);
     wr32(gDwcVa + kDwcDctl, dctl);
     dsbSy();
     bool csftrstOk = false;
-    for (unsigned t = 0; t < 100u; ++t) {
+    for (unsigned t = 0; t < 250u; ++t) {
         if ((rd32(gDwcVa + kDwcDctl) & (1u << 30)) == 0u) {
             csftrstOk = true;
             break;

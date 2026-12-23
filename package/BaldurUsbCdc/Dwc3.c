@@ -575,10 +575,30 @@ int dwc3_init(void *context, size_t context_bytes,
         return -2;
     interrupts = (rd(d, DWC3_GHWPARAMS1) >> 15) & 63u;
     if (!interrupts || interrupts > 32) return -2;
+    wr(d, DWC3_GUSB2PHYCFG(0), rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
+    wr(d, DWC3_GUSB3PIPECTL(0), rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);
+    d->io.delay_us(d->io.cookie, 1000);
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~(DWC3_DCTL_RUN_STOP | (0xfu << 5)));
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
     wr(d, DWC3_DCTL, (rd(d, DWC3_DCTL) & ~(DWC3_DCTL_RUN_STOP | (0xfu << 5))) | DWC3_DCTL_CSFTRST);
-    if (wait_mask(d, DWC3_DCTL, DWC3_DCTL_CSFTRST, 0)) return -5;
+    {
+        unsigned waited;
+        for (waited = 0; waited < 25000u; waited++) {
+            if (!(rd(d, DWC3_DCTL) & DWC3_DCTL_CSFTRST)) break;
+            d->io.delay_us(d->io.cookie, 10);
+        }
+        if (rd(d, DWC3_DCTL) & DWC3_DCTL_CSFTRST) {
+            trace(d, DWC3_TRACE_TIMEOUT, DWC3_DCTL, rd(d, DWC3_DCTL));
+            return -5;
+        }
+        if (d->usb31) {
+            /* DWC_usb31/32 requires 50 ms settling after CSFTRST clears. */
+            unsigned settle;
+            for (settle = 0; settle < 50u; settle++) d->io.delay_us(d->io.cookie, 1000);
+        }
+    }
+    wr(d, DWC3_GUSB2PHYCFG(0), rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
+    wr(d, DWC3_GUSB3PIPECTL(0), rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
     /* A previous USB owner may have left other interrupters and unacknowledged
      * event counts. Halt precedes replacing any event-DMA mapping. */

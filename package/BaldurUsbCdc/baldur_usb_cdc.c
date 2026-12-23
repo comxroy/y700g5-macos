@@ -43,6 +43,14 @@
 #define BALDUR_USB_GCC_BYTES       0x1000U
 #define BALDUR_USB_GDSCR           0x04U
 #define BALDUR_USB_CLK_CORE        0x18U
+#define BALDUR_USB_CLK_SLEEP       0x28U
+#define BALDUR_USB_CLK_MOCK_UTMI   0x2CU
+#define BALDUR_USB_CLK_CFG_AXI     0x90U
+#define BALDUR_USB_CLK_AGGRE_AXI   0x94U
+#define BALDUR_USB_PHY_BCR_PHYS    0x00112000ULL
+#define BALDUR_USB_TCSR_PAGE_PHYS  0x01FD5000ULL
+#define BALDUR_USB_TCSR_USB2_OFF   0x05CU
+#define BALDUR_USB_M31_PHY_PHYS    0x088E3000ULL
 #define BALDUR_USB_DWC_PHYS        0x0A600000ULL
 #define BALDUR_USB_DWC_BYTES       0xE000U
 #define BALDUR_USB_SMMU_PHYS       0x15000000ULL
@@ -65,7 +73,7 @@ static uint32_t last_soffn;
 static uint32_t soffn_init;
 static uint64_t freq;
 
-static uintptr_t gcc, regs, smmu, qs;
+static uintptr_t gcc, regs, smmu, qs, tcsr, m31, phy_bcr;
 static uint64_t dma_phys;
 static uint64_t pt_phys;
 static uint64_t ctx[DWC3_CONTEXT_BYTES / 8];
@@ -573,39 +581,139 @@ hw_init (void)
     BALDUR_USB_VID, BALDUR_USB_PID, "Baldur Lab", "TB323FU XNU Debug", "BALDUR-MACOS"
   };
 
-  /* Attempt 1: hardware-verified SM8850P sequence (QcomXnuUsbDebug):
-   * keep USB2 PHY awake (clear SUSPHY/ENBLSLPM) and assert QSCRATCH software
-   * VBUS/session-valid BEFORE dwc3_init(), leaving GUSB3PIPECTL and
-   * QSCRATCH_GENERAL_CFG untouched. */
+  /* Ensure all 5 SM8850P (kaanapali) GCC USB30_PRIM branch clocks are enabled. */
+  {
+    static const uint32_t cbcrs[5] = {
+      BALDUR_USB_CLK_CORE, BALDUR_USB_CLK_SLEEP, BALDUR_USB_CLK_MOCK_UTMI,
+      BALDUR_USB_CLK_CFG_AXI, BALDUR_USB_CLK_AGGRE_AXI
+    };
+    for (unsigned c = 0; c < 5u; c++) {
+      uint32_t v = rd (gcc, cbcrs[c]);
+      if ((v & 1u) == 0u) {
+        wr (gcc, cbcrs[c], v | 1u);
+      }
+      for (unsigned t = 0; t < 200u; t++) {
+        if ((rd (gcc, cbcrs[c]) & 0x80000000u) == 0u) {
+          break;
+        }
+        spin_us (10u);
+      }
+    }
+  }
+
+  /* Map SM8850P TCSR USB2 refclk (0x01fd505c), M31 eUSB2 PHY (0x088e3000),
+   * and GCC_QUSB2PHY_PRIM_BCR (0x00112000). */
+  tcsr = ml_io_map (BALDUR_USB_TCSR_PAGE_PHYS, 0x1000u);
+  m31 = ml_io_map (BALDUR_USB_M31_PHY_PHYS, 0x1000u);
+  phy_bcr = ml_io_map (BALDUR_USB_PHY_BCR_PHYS, 0x1000u);
+  if (tcsr != 0) {
+    uint32_t ref = rd (tcsr, BALDUR_USB_TCSR_USB2_OFF);
+    if ((ref & 1u) == 0u) {
+      wr (tcsr, BALDUR_USB_TCSR_USB2_OFF, ref | 1u);
+      spin_us (100u);
+    }
+  }
+
+  /* Bring up M31 eUSB2 PHY if cold boot left it in POR or disabled
+   * (mainline Linux phy-qcom-m31-eusb2.c m31_eusb_v1_data). */
+  if (m31 != 0) {
+    uint32_t por = rd (m31, 0x50u);
+    uint32_t cmn0 = rd (m31, 0x54u);
+    uint32_t utmi0 = rd (m31, 0x3cu);
+    if ((por & 2u) != 0u || (cmn0 & 1u) == 0u || (utmi0 & 1u) == 0u) {
+      if (phy_bcr != 0) {
+        wr (phy_bcr, 0u, 1u);
+        spin_us (10u);
+        wr (phy_bcr, 0u, 0u);
+        spin_us (10u);
+      }
+      wr (m31, 0x94u, rd (m31, 0x94u) | (1u << 1));
+      wr (m31, 0x50u, rd (m31, 0x50u) | (1u << 1));
+      wr (m31, 0x54u, rd (m31, 0x54u) | (1u << 0));
+      wr (m31, 0x154u, rd (m31, 0x154u) & ~(1u << 0));
+      wr (m31, 0xb8u, rd (m31, 0xb8u) | (1u << 0));
+      wr (m31, 0x54u, (rd (m31, 0x54u) & ~0x70u) | (6u << 4));
+      wr (m31, 0x16cu, rd (m31, 0x16cu) & ~0x0cu);
+      wr (m31, 0x17cu, (rd (m31, 0x17cu) & ~0x0fu) | 7u);
+      wr (m31, 0x168u, rd (m31, 0x168u) & ~0x07u);
+      wr (m31, 0x15cu, rd (m31, 0x15cu) & ~0x03u);
+      wr (m31, 0x64u, rd (m31, 0x64u) | (1u << 3));
+      wr (m31, 0x64u, rd (m31, 0x64u) | (1u << 2));
+      wr (m31, 0x3cu, rd (m31, 0x3cu) | (1u << 0));
+      wr (m31, 0x54u, rd (m31, 0x54u) | (1u << 1));
+      wr (m31, 0x54u, rd (m31, 0x54u) & ~(1u << 2));
+      wr (m31, 0x50u, rd (m31, 0x50u) & ~(1u << 1));
+      wr (m31, 0x64u, rd (m31, 0x64u) & ~(1u << 3));
+      wr (m31, 0x94u, rd (m31, 0x94u) & ~(1u << 1));
+      spin_us (100u);
+    }
+  }
+
+  /* Prepare DWC3 for CSFTRST: disable clock gating, wake BOTH USB2 and USB3
+   * PHY interfaces (GUSB3PIPECTL.SUSPHY MUST be 0 during CSFTRST!), select
+   * UTMI clock as PIPE clock in QSCRATCH_GENERAL_CFG (0x08), and assert
+   * QSCRATCH software VBUS/session-valid. */
+  wr (regs, 0xc110, rd (regs, 0xc110) | (1u << 0));
   wr (regs, 0xc200, rd (regs, 0xc200) & ~((1u << 6) | (1u << 8)));
+  wr (regs, 0xc2c0, rd (regs, 0xc2c0) & ~(1u << 17));
+  wr (qs, 0x08, rd (qs, 0x08) | (1u << 8));
+  spin_us (150u);
+  wr (qs, 0x08, rd (qs, 0x08) | (1u << 0) | (1u << 3));
+  spin_us (150u);
+  wr (qs, 0x08, rd (qs, 0x08) & ~(1u << 8));
+  spin_us (150u);
   wr (qs, 0x10, rd (qs, 0x10) | (1u << 20) | (1u << 28));
+  wr (qs, 0x30, rd (qs, 0x30) | (1u << 24));
   __asm__ volatile ("dsb sy" ::: "memory");
 
   {
     int rc = dwc3_init (ctx, sizeof (ctx), &io, &ident, dma_buf, BALDUR_USB_IOVA, DWC3_DMA_BYTES);
-    if (rc == -3 || rc == -5) {
-      /* Attempt 2 fallback: if ABL did not leave QMP SS PIPE clocked, suspend
-       * the SS PHY (set GUSB3PIPECTL.SUSPHY), disable core clock gating, route
-       * UTMI as PIPE clock in QSCRATCH_GENERAL_CFG (0x08), release any latched
-       * CSFTRST bit, and retry dwc3_init(). */
-      uint32_t dctl;
-      wr (regs, 0xc110, rd (regs, 0xc110) | (1u << 0));
-      wr (regs, 0xc200, rd (regs, 0xc200) & ~((1u << 6) | (1u << 8)));
-      wr (regs, 0xc2c0, rd (regs, 0xc2c0) | (1u << 17));
-      wr (qs, 0x08, rd (qs, 0x08) | (1u << 8));
-      spin_us (200u);
-      wr (qs, 0x08, rd (qs, 0x08) | (1u << 0) | (1u << 3));
-      spin_us (200u);
-      wr (qs, 0x08, rd (qs, 0x08) & ~(1u << 8));
-      dctl = rd (regs, 0xc704);
-      if (dctl & (1u << 30)) {
-        wr (regs, 0xc704, dctl & ~((1u << 30) | (1u << 31) | (0xfu << 5)));
-        spin_us (5000u);
+    if ((rc == -3 || rc == -5) && m31 != 0) {
+      /* Attempt 2: unconditional M31 eUSB2 PHY reset + re-init (in case ABL
+       * left the PHY registers non-zero but PLL unlocked) and retry CSFTRST. */
+      if (phy_bcr != 0) {
+        wr (phy_bcr, 0u, 1u);
+        spin_us (10u);
+        wr (phy_bcr, 0u, 0u);
+        spin_us (10u);
       }
+      wr (m31, 0x94u, 2u);
+      wr (m31, 0x50u, 2u);
+      spin_us (10u);
+      wr (m31, 0x154u, 1u);
+      wr (m31, 0xb8u, 1u);
+      wr (m31, 0x54u, 0x69u);
+      wr (m31, 0x16cu, 0u);
+      wr (m31, 0x17cu, 7u);
+      wr (m31, 0x168u, 0u);
+      wr (m31, 0x15cu, 0u);
+      wr (m31, 0x64u, 0x0fu);
+      wr (m31, 0x3cu, 1u);
+      wr (m31, 0x54u, 0x6bu);
+      wr (m31, 0x50u, 0u);
+      wr (m31, 0x64u, 7u);
+      wr (m31, 0x94u, 0u);
+      spin_us (100u);
+      wr (qs, 0x08, rd (qs, 0x08) | (1u << 8));
+      spin_us (150u);
+      wr (qs, 0x08, rd (qs, 0x08) | (1u << 0) | (1u << 3));
+      spin_us (150u);
+      wr (qs, 0x08, rd (qs, 0x08) & ~(1u << 8));
+      spin_us (150u);
+      wr (regs, 0xc200, rd (regs, 0xc200) & ~((1u << 6) | (1u << 8)));
+      wr (regs, 0xc2c0, rd (regs, 0xc2c0) & ~(1u << 17));
       __asm__ volatile ("dsb sy" ::: "memory");
       rc = dwc3_init (ctx, sizeof (ctx), &io, &ident, dma_buf, BALDUR_USB_IOVA, DWC3_DMA_BYTES);
     }
     if (rc != 0) {
+      if (m31 != 0 && tcsr != 0) {
+        trace_ev = 99u;
+        trace_a = ((rd (tcsr, BALDUR_USB_TCSR_USB2_OFF) & 0xffu) << 24) |
+                  ((rd (m31, 0x50u) & 0xffu) << 16) |
+                  ((rd (m31, 0x54u) & 0xffu) << 8) |
+                  (rd (m31, 0x3cu) & 0xffu);
+        trace_b = rd (regs, 0xc704);
+      }
       if (rc == -1) return "dwc3-init-arg";
       if (rc == -2) return "dwc3-init-id";
       if (rc == -3) return "dwc3-init-hlt";
@@ -616,6 +724,7 @@ hw_init (void)
   }
   /* Ensure software VBUS/session-valid remains asserted after reset. */
   wr (qs, 0x10, rd (qs, 0x10) | (1u << 20) | (1u << 28));
+  wr (qs, 0x30, rd (qs, 0x30) | (1u << 24));
   if (dwc3_start (dev ())) {
     return "dwc3-start";
   }
