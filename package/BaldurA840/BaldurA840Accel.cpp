@@ -76,8 +76,10 @@ bool AGXAccelerator::start(IOService *provider)
     setProperty("IOMatchCategory", "AGXAccelerator");
     setProperty("MetalPluginName", "NativeAdrenoMetal");
     setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
-    setProperty("NativeAdrenoCoherentImports", 0ULL, 32);
-    setProperty("NativeAdrenoImportClean", 1ULL, 32);
+    uint32_t coherentImports = 0u;
+    (void)PE_parse_boot_argn("baldur-a840-coherent", &coherentImports, sizeof(coherentImports));
+    setProperty("NativeAdrenoCoherentImports", coherentImports ? 1ULL : 0ULL, 32);
+    setProperty("NativeAdrenoImportClean", coherentImports ? 0ULL : 1ULL, 32);
     setProperty("NativeSandboxGrantProcess",
                 "WindowServer,loginwindow,Dock,Finder,WallpaperAgent,ControlCenter,"
                 "MenuBarAgent,SystemUIServer,NotificationCenter,WindowManager,Spotlight,"

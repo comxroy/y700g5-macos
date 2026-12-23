@@ -32,6 +32,8 @@ bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_
 void baldur_a840_pool_reserve(void);
 int baldur_a840_bringup_sync(int target_level);
 uint32_t baldur_a840_input_bits(void);
+int baldur_a840_irq(void);
+void baldur_a840_irq_attach(void (*enable)(void));
 
 int baldur_a840_open(void);
 void baldur_a840_close(int client);

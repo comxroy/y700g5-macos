@@ -106,11 +106,13 @@ title = "UniXNU"
 timeout = 60
 kernel_args = [
   "debug=0x14e",
+  "serial=3",
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",
   "smp=1",
   "armcpu-self-ipi=1",
+  "armcpu-idle-latency-us=50",
   "timebase-hz=24000000",
   "kern.maxvnodes=65536",
   "window-auto=0",
@@ -142,8 +144,6 @@ kernel_args = [
   "gpu-metal=1",
   "gpu-addon=1",
   "baldur-a840=2",
-  "tu-debug=sysmem",
-  "tu-cb=0",
   "stderr-log=1",
   "vsync=60",
   "vsync-fixed=1",
@@ -163,6 +163,11 @@ owned_memory_outside_ranges = 64
 loader_inputs = true
 packed_data_ramdisk = true
 persistent_data = true
+
+[adt.defaults.u32]
+# Suspend/resume is not yet implemented; keep IOPMrootDomain from triggering
+# 2-minute Idle Sleep -> IOCPUSleepKernel panic on bare-metal Gunyah.
+sleep-disabled = 1
 
 [adt.chosen.u32]
 # SM8850P has no Apple CTRR; omitting triggers ml_unsafe_kernel_text() assertion.

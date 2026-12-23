@@ -985,21 +985,31 @@ handle_cmd_line (const char *line)
   if (cmd_eq (line, "edl")) {
     ring_puts ("BALDUR_USB: entering 9008 EDL (PSCI_SYSTEM_RESET2 0x80000000 0x1)\r\n");
     drain (500000u);
-    spin_us (50000u);
+    /* Drop DWC3 RUN_STOP cleanly so Windows releases COM3 before 9008 reset. */
+    if (regs != 0) {
+      wr (regs, 0xc704, rd (regs, 0xc704) & ~(1u << 31));
+    }
+    spin_us (30000u);
     /* SM8850P (kaanapali) psci reboot-mode: mode-edl = <0x80000000 0x1>. */
     psci_reset2 (0x80000000ULL, 0x1ULL);
   }
   if (cmd_eq (line, "fastboot") || cmd_eq (line, "bootloader")) {
     ring_puts ("BALDUR_USB: entering bootloader (PSCI_SYSTEM_RESET2 0x80010001 0x2)\r\n");
     drain (500000u);
-    spin_us (50000u);
+    if (regs != 0) {
+      wr (regs, 0xc704, rd (regs, 0xc704) & ~(1u << 31));
+    }
+    spin_us (30000u);
     /* SM8850P (kaanapali) psci reboot-mode: mode-bootloader = <0x80010001 0x2>. */
     psci_reset2 (0x80010001ULL, 0x2ULL);
   }
   if (cmd_eq (line, "reboot")) {
     ring_puts ("BALDUR_USB: cold reboot (PSCI_SYSTEM_RESET)\r\n");
     drain (500000u);
-    spin_us (50000u);
+    if (regs != 0) {
+      wr (regs, 0xc704, rd (regs, 0xc704) & ~(1u << 31));
+    }
+    spin_us (30000u);
     psci_reset_cold ();
   }
   ring_puts ("BALDUR_USB: unknown command (try: help ping diag edl fastboot reboot host)\r\n");

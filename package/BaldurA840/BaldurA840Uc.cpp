@@ -478,8 +478,10 @@ BaldurAdrenoGpu::start(IOService *provider)
 		return false;
 	}
 	setName("NativeAdrenoGpu");
-	setProperty("NativeAdrenoCoherentImports", 0ULL, 32);
-	setProperty("NativeAdrenoImportClean", 1ULL, 32);
+	uint32_t coherentImports = 0u;
+	(void)PE_parse_boot_argn("baldur-a840-coherent", &coherentImports, sizeof(coherentImports));
+	setProperty("NativeAdrenoCoherentImports", coherentImports ? 1ULL : 0ULL, 32);
+	setProperty("NativeAdrenoImportClean", coherentImports ? 0ULL : 1ULL, 32);
 	registerService();
 	uc_log("[BALDUR-A840-UC] BaldurAdrenoGpu registered as NativeAdrenoGpu (ABI v%u, 128/160-IB)\n",
 	    (unsigned)NativeAdrenoAbiVersion);

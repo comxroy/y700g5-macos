@@ -13,12 +13,47 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_a840_accel_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurA840Accel.cpp");
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                                      uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 
 namespace {
 
+constexpr uint32_t kA840GicIntid = 332u;  /* SM8850P kgsl_3d0_irq: GIC_SPI 300 (32 + 300), level-high */
+
 uint32_t gStarted = 0;
 uint32_t gAccelRegistered = 0;
+uint32_t gIrqAttached = 0;
 const OSMetaClass *gA840AccelParent = nullptr;
+
+void a840IrqHandler(void *)
+{
+    if (baldur_a840_irq() != 0 && armcpu_spi_mask) {
+        (void)armcpu_spi_mask(kA840GicIntid, true);
+    }
+}
+
+void a840IrqEnable(void)
+{
+    if (!armcpu_spi_attach) {
+        printf("BALDUR A840: armcpu_spi_attach unavailable; staying on fence poll\n");
+        return;
+    }
+    if (__atomic_exchange_n(&gIrqAttached, 1u, __ATOMIC_ACQ_REL)) {
+        if (armcpu_spi_mask) {
+            (void)armcpu_spi_mask(kA840GicIntid, false);
+        }
+        return;
+    }
+    uint32_t readback = 0;
+    uint64_t router = 0;
+    const IOReturn rc = armcpu_spi_attach(kA840GicIntid, false, a840IrqHandler, nullptr, &readback, &router);
+    printf("BALDUR A840: GIC SPI 300 (INTID %u, level) attach rc=%#x rb=%#x router=%#llx\n",
+           kA840GicIntid, (unsigned)rc, readback, (unsigned long long)router);
+    if (rc != kIOReturnSuccess) {
+        __atomic_store_n(&gIrqAttached, 0u, __ATOMIC_RELEASE);
+    }
+}
 
 bool registerAccelerator(void)
 {
@@ -105,6 +140,9 @@ void a840StartThread(void *arg)
 
     const int ready = baldur_a840_bringup_sync(targetLevel);
     if (ready) {
+        if (armcpu_spi_attach) {
+            baldur_a840_irq_attach(a840IrqEnable);
+        }
         baldur_a840_uc_publish();
         if (mode >= 2u) {
             (void)registerAccelerator();

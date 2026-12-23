@@ -2090,7 +2090,7 @@ baldur_a840_pool_reserve(void)
 	uint32_t pool_mb = 1024u;
 	(void)PE_parse_boot_argn("baldur-a840-pool-mb", &pool_mb, sizeof(pool_mb));
 	if (pool_mb < 16u) pool_mb = 16u;
-	if (pool_mb > 1024u) pool_mb = 1024u;
+	if (pool_mb > 1536u) pool_mb = 1536u;
 	const uint64_t want_max = (uint64_t)pool_mb << 20;
 	const uint64_t want_min = MIN(want_max, GPU_POOL_MIN);
 	for (uint64_t want = want_max; want >= want_min; want /= 2) {
@@ -2355,7 +2355,7 @@ gpu_level13(void)
 LCK_GRP_DECLARE(gpu_lck_grp, "baldur_a840");
 LCK_MTX_DECLARE(gpu_lock, &gpu_lck_grp);
 
-#define GPU_MAX_BOS       4096u
+#define GPU_MAX_BOS       8192u
 #define GPU_MAX_CLIENTS   15u
 #define GPU_MAX_IBS       160u
 struct gpu_bo {
