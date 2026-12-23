@@ -2579,7 +2579,7 @@ baldur_a840_irq(void)
 static void
 gpu_irq_start(void)
 {
-	int on = 1;
+	int on = 0;
 	(void)PE_parse_boot_argn("baldur-a840-irq", &on, sizeof(on));
 	if (!gpu_ready || !gpu_irq_enable || !on) {
 		return;
@@ -2594,6 +2594,17 @@ gpu_irq_start(void)
 	__atomic_store_n(&gpu_irq_on, true, __ATOMIC_RELEASE);
 	gpu_irq_state = 2;
 	printf("[BALDUR-A840]: interrupt on (stale status %08x cleared)\n", stale);
+}
+
+void baldur_a840_irq_diag(uint64_t *count, uint64_t *fences, uint64_t *empty, uint32_t *other, int *state);
+void
+baldur_a840_irq_diag(uint64_t *count, uint64_t *fences, uint64_t *empty, uint32_t *other, int *state)
+{
+	if (count) *count = gpu_irq_count;
+	if (fences) *fences = gpu_irq_fences;
+	if (empty) *empty = gpu_irq_empty;
+	if (other) *other = gpu_irq_other;
+	if (state) *state = gpu_irq_state;
 }
 
 void baldur_a840_irq_attach(void (*enable)(void));

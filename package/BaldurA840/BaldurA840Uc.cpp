@@ -479,7 +479,7 @@ BaldurAdrenoGpu::start(IOService *provider)
 	}
 	setName("NativeAdrenoGpu");
 	uint32_t coherentImports = 0u;
-	(void)PE_parse_boot_argn("baldur-a840-coherent", &coherentImports, sizeof(coherentImports));
+	(void)PE_parse_boot_argn("baldur-a840-coherent-imports", &coherentImports, sizeof(coherentImports));
 	setProperty("NativeAdrenoCoherentImports", coherentImports ? 1ULL : 0ULL, 32);
 	setProperty("NativeAdrenoImportClean", coherentImports ? 0ULL : 1ULL, 32);
 	registerService();

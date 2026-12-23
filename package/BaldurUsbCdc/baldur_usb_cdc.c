@@ -34,6 +34,7 @@
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/msgbuf.h>
 #include <vm/pmap.h>
 
 #include "Dwc3.h"
@@ -71,6 +72,10 @@ static volatile uint32_t capture, active, thread_running;
 static volatile uint32_t host_requested;
 static uint32_t last_soffn;
 static uint32_t soffn_init;
+static uint32_t msgbuf_init_done;
+static uint32_t msgbuf_cursor;
+static uint32_t msgbuf_size_cached;
+static uint8_t msgbuf_prev_ch;
 static uint64_t freq;
 
 static uintptr_t gcc, regs, smmu, qs, tcsr, m31, phy_bcr;
@@ -954,7 +959,35 @@ handle_cmd_line (const char *line)
     return;
   }
   if (cmd_eq (line, "help")) {
-    ring_puts ("BALDUR_USB: commands: ping diag edl fastboot reboot host\r\n");
+    ring_puts ("BALDUR_USB: commands: ping diag dmesg edl fastboot reboot host\r\n");
+    return;
+  }
+  if (cmd_eq (line, "dmesg")) {
+    if (msgbufp == NULL || msgbufp->msg_size <= 0 || msgbufp->msg_bufc == NULL) {
+      ring_puts ("BALDUR_USB: msgbuf unavailable\r\n");
+      return;
+    }
+    uint32_t sz = (uint32_t)msgbufp->msg_size;
+    uint32_t w = (uint32_t)msgbufp->msg_bufx % sz;
+    uint32_t want = sz < 32768u ? sz : 32768u;
+    uint32_t pos = (w + sz - want) % sz;
+    uint8_t prev = 0;
+    ring_puts ("BALDUR_USB: --- dmesg begin ---\r\n");
+    for (uint32_t k = 0; k < want; k++) {
+      uint8_t ch = (uint8_t)msgbufp->msg_bufc[(pos + k) % sz];
+      if (ch == 0) {
+        continue;
+      }
+      if (ch == '\n' && prev != '\r') {
+        ring_put ('\r');
+      }
+      ring_put (ch);
+      prev = ch;
+    }
+    ring_puts ("\r\nBALDUR_USB: --- dmesg end ---\r\n");
+    msgbuf_cursor = w;
+    msgbuf_size_cached = sz;
+    msgbuf_init_done = 1u;
     return;
   }
   if (cmd_eq (line, "diag")) {
@@ -1012,7 +1045,46 @@ handle_cmd_line (const char *line)
     spin_us (30000u);
     psci_reset_cold ();
   }
-  ring_puts ("BALDUR_USB: unknown command (try: help ping diag edl fastboot reboot host)\r\n");
+  ring_puts ("BALDUR_USB: unknown command (try: help ping diag dmesg edl fastboot reboot host)\r\n");
+}
+
+/* Live-tail XNU's kernel msgbufp into the USB CDC ring so post-boot printf()/IOLog()
+ * stream to COM3 even after XNU sets disableConsoleOutput=TRUE in GUI mode. */
+static void
+service_msgbuf_tail (void)
+{
+  if (msgbufp == NULL || msgbufp->msg_size <= 0 || msgbufp->msg_bufc == NULL) {
+    return;
+  }
+  uint32_t sz = (uint32_t)msgbufp->msg_size;
+  uint32_t w = (uint32_t)msgbufp->msg_bufx % sz;
+  if (!msgbuf_init_done || msgbuf_size_cached != sz) {
+    /* Sync to current head; early boot lines were already captured via cnputc(). */
+    msgbuf_size_cached = sz;
+    msgbuf_cursor = w;
+    msgbuf_init_done = 1u;
+    return;
+  }
+  uint32_t avail = (w >= msgbuf_cursor) ? (w - msgbuf_cursor) : (sz - msgbuf_cursor + w);
+  if (avail == 0u) {
+    return;
+  }
+  uint32_t take = avail < 512u ? avail : 512u;
+  for (uint32_t i = 0u; i < take; i++) {
+    uint8_t ch = (uint8_t)msgbufp->msg_bufc[msgbuf_cursor];
+    msgbuf_cursor++;
+    if (msgbuf_cursor >= sz) {
+      msgbuf_cursor = 0u;
+    }
+    if (ch == 0) {
+      continue;
+    }
+    if (ch == '\n' && msgbuf_prev_ch != '\r') {
+      ring_put ('\r');
+    }
+    ring_put (ch);
+    msgbuf_prev_ch = ch;
+  }
 }
 
 /* Caller holds dev_lock; runs only from poll_worker thread context. */
@@ -1063,6 +1135,7 @@ poll_worker (void *arg, wait_result_t wr_)
         __atomic_load_n (&capture, __ATOMIC_ACQUIRE)) {
       if (trylock (&dev_lock)) {
         if (__atomic_load_n (&active, __ATOMIC_ACQUIRE)) {
+          service_msgbuf_tail ();
           pump (64);
           service_rx_commands ();
         }

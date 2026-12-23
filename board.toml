@@ -106,7 +106,6 @@ title = "UniXNU"
 timeout = 60
 kernel_args = [
   "debug=0x14e",
-  "serial=3",
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",
@@ -144,6 +143,8 @@ kernel_args = [
   "gpu-metal=1",
   "gpu-addon=1",
   "baldur-a840=2",
+  "tu-debug=sysmem",
+  "tu-cb=0",
   "stderr-log=1",
   "vsync=60",
   "vsync-fixed=1",

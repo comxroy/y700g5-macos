@@ -142,6 +142,9 @@ def main() -> None:
         src_dir = device / "package/BaldurUsbCdc"
 
     include_dirs = [src_dir]
+    xnu_bsd = tree / ".cache/xnu-work/bsd"
+    if xnu_bsd.is_dir():
+        include_dirs.append(xnu_bsd)
     soc_include = device / "soc/sm8850/include"
     if soc_include.is_dir():
         include_dirs.append(soc_include)
