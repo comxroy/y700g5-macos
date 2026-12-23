@@ -163,6 +163,9 @@ inline void dsb()
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+void delayUs(unsigned us);
+bool mapMmio(MmioMap &m, uint64_t pa, uint64_t bytes);
+
 void gpiCacheClean(uintptr_t va, size_t len)
 {
     uintptr_t p = va & ~uintptr_t(63u);
