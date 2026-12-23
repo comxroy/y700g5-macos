@@ -54,6 +54,9 @@ extern "C" volatile int native_gpu_bundle_protected;
 extern "C" volatile int native_gpu_bundle_protect_error;
 extern "C" int baldur_usb_cdc_ready(void);
 extern "C" const char *baldur_usb_cdc_error(void);
+extern "C" void baldur_usb_cdc_diag(unsigned int *out_ev, unsigned int *out_a,
+                                    unsigned int *out_b) __attribute__((weak_import));
+extern "C" int baldur_usb_cdc_pc_connected(void) __attribute__((weak_import));
 
 namespace {
 uint32_t gServicesStarted = 0;
@@ -201,9 +204,15 @@ void m45DiagThread(void *)
             baldur_gop_diag(&gRot, &gFrm, &gXfr, &gRej);
         }
         const char *cErr = baldur_usb_cdc_error();
-        printf("BALDUR M45-DIAG#%u: cdc=%d(%s) touch=%s(e=%x,id=%08x,p=%llu/%llu) "
+        unsigned int cEv = 0, cA = 0, cB = 0;
+        if (baldur_usb_cdc_diag) {
+            baldur_usb_cdc_diag(&cEv, &cA, &cB);
+        }
+        const int cReady = baldur_usb_cdc_ready();
+        const int cPc = (cReady && baldur_usb_cdc_pc_connected) ? baldur_usb_cdc_pc_connected() : 0;
+        printf("BALDUR M45-DIAG#%u: cdc=%d(%s,pc=%d,tr=%u:%x/%x) touch=%s(e=%x,id=%08x,p=%llu/%llu) "
                "usbhost=%s(e=%x,p=%u/%u,sc=%08x) gop=rot%u(f=%llu,t=%llu,rej=%llu)\n",
-               i + 1u, baldur_usb_cdc_ready(), cErr ? cErr : "ok",
+               i + 1u, cReady, cErr ? cErr : "ok", cPc, cEv, cA, cB,
                tStep ? tStep : "?", tErr, tTrim,
                (unsigned long long)tPkt, (unsigned long long)tRpt,
                uStep ? uStep : "?", uErr, uPort, uPorts, uSc,

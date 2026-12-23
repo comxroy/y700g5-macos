@@ -60,6 +60,9 @@ static uint8_t ring[BALDUR_USB_RING_BYTES];
 static uint64_t ring_end, tx_cursor, ring_lost;
 static volatile uint32_t ring_lock, dev_lock, panic_once;
 static volatile uint32_t capture, active, thread_running;
+static volatile uint32_t host_requested;
+static uint32_t last_soffn;
+static uint32_t soffn_init;
 static uint64_t freq;
 
 static uintptr_t gcc, regs, smmu, qs;
@@ -543,7 +546,7 @@ hw_init (void)
   }
   /* Halt any inherited ABL device activity before installing the Stage-1 SMMU domain. */
   {
-    uint32_t dctl = rd (regs, 0xc704);
+    uint32_t dctl = rd (regs, 0xc704) & ~(0xfu << 5);
     if (dctl & (1u << 31)) {
       wr (regs, 0xc704, dctl & ~(1u << 31));
     }
@@ -569,36 +572,50 @@ hw_init (void)
   static const struct dwc3_identity ident = {
     BALDUR_USB_VID, BALDUR_USB_PID, "Baldur Lab", "TB323FU XNU Debug", "BALDUR-MACOS"
   };
-  /* Prepare SM8850P DWC3 clocks/PHY before CSFTRST: disable core clock gating,
-   * keep USB2/USB3 PHYs awake, and route UTMI clock as PIPE clock in QSCRATCH
-   * so DCTL.CSFTRST and ep0 commands never stall when the QMP SS PHY has no
-   * active PIPE clock (tb323fu-linux dwc3-qcom patches 0211/0213). */
-  wr (regs, 0xc110, rd (regs, 0xc110) | (1u << 0));
+
+  /* Attempt 1: hardware-verified SM8850P sequence (QcomXnuUsbDebug):
+   * keep USB2 PHY awake (clear SUSPHY/ENBLSLPM) and assert QSCRATCH software
+   * VBUS/session-valid BEFORE dwc3_init(), leaving GUSB3PIPECTL and
+   * QSCRATCH_GENERAL_CFG untouched. */
   wr (regs, 0xc200, rd (regs, 0xc200) & ~((1u << 6) | (1u << 8)));
-  wr (regs, 0xc2c0, rd (regs, 0xc2c0) & ~(1u << 17));
-  wr (qs, 0x08, rd (qs, 0x08) | (1u << 8));
-  spin_us (200u);
-  wr (qs, 0x08, rd (qs, 0x08) | (1u << 0) | (1u << 3));
-  spin_us (200u);
-  wr (qs, 0x08, rd (qs, 0x08) & ~(1u << 8));
+  wr (qs, 0x10, rd (qs, 0x10) | (1u << 20) | (1u << 28));
   __asm__ volatile ("dsb sy" ::: "memory");
 
-  /* The SID 0x40 Stage-1 translation (IOVA 0x90000000 -> dma_phys) is live:
-   * dwc3_init soft-resets the controller and dwc3_start sets RUN_STOP=1 so the
-   * host enumerates 1209:323f over the short-edge USB-C port. */
   {
     int rc = dwc3_init (ctx, sizeof (ctx), &io, &ident, dma_buf, BALDUR_USB_IOVA, DWC3_DMA_BYTES);
+    if (rc == -3 || rc == -5) {
+      /* Attempt 2 fallback: if ABL did not leave QMP SS PIPE clocked, suspend
+       * the SS PHY (set GUSB3PIPECTL.SUSPHY), disable core clock gating, route
+       * UTMI as PIPE clock in QSCRATCH_GENERAL_CFG (0x08), release any latched
+       * CSFTRST bit, and retry dwc3_init(). */
+      uint32_t dctl;
+      wr (regs, 0xc110, rd (regs, 0xc110) | (1u << 0));
+      wr (regs, 0xc200, rd (regs, 0xc200) & ~((1u << 6) | (1u << 8)));
+      wr (regs, 0xc2c0, rd (regs, 0xc2c0) | (1u << 17));
+      wr (qs, 0x08, rd (qs, 0x08) | (1u << 8));
+      spin_us (200u);
+      wr (qs, 0x08, rd (qs, 0x08) | (1u << 0) | (1u << 3));
+      spin_us (200u);
+      wr (qs, 0x08, rd (qs, 0x08) & ~(1u << 8));
+      dctl = rd (regs, 0xc704);
+      if (dctl & (1u << 30)) {
+        wr (regs, 0xc704, dctl & ~((1u << 30) | (1u << 31) | (0xfu << 5)));
+        spin_us (5000u);
+      }
+      __asm__ volatile ("dsb sy" ::: "memory");
+      rc = dwc3_init (ctx, sizeof (ctx), &io, &ident, dma_buf, BALDUR_USB_IOVA, DWC3_DMA_BYTES);
+    }
     if (rc != 0) {
       if (rc == -1) return "dwc3-init-arg";
       if (rc == -2) return "dwc3-init-id";
-      if (rc == -3) return "dwc3-init-rst";
+      if (rc == -3) return "dwc3-init-hlt";
       if (rc == -4) return "dwc3-init-ep";
+      if (rc == -5) return "dwc3-init-rst";
       return "dwc3-init";
     }
   }
-  /* Qualcomm VBUS/session-valid override, other fields preserved. */
+  /* Ensure software VBUS/session-valid remains asserted after reset. */
   wr (qs, 0x10, rd (qs, 0x10) | (1u << 20) | (1u << 28));
-  wr (qs, 0x30, rd (qs, 0x30) | (1u << 24));
   if (dwc3_start (dev ())) {
     return "dwc3-start";
   }
@@ -734,6 +751,186 @@ baldur_usb_cdc_init (void)
   ring_puts ("BALDUR_USB: SM8850P DWC3 CDC-ACM 1209:323f active (polled)\r\n");
 }
 
+/* ---- interactive USB CDC command console (edl/reboot/fastboot/diag/host) - */
+
+static char cmd_buf[64];
+static unsigned cmd_len;
+static uint32_t cmd_rx_gen;
+
+static void __attribute__((noreturn))
+psci_reset2 (uint64_t reset_type, uint64_t cookie)
+{
+  (void)ml_set_interrupts_enabled (FALSE);
+  {
+    register uint64_t x0 __asm__ ("x0") = 0xc4000012ULL;  /* PSCI_SYSTEM_RESET2 (SMC64) */
+    register uint64_t x1 __asm__ ("x1") = reset_type;
+    register uint64_t x2 __asm__ ("x2") = cookie;
+    register uint64_t x3 __asm__ ("x3") = 0ULL;
+    __asm__ volatile ("dsb sy\n\tsmc #0"
+                      : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
+                      :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                         "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+  }
+  {
+    register uint64_t x0 __asm__ ("x0") = 0x84000012ULL;  /* PSCI_SYSTEM_RESET2 (SMC32) */
+    register uint64_t x1 __asm__ ("x1") = reset_type;
+    register uint64_t x2 __asm__ ("x2") = cookie;
+    register uint64_t x3 __asm__ ("x3") = 0ULL;
+    __asm__ volatile ("dsb sy\n\tsmc #0"
+                      : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
+                      :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                         "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+  }
+  {
+    register uint64_t x0 __asm__ ("x0") = 0x84000009ULL;  /* PSCI_SYSTEM_RESET fallback */
+    register uint64_t x1 __asm__ ("x1") = 0ULL;
+    register uint64_t x2 __asm__ ("x2") = 0ULL;
+    register uint64_t x3 __asm__ ("x3") = 0ULL;
+    __asm__ volatile ("dsb sy\n\tsmc #0"
+                      : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
+                      :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                         "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+  }
+  for (;;) {
+    __asm__ volatile ("wfe" ::: "memory");
+  }
+}
+
+static void __attribute__((noreturn))
+psci_reset_cold (void)
+{
+  (void)ml_set_interrupts_enabled (FALSE);
+  {
+    register uint64_t x0 __asm__ ("x0") = 0x84000009ULL;  /* PSCI_SYSTEM_RESET */
+    register uint64_t x1 __asm__ ("x1") = 0ULL;
+    register uint64_t x2 __asm__ ("x2") = 0ULL;
+    register uint64_t x3 __asm__ ("x3") = 0ULL;
+    __asm__ volatile ("dsb sy\n\tsmc #0"
+                      : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
+                      :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                         "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+  }
+  for (;;) {
+    __asm__ volatile ("wfe" ::: "memory");
+  }
+}
+
+static int
+cmd_eq (const char *a, const char *b)
+{
+  while (*a && *b) {
+    char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+    char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+    if (ca != cb) {
+      return 0;
+    }
+    a++;
+    b++;
+  }
+  return *a == 0 && *b == 0;
+}
+
+/* Caller holds dev_lock. */
+static void
+handle_cmd_line (const char *line)
+{
+  while (*line == ' ' || *line == '\t') {
+    line++;
+  }
+  if (*line == 0) {
+    return;
+  }
+  if (cmd_eq (line, "ping")) {
+    ring_puts ("BALDUR_USB: pong\r\n");
+    return;
+  }
+  if (cmd_eq (line, "help")) {
+    ring_puts ("BALDUR_USB: commands: ping diag edl fastboot reboot host\r\n");
+    return;
+  }
+  if (cmd_eq (line, "diag")) {
+    struct dwc3_snapshot s;
+    dwc3_snapshot (dev (), &s);
+    diag_log ();
+    ring_puts ("BALDUR_USB: snap dctl=");
+    ring_hex (s.dctl);
+    ring_puts (" dsts=");
+    ring_hex (s.dsts);
+    ring_puts (" gctl=");
+    ring_hex (s.gctl);
+    ring_puts (" cfg=");
+    ring_hex (s.configured);
+    ring_puts (" dtr=");
+    ring_hex (s.dtr);
+    ring_puts (" ev=");
+    ring_hex (s.events);
+    ring_puts ("\r\n");
+    return;
+  }
+  if (cmd_eq (line, "host")) {
+    ring_puts ("BALDUR_USB: handing off DWC3 to BaldurUsbHost\r\n");
+    drain (250000u);
+    __atomic_store_n (&host_requested, 1u, __ATOMIC_RELEASE);
+    return;
+  }
+  if (cmd_eq (line, "edl")) {
+    ring_puts ("BALDUR_USB: entering 9008 EDL (PSCI_SYSTEM_RESET2 0x80000000 0x1)\r\n");
+    drain (500000u);
+    spin_us (50000u);
+    /* SM8850P (kaanapali) psci reboot-mode: mode-edl = <0x80000000 0x1>. */
+    psci_reset2 (0x80000000ULL, 0x1ULL);
+  }
+  if (cmd_eq (line, "fastboot") || cmd_eq (line, "bootloader")) {
+    ring_puts ("BALDUR_USB: entering bootloader (PSCI_SYSTEM_RESET2 0x80010001 0x2)\r\n");
+    drain (500000u);
+    spin_us (50000u);
+    /* SM8850P (kaanapali) psci reboot-mode: mode-bootloader = <0x80010001 0x2>. */
+    psci_reset2 (0x80010001ULL, 0x2ULL);
+  }
+  if (cmd_eq (line, "reboot")) {
+    ring_puts ("BALDUR_USB: cold reboot (PSCI_SYSTEM_RESET)\r\n");
+    drain (500000u);
+    spin_us (50000u);
+    psci_reset_cold ();
+  }
+  ring_puts ("BALDUR_USB: unknown command (try: help ping diag edl fastboot reboot host)\r\n");
+}
+
+/* Caller holds dev_lock; runs only from poll_worker thread context. */
+static void
+service_rx_commands (void)
+{
+  uint8_t rx[64];
+  uint32_t gen;
+  size_t n, i;
+
+  if (!active || !dwc3_ready (dev ())) {
+    return;
+  }
+  gen = dwc3_rx_generation (dev ());
+  if (gen != cmd_rx_gen) {
+    cmd_rx_gen = gen;
+    cmd_len = 0u;
+  }
+  n = dwc3_read (dev (), rx, sizeof (rx));
+  for (i = 0u; i < n; i++) {
+    uint8_t c = rx[i];
+    if (c == '\r' || c == '\n') {
+      if (cmd_len > 0u) {
+        cmd_buf[cmd_len] = 0;
+        cmd_len = 0u;
+        handle_cmd_line (cmd_buf);
+      }
+    } else if (c >= 0x20u && c < 0x7fu) {
+      if (cmd_len + 1u < sizeof (cmd_buf)) {
+        cmd_buf[cmd_len++] = (char)c;
+      } else {
+        cmd_len = 0u;
+      }
+    }
+  }
+}
+
 static void __attribute__((noreturn))
 poll_worker (void *arg, wait_result_t wr_)
 {
@@ -748,6 +945,7 @@ poll_worker (void *arg, wait_result_t wr_)
       if (trylock (&dev_lock)) {
         if (__atomic_load_n (&active, __ATOMIC_ACQUIRE)) {
           pump (64);
+          service_rx_commands ();
         }
         unlock (&dev_lock);
       }
@@ -824,6 +1022,61 @@ const char *
 baldur_usb_cdc_error (void)
 {
   return hw_err;
+}
+
+void
+baldur_usb_cdc_diag (unsigned int *out_ev, unsigned int *out_a, unsigned int *out_b)
+{
+  if (out_ev) *out_ev = trace_ev;
+  if (out_a) *out_a = trace_a;
+  if (out_b) *out_b = trace_b;
+}
+
+int
+baldur_usb_cdc_pc_connected (void)
+{
+  uint32_t dctl, dsts, lnkst, soffn, dsts2, lnkst2, soffn2;
+
+  if (!__atomic_load_n (&active, __ATOMIC_ACQUIRE) || regs == 0) {
+    soffn_init = 0u;
+    return 0;
+  }
+  if (dwc3_ready (dev ())) {
+    return 1;
+  }
+  dctl = rd (regs, 0xc704);
+  dsts = rd (regs, 0xc70c);
+  /* Require RUN_STOP=1, DEVCTRLHLT=0, and USBLNKST==0 (U0/On). */
+  if (!(dctl & (1u << 31)) || (dsts & (1u << 22))) {
+    soffn_init = 0u;
+    return 0;
+  }
+  lnkst = (dsts >> 18) & 0xfu;
+  if (lnkst != 0u) {
+    soffn_init = 0u;
+    return 0;
+  }
+  soffn = (dsts >> 3) & 0x3fffu;
+  if (soffn_init && soffn != last_soffn) {
+    last_soffn = soffn;
+    return 1;
+  }
+  last_soffn = soffn;
+  soffn_init = 1u;
+  if (freq != 0) {
+    spin_us (1500u);
+  }
+  dsts2 = rd (regs, 0xc70c);
+  lnkst2 = (dsts2 >> 18) & 0xfu;
+  soffn2 = (dsts2 >> 3) & 0x3fffu;
+  last_soffn = soffn2;
+  return (lnkst2 == 0u && soffn2 != soffn) ? 1 : 0;
+}
+
+int
+baldur_usb_cdc_host_requested (void)
+{
+  return __atomic_load_n (&host_requested, __ATOMIC_ACQUIRE) != 0u;
 }
 
 /* ---- M4.5 USB host takeover quiesce & SMMU bypass ------------------------ */

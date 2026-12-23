@@ -39,6 +39,9 @@ extern "C" void baldur_usbhost_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurUs
 extern "C" bool baldur_xhcihost_register(void);
 extern "C" void baldur_usb_cdc_quiesce(void) __attribute__((weak_import));
 extern "C" int baldur_usb_cdc_smmu_bypass(void) __attribute__((weak_import));
+extern "C" int baldur_usb_cdc_ready(void) __attribute__((weak_import));
+extern "C" int baldur_usb_cdc_pc_connected(void) __attribute__((weak_import));
+extern "C" int baldur_usb_cdc_host_requested(void) __attribute__((weak_import));
 
 namespace {
 
@@ -79,6 +82,7 @@ constexpr uint32_t kSmmuCbarBypass = 0x1f300u;
 constexpr uint32_t kSmmuFsrFaultMask = 0xc00001feu;
 
 uint32_t gUsbHostStarted = 0;
+uint32_t gUsbHostMode = 1u;
 bool gHidPersonalitiesAdded = false;
 
 IOMemoryMap *gDwcMap = nullptr;
@@ -489,16 +493,17 @@ bool switchDwc3ToHost(uint32_t *outMaxPorts, uintptr_t *outOpBase)
                rd32(gDwcVa + kDwcDsts));
     }
 
-    /* 2. Clear QSCRATCH device VBUS overrides and route UTMI clock as PIPE clock
-     * in QSCRATCH_GENERAL_CFG (0x08) before CSFTRST/HCRST so SM8850P DWC3 never
-     * stalls when the QMP USB3-DP combo PHY has no active PIPE clock. */
+    /* 2. Clear QSCRATCH device VBUS overrides, keep USB2 PHY awake and SS PHY
+     * suspended, and route UTMI clock as PIPE clock in QSCRATCH_GENERAL_CFG
+     * (0x08) before CSFTRST/HCRST so SM8850P DWC3 never stalls when the QMP
+     * USB3-DP combo PHY has no active PIPE clock. */
     wr32(gQsVa + 0x10u, rd32(gQsVa + 0x10u) & ~((1u << 20) | (1u << 28)));
     dsbSy();
     wr32(gQsVa + 0x30u, rd32(gQsVa + 0x30u) & ~(1u << 24));
     dsbSy();
     wr32(gDwcVa + kDwcGctl, rd32(gDwcVa + kDwcGctl) | (1u << 0));
     wr32(gDwcVa + kDwcGusb2PhyCfg, rd32(gDwcVa + kDwcGusb2PhyCfg) & ~((1u << 6) | (1u << 8)));
-    wr32(gDwcVa + kDwcGusb3PipeCtl, rd32(gDwcVa + kDwcGusb3PipeCtl) & ~(1u << 17));
+    wr32(gDwcVa + kDwcGusb3PipeCtl, rd32(gDwcVa + kDwcGusb3PipeCtl) | (1u << 17));
     dsbSy();
     wr32(gQsVa + 0x08u, rd32(gQsVa + 0x08u) | (1u << 8));
     dsbSy();
@@ -778,6 +783,33 @@ void usbHostWorker(void *, wait_result_t)
         IOSleep(delaySec * 1000u);
     }
 
+    /* Smart coexistence (baldur-usbhost=1): while a PC host is actively attached
+     * to BaldurUsbCdc (live logs + remote EDL/reboot console), hold off taking
+     * over DWC3 until the PC is unplugged (2 consecutive idle polls) or the
+     * user sends the 'host' command over CDC. baldur-usbhost=2 forces immediate
+     * takeover regardless of CDC state. */
+    if (gUsbHostMode == 1u && baldur_usb_cdc_ready && baldur_usb_cdc_ready() &&
+        baldur_usb_cdc_pc_connected) {
+        unsigned detachedStreak = 0u;
+        for (;;) {
+            if (baldur_usb_cdc_host_requested && baldur_usb_cdc_host_requested()) {
+                printf("BALDUR UsbHost: CDC 'host' command received, starting host takeover\n");
+                break;
+            }
+            if (baldur_usb_cdc_pc_connected()) {
+                gUsbHostStep = "cdc-held";
+                detachedStreak = 0u;
+            } else {
+                ++detachedStreak;
+                if (detachedStreak >= 2u) {
+                    printf("BALDUR UsbHost: no PC CDC host attached, switching DWC3 to xHCI Host\n");
+                    break;
+                }
+            }
+            IOSleep(1000u);
+        }
+    }
+
     gUsbHostStep = "wait-platform";
     IOService *platform = IOService::getPlatform();
     for (unsigned tries = 0; !platform && tries < 50u; ++tries) {
@@ -976,6 +1008,7 @@ extern "C" void native_baldur_usbhost_start(void)
     if (__atomic_exchange_n(&gUsbHostStarted, 1u, __ATOMIC_ACQ_REL)) {
         return;
     }
+    gUsbHostMode = on;
     thread_t thread = nullptr;
     if (kernel_thread_start(usbHostWorker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);

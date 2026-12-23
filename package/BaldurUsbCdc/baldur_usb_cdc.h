@@ -32,6 +32,13 @@ void baldur_usb_cdc_thread_start (void);
 
 int baldur_usb_cdc_ready (void);
 const char *baldur_usb_cdc_error (void);
+void baldur_usb_cdc_diag (unsigned int *out_ev, unsigned int *out_a, unsigned int *out_b);
+
+/* Nonzero while CDC is active and a PC host is attached (DTR/configured or active SOF). */
+int baldur_usb_cdc_pc_connected (void);
+
+/* Nonzero when the user sent the 'host' command over USB CDC to hand off to BaldurUsbHost. */
+int baldur_usb_cdc_host_requested (void);
 
 /* Stop DWC3 device activity and pause CDC poll_worker cleanly before host takeover. */
 void baldur_usb_cdc_quiesce (void);

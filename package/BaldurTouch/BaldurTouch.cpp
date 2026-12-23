@@ -17,6 +17,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -36,6 +37,31 @@ constexpr uint64_t kSe0BasePa = 0x01a80000ull;
 constexpr uint64_t kSe0Bytes = 0x4000ull;
 constexpr uint64_t kQup4BasePa = 0x01ac0000ull;
 constexpr uint64_t kQup4Bytes = 0x2000ull;
+// QUP4 GPI DMA (qcom,gpi-dma@1a00000, ee-offset 0x10000, GPII 1 = first HLOS channel):
+// per-GPII PA = 0x01a00000 - 0x10000 + 0x20000 + 0x4000 * 1 = 0x01a14000.
+constexpr uint32_t kGpiGpii = 1u;
+constexpr uint64_t kGpiBasePa = 0x01a00000ull - 0x10000ull + 0x20000ull + 0x4000ull * kGpiGpii;
+constexpr uint64_t kGpiBytes = 0x4000ull;
+constexpr uint64_t kAppsSmmuPa = 0x15000000ull;
+constexpr uint64_t kAppsSmmuBytes = 0x1000ull;
+constexpr uint32_t kGpiDmaBytes = 0x6000u;
+constexpr uint32_t kGpiEvOff = 0x0000u;
+constexpr uint32_t kGpiTxRingOff = 0x1000u;
+constexpr uint32_t kGpiRxRingOff = 0x1400u;
+constexpr uint32_t kGpiTxbOff = 0x2000u;
+constexpr uint32_t kGpiRxbOff = 0x4000u;
+constexpr uint32_t kGpiBufMax = 0x2000u;
+constexpr uint32_t kGpiRingLen = 64u;
+constexpr uint32_t kGpiEvRingLen = 256u;
+constexpr uint32_t kGpiCh0 = 0x0000u;
+constexpr uint32_t kGpiCh1 = 0x0080u;
+constexpr uint32_t kGpiEv = 0x1000u;
+constexpr uint32_t kGpiChDb0 = 0x2000u;
+constexpr uint32_t kGpiChDb1 = 0x2008u;
+constexpr uint32_t kGpiEvDb = 0x2100u;
+constexpr uint32_t kGpiGpiiOff = 0x3000u;
+constexpr uint32_t kSeDmaTxClr = 0x0c44u;
+constexpr uint32_t kSeDmaRxClr = 0x0d44u;
 // SM8850P TLMM pin register window starts at 0x0f100000 (0x0f000000 + 0x100000 tile offset;
 // verified in sm8850_hw.h, xbl_cfg_3_1116c.dts pinctrl@f100000, and BaldurButtonsDxe).
 constexpr uint64_t kTlmmBasePa = 0x0f100000ull;
@@ -103,9 +129,18 @@ volatile uint32_t gTouchTrim = 0u;
 volatile uint64_t gTouchPackets = 0u;
 volatile uint64_t gTouchReports = 0u;
 
-MmioMap gGcc, gSe0, gQup4;
+MmioMap gGcc, gSe0, gQup4, gGpi, gSmmu;
 MmioMap gPinMap[5];  // MISO, MOSI, CLK, CS, IRQ
 struct baldur_geni_spi gSpi = {};
+bool gUseGpiDma = false;
+bool gGpiDead = false;
+IOBufferMemoryDescriptor *gGpiDmaDesc = nullptr;
+uintptr_t gGpiDmaVa = 0;
+uint64_t gGpiDmaPa = 0;
+uint32_t gGpiWp[2] = {0, 0};
+uint32_t gGpiEvRp = 0;
+uint32_t gGpiDfsLevel = 0;
+uint32_t gGpiClkDiv = 2u;
 uint8_t *gFwBuf = nullptr;
 uint8_t gTxSmall[kNvtPointDataLen + 4u];
 uint8_t gRxSmall[kNvtPointDataLen + 4u];
@@ -126,6 +161,422 @@ inline void wr32(uintptr_t addr, uint32_t v)
 inline void dsb()
 {
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void gpiCacheClean(uintptr_t va, size_t len)
+{
+    uintptr_t p = va & ~uintptr_t(63u);
+    const uintptr_t end = va + len;
+    for (; p < end; p += 64u) {
+        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+    }
+    dsb();
+}
+
+void gpiCacheFlush(uintptr_t va, size_t len)
+{
+    uintptr_t p = va & ~uintptr_t(63u);
+    const uintptr_t end = va + len;
+    for (; p < end; p += 64u) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    dsb();
+}
+
+inline uint32_t gpiState(uint32_t ctxOff)
+{
+    return (rd32(gGpi.va + ctxOff) >> 20) & 0xfu;
+}
+
+bool gpiCmd(uint32_t regOff, uint32_t cmdVal, uint32_t ctxOff, uint32_t wantState)
+{
+    wr32(gGpi.va + kGpiGpiiOff + regOff, cmdVal);
+    dsb();
+    for (unsigned i = 0; i < 50000u; ++i) {
+        const uint32_t st = gpiState(ctxOff);
+        if (st == wantState) {
+            wr32(gGpi.va + kGpiGpiiOff + 0xa0u, rd32(gGpi.va + kGpiGpiiOff + 0x90u));
+            wr32(gGpi.va + kGpiGpiiOff + 0xa4u, rd32(gGpi.va + kGpiGpiiOff + 0x94u));
+            dsb();
+            return true;
+        }
+        if (st == 0xfu) {
+            break;
+        }
+        delayUs(1u);
+    }
+    gTouchErr = (gpiState(ctxOff) << 24) | (rd32(gGpi.va + kGpiGpiiOff + 0x200u) & 0x00ffffffu);
+    IOLog("BALDUR Touch: GPI cmd %#x -> state %u (want %u) errlog=%#x\n",
+          cmdVal, gpiState(ctxOff), wantState, rd32(gGpi.va + kGpiGpiiOff + 0x200u));
+    return false;
+}
+
+// Install APPS SMMU stream matches for QUP4 GPI (SID 0x536) and QUP4 (SID 0x523)
+// pointing at the same bypass context bank UFS (SID 0x60) already uses.
+bool gpiSmmuSetup()
+{
+    static const uint16_t kSids[2] = {0x536u, 0x523u};
+    const uint32_t cr0 = rd32(gSmmu.va + 0x00u);
+    const uint32_t id0 = rd32(gSmmu.va + 0x20u);
+    const uint32_t nsmr = id0 & 0xffu;
+    const bool exids = ((cr0 >> 3) & 1u) != 0u;
+    const uint32_t sidMask = exids ? 0xffffu : 0x7fffu;
+
+    uint32_t ufsS2cr = 0;
+    bool foundUfs = false;
+    for (uint32_t i = 0; i < nsmr; ++i) {
+        const uint32_t smr = rd32(gSmmu.va + 0x800u + 4u * i);
+        const uint32_t s2cr = rd32(gSmmu.va + 0xc00u + 4u * i);
+        const bool valid = exids ? (((s2cr >> 10) & 1u) != 0u) : ((smr & 0x80000000u) != 0u);
+        if (!valid) {
+            continue;
+        }
+        const uint32_t mask = (smr >> 16) & sidMask;
+        if (((0x60u ^ smr) & ~mask & sidMask) == 0u) {
+            ufsS2cr = s2cr;
+            foundUfs = true;
+            break;
+        }
+    }
+    if (!foundUfs || ((ufsS2cr >> 16) & 3u) != 0u) {
+        gTouchStep = "gpi-smmu-noufs";
+        gTouchErr = ufsS2cr;
+        IOLog("BALDUR Touch: no UFS SMMU stream match to copy (found=%u s2cr=%#x)\n",
+              foundUfs ? 1u : 0u, ufsS2cr);
+        return false;
+    }
+
+    for (unsigned j = 0; j < 2u; ++j) {
+        uint32_t freeIdx = 0xffffffffu;
+        bool matched = false;
+        for (uint32_t i = 0; i < nsmr; ++i) {
+            const uint32_t smr = rd32(gSmmu.va + 0x800u + 4u * i);
+            const uint32_t s2cr = rd32(gSmmu.va + 0xc00u + 4u * i);
+            const bool valid = exids ? (((s2cr >> 10) & 1u) != 0u) : ((smr & 0x80000000u) != 0u);
+            if (!valid) {
+                if (freeIdx == 0xffffffffu) {
+                    freeIdx = i;
+                }
+                continue;
+            }
+            const uint32_t mask = (smr >> 16) & sidMask;
+            if (((kSids[j] ^ smr) & ~mask & sidMask) == 0u) {
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
+            continue;
+        }
+        if (freeIdx == 0xffffffffu) {
+            gTouchStep = "gpi-smmu-full";
+            gTouchErr = kSids[j];
+            return false;
+        }
+        if (exids) {
+            wr32(gSmmu.va + 0x800u + 4u * freeIdx, kSids[j]);
+            dsb();
+            wr32(gSmmu.va + 0xc00u + 4u * freeIdx, ufsS2cr | (1u << 10));
+        } else {
+            wr32(gSmmu.va + 0xc00u + 4u * freeIdx, ufsS2cr);
+            dsb();
+            wr32(gSmmu.va + 0x800u + 4u * freeIdx, 0x80000000u | kSids[j]);
+        }
+        dsb();
+        IOLog("BALDUR Touch: SMMU SMR %u = sid %#x -> S2CR %#x\n",
+              freeIdx, kSids[j], rd32(gSmmu.va + 0xc00u + 4u * freeIdx));
+    }
+    return true;
+}
+
+bool gpiInitRings()
+{
+    const uint32_t lo = uint32_t(gGpiDmaPa);
+    const uint32_t hi = uint32_t(gGpiDmaPa >> 32);
+
+    for (unsigned k = 0; k < 2u; ++k) {
+        const uint32_t ch = k ? kGpiCh1 : kGpiCh0;
+        if (gpiState(ch) == 2u) {
+            (void)gpiCmd(0x08u, (2u << 24) | k, ch, 3u);
+        }
+        if (gpiState(ch) != 0u) {
+            (void)gpiCmd(0x08u, (9u << 24) | k, ch, 1u);
+            wr32(gGpi.va + kGpiGpiiOff + 0x08u, (10u << 24) | k);
+            dsb();
+            delayUs(1000u);
+        }
+    }
+    if (gpiState(kGpiEv) != 0u) {
+        (void)gpiCmd(0x10u, 9u << 24, kGpiEv, 1u);
+        wr32(gGpi.va + kGpiGpiiOff + 0x10u, 10u << 24);
+        dsb();
+        delayUs(1000u);
+    }
+
+    bzero(reinterpret_cast<void *>(gGpiDmaVa), kGpiDmaBytes);
+    gpiCacheFlush(gGpiDmaVa, kGpiDmaBytes);
+
+    wr32(gGpi.va + kGpiGpiiOff + 0x88u, 0x4fu);
+    wr32(gGpi.va + kGpiGpiiOff + 0xb8u, 1u);
+    wr32(gGpi.va + kGpiGpiiOff + 0x98u, 3u);
+    wr32(gGpi.va + kGpiGpiiOff + 0x9cu, 1u);
+    wr32(gGpi.va + kGpiGpiiOff + 0x108u, 1u);
+    wr32(gGpi.va + kGpiGpiiOff + 0x120u, 0xfu);
+    wr32(gGpi.va + kGpiGpiiOff + 0x188u, 0u);
+    wr32(gGpi.va + kGpiGpiiOff + 0x18cu, 0u);
+    wr32(gGpi.va + kGpiGpiiOff + 0x400u, 0u);
+    wr32(gGpi.va + kGpiGpiiOff + 0x404u, 0u);
+    wr32(gGpi.va + kGpiGpiiOff + 0x180u, 1u);
+    wr32(gGpi.va + kGpiGpiiOff + 0x200u, 0u);
+    dsb();
+
+    if (!gpiCmd(0x10u, 0u, kGpiEv, 1u)) {
+        return false;
+    }
+    wr32(gGpi.va + kGpiEv + 0x00u, 0x10010002u);
+    wr32(gGpi.va + kGpiEv + 0x04u, kGpiEvRingLen * 16u);
+    wr32(gGpi.va + kGpiEv + 0x08u, lo + kGpiEvOff);
+    wr32(gGpi.va + kGpiEv + 0x0cu, hi);
+    wr32(gGpi.va + kGpiEvDb + 4u, hi);
+    for (uint32_t o = 0x20u; o <= 0x34u; o += 4u) {
+        wr32(gGpi.va + kGpiEv + o, 0u);
+    }
+    gGpiEvRp = 0u;
+    dsb();
+    wr32(gGpi.va + kGpiEvDb, lo + kGpiEvOff + kGpiEvRingLen * 16u - 16u);
+    dsb();
+
+    for (unsigned k = 0; k < 2u; ++k) {
+        const uint32_t ch = k ? kGpiCh1 : kGpiCh0;
+        const uint32_t chDb = k ? kGpiChDb1 : kGpiChDb0;
+        const uint32_t ringOff = k ? kGpiRxRingOff : kGpiTxRingOff;
+        if (!gpiCmd(0x08u, k, ch, 1u)) {
+            return false;
+        }
+        wr32(gGpi.va + ch + 0x00u, k ? 0x10000002u : 0x1000000au);
+        wr32(gGpi.va + ch + 0x04u, kGpiRingLen * 16u);
+        wr32(gGpi.va + ch + 0x08u, lo + ringOff);
+        wr32(gGpi.va + ch + 0x0cu, hi);
+        wr32(gGpi.va + chDb + 4u, hi);
+        // SCRATCH_0: pair channel, protocol 1 (SPI), SE 0.
+        wr32(gGpi.va + ch + 0x60u, k ? 0x00000010u : 0x00010010u);
+        wr32(gGpi.va + ch + 0x64u, 0u);
+        wr32(gGpi.va + ch + 0x68u, 0u);
+        wr32(gGpi.va + ch + 0x6cu, 0u);
+        wr32(gGpi.va + ch + 0x5cu, 1u);
+        dsb();
+        gGpiWp[k] = 0u;
+    }
+    for (unsigned k = 0; k < 2u; ++k) {
+        const uint32_t ch = k ? kGpiCh1 : kGpiCh0;
+        if (!gpiCmd(0x08u, (1u << 24) | k, ch, 2u)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void gpiPushTre(unsigned k, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3)
+{
+    const uint32_t ringOff = k ? kGpiRxRingOff : kGpiTxRingOff;
+    const uint32_t off = ringOff + 16u * gGpiWp[k];
+    volatile uint32_t *t = reinterpret_cast<volatile uint32_t *>(gGpiDmaVa + off);
+    t[0] = d0;
+    t[1] = d1;
+    t[2] = d2;
+    t[3] = d3;
+    gpiCacheClean(gGpiDmaVa + off, 16u);
+    gGpiWp[k] = (gGpiWp[k] + 1u) % kGpiRingLen;
+}
+
+void gpiRingDb(unsigned k)
+{
+    const uint32_t ringOff = k ? kGpiRxRingOff : kGpiTxRingOff;
+    const uint32_t chDb = k ? kGpiChDb1 : kGpiChDb0;
+    dsb();
+    wr32(gGpi.va + chDb, uint32_t(gGpiDmaPa) + ringOff + 16u * gGpiWp[k]);
+    dsb();
+}
+
+int gpiWaitDone(uint32_t wantMask)
+{
+    uint32_t seen = 0u;
+    const uint32_t evBaseLo = uint32_t(gGpiDmaPa) + kGpiEvOff;
+    for (unsigned us = 0; us < 150000u; ++us) {
+        const uint32_t hw = rd32(gGpi.va + kGpiEv + 0x10u);
+        bool bad = false;
+        while (hw != evBaseLo + 16u * gGpiEvRp) {
+            const uint32_t off = kGpiEvOff + 16u * gGpiEvRp;
+            gpiCacheFlush(gGpiDmaVa + off, 16u);
+            volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(gGpiDmaVa + off);
+            const uint32_t d2 = e[2];
+            const uint32_t d3 = e[3];
+            gGpiEvRp = (gGpiEvRp + 1u) % kGpiEvRingLen;
+            const uint32_t code = d2 >> 24;
+            const uint32_t type = (d3 >> 16) & 0xffu;
+            const uint32_t ch = d3 >> 24;
+            if (code == 16u || type == 0xffu || ch >= 2u) {
+                bad = true;
+                gTouchErr = (code << 24) | (type << 16) | (ch << 8) | (d2 & 0xffu);
+                IOLog("BALDUR Touch: GPI bad event d2=%#x d3=%#x\n", d2, d3);
+            } else if (type == 0x22u && code == 2u) {
+                seen |= (1u << ch);
+            }
+        }
+        wr32(gGpi.va + kGpiEvDb, evBaseLo + 16u * ((gGpiEvRp + kGpiEvRingLen - 1u) % kGpiEvRingLen));
+        wr32(gGpi.va + kGpiGpiiOff + 0xc0u, 1u);
+        dsb();
+        if (bad) {
+            return -5;
+        }
+        if ((seen & wantMask) == wantMask) {
+            return 0;
+        }
+        delayUs(1u);
+    }
+    gTouchErr = (seen << 24) | (rd32(gGpi.va + kGpiGpiiOff + 0x200u) & 0x00ffffffu);
+    return -110;
+}
+
+int gpiSpiTransfer(const uint8_t *tx, uint8_t *rx, size_t len)
+{
+    if (gGpiDead || !len || len > kGpiBufMax) {
+        return -22;
+    }
+    uint8_t *txb = reinterpret_cast<uint8_t *>(gGpiDmaVa + kGpiTxbOff);
+    uint8_t *rxb = reinterpret_cast<uint8_t *>(gGpiDmaVa + kGpiRxbOff);
+    if (tx) {
+        memcpy(txb, tx, len);
+    } else {
+        memset(txb, 0xff, len);
+    }
+    gpiCacheClean(gGpiDmaVa + kGpiTxbOff, len);
+    if (rx) {
+        gpiCacheFlush(gGpiDmaVa + kGpiRxbOff, len);
+    }
+    const uint32_t lo = uint32_t(gGpiDmaPa);
+    const uint32_t hi = uint32_t(gGpiDmaPa >> 32);
+    const uint32_t n = uint32_t(len);
+    const bool fullDuplex = (rx != nullptr);
+
+    if (fullDuplex) {
+        gpiPushTre(1u, lo + kGpiRxbOff, hi, n, 0x00100200u);
+    }
+    // CONFIG0: 8-bit words (8-4), TX/RX packing, SPI mode 0, DFS level + clock div.
+    gpiPushTre(0u, 0x03000004u, 0u, (gGpiDfsLevel << 16) | gGpiClkDiv, 0x00220001u);
+    // GO: full duplex (3, link_rx=1) or TX-only (1, link_rx=0), chain=1.
+    gpiPushTre(0u, fullDuplex ? 3u : 1u, 0u, fullDuplex ? n : 0u,
+               fullDuplex ? 0x00200801u : 0x00200001u);
+    gpiPushTre(0u, lo + kGpiTxbOff, hi, n, 0x00100200u);
+
+    if (fullDuplex) {
+        gpiRingDb(1u);
+    }
+    gpiRingDb(0u);
+
+    const int rc = gpiWaitDone(fullDuplex ? 3u : 1u);
+    if (rc) {
+        static unsigned gpiFails = 0u;
+        if (gpiFails++ < 8u) {
+            IOLog("BALDUR Touch: GPI SPI xfer failed rc=%d n=%u fd=%u ch0=%#x ch1=%#x err=%#x\n",
+                  rc, n, fullDuplex ? 1u : 0u, rd32(gGpi.va + kGpiCh0), rd32(gGpi.va + kGpiCh1),
+                  rd32(gGpi.va + kGpiGpiiOff + 0x200u));
+        }
+        if (!gpiInitRings()) {
+            gGpiDead = true;
+        }
+        return rc;
+    }
+    if (fullDuplex) {
+        gpiCacheFlush(gGpiDmaVa + kGpiRxbOff, len);
+        memcpy(rx, rxb, len);
+    }
+    return 0;
+}
+
+bool setupGpiDma(uint32_t dfsLevel, uint32_t seHz)
+{
+    // Configure SE0 for GENI_GPI_DMA mode (matches Linux geni_se_select_mode(GENI_GPI_DMA)).
+    wr32(gSe0.va + BALDUR_SE_GSI_EVENT_EN, 0u);
+    wr32(gSe0.va + BALDUR_SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
+    wr32(gSe0.va + BALDUR_SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
+    wr32(gSe0.va + kSeDmaTxClr, 0xffffffffu);
+    wr32(gSe0.va + kSeDmaRxClr, 0xffffffffu);
+    wr32(gSe0.va + BALDUR_GENI_CGC_CTRL, rd32(gSe0.va + BALDUR_GENI_CGC_CTRL) | 0x7fu);
+    wr32(gSe0.va + BALDUR_SE_DMA_GENERAL_CFG, rd32(gSe0.va + BALDUR_SE_DMA_GENERAL_CFG) | 0xfu);
+    wr32(gSe0.va + BALDUR_GENI_OUTPUT_CTRL, 0x7fu);
+    wr32(gSe0.va + BALDUR_GENI_FORCE_DEFAULT_REG, 1u);
+    wr32(gSe0.va + BALDUR_SE_IRQ_EN, 0u);
+    wr32(gSe0.va + BALDUR_SE_GENI_M_IRQ_EN,
+         rd32(gSe0.va + BALDUR_SE_GENI_M_IRQ_EN) & ~((1u << 0) | (1u << 26) | (1u << 27) | (1u << 30)));
+    wr32(gSe0.va + BALDUR_SE_GENI_S_IRQ_EN, rd32(gSe0.va + BALDUR_SE_GENI_S_IRQ_EN) & ~1u);
+    wr32(gSe0.va + BALDUR_SE_GENI_DMA_MODE_EN, 1u);
+    wr32(gSe0.va + BALDUR_SE_GSI_EVENT_EN, rd32(gSe0.va + BALDUR_SE_GSI_EVENT_EN) | 0xfu);
+    dsb();
+
+    if (!mapMmio(gSmmu, kAppsSmmuPa, kAppsSmmuBytes) ||
+        !mapMmio(gGpi, kGpiBasePa, kGpiBytes)) {
+        gTouchStep = "gpi-map-fail";
+        return false;
+    }
+    if (!gpiSmmuSetup()) {
+        return false;
+    }
+
+    gGpiDmaDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) |
+            static_cast<IOOptionBits>(kIOMemoryMapperNone) |
+            static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        static_cast<mach_vm_size_t>(kGpiDmaBytes),
+        ((1ull << 36) - 1ull) & ~4095ull);
+    if (!gGpiDmaDesc) {
+        gTouchStep = "gpi-dma-alloc";
+        return false;
+    }
+    if (gGpiDmaDesc->prepare() != kIOReturnSuccess) {
+        gTouchStep = "gpi-dma-prep";
+        return false;
+    }
+    IOByteCount segLen = 0, tailLen = 0;
+    const addr64_t firstPa = gGpiDmaDesc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    const addr64_t lastPa = gGpiDmaDesc->getPhysicalSegment(
+        static_cast<IOByteCount>(kGpiDmaBytes - 4096u), &tailLen, kIOMemoryMapperNone);
+    gGpiDmaPa = static_cast<uint64_t>(firstPa);
+    gGpiDmaVa = uintptr_t(gGpiDmaDesc->getBytesNoCopy());
+    if (!gGpiDmaPa || (gGpiDmaPa & 4095ull) || !gGpiDmaVa ||
+        lastPa != firstPa + kGpiDmaBytes - 4096u ||
+        gGpiDmaPa + kGpiDmaBytes > (1ull << 36)) {
+        gTouchStep = "gpi-dma-range";
+        gTouchErr = uint32_t(gGpiDmaPa >> 20);
+        IOLog("BALDUR Touch: GPI DMA bad range first=%#llx last=%#llx seg=%llu\n",
+              (unsigned long long)firstPa, (unsigned long long)lastPa, (unsigned long long)segLen);
+        return false;
+    }
+
+    gGpiDfsLevel = dfsLevel & 7u;
+    uint32_t div = (seHz + 9600000u - 1u) / 9600000u;
+    if (div < 1u) div = 1u;
+    if (div > 0xfffu) div = 0xfffu;
+    gGpiClkDiv = div;
+
+    if (!gpiInitRings()) {
+        gTouchStep = "gpi-ring-fail";
+        return false;
+    }
+    gUseGpiDma = true;
+    IOLog("BALDUR Touch: QUP4 SE0 GPI DMA active (GPII=%u dma=%#llx dfs=%u div=%u ~%u kHz)\n",
+          kGpiGpii, (unsigned long long)gGpiDmaPa, gGpiDfsLevel, gGpiClkDiv,
+          (seHz / gGpiClkDiv) / 1000u);
+    return true;
+}
+
+int touchSpiTransfer(const uint8_t *tx, uint8_t *rx, size_t len)
+{
+    if (gUseGpiDma) {
+        return gpiSpiTransfer(tx, rx, len);
+    }
+    return baldur_geni_spi_transfer(&gSpi, tx, rx, len, 0u);
 }
 
 uint64_t nowMs()
@@ -350,19 +801,27 @@ bool setupBus()
 
     uint32_t clkSel = 0u;
     const uint32_t seHz = configureSe0Clock(&clkSel);
-    rc = baldur_geni_spi_setup(&gSpi, 0u, 0u);
-    if (!rc) {
-        const uint32_t targetHz = seHz >= 9600000u ? 9600000u : seHz;
-        rc = baldur_geni_spi_set_clock(&gSpi, targetHz, seHz, clkSel);
-    }
-    if (rc) {
-        IOLog("BALDUR Touch: baldur_geni_spi_setup/clock failed rc=%d\n", rc);
-        return false;
+    if (gSpi.info.fifo_disabled) {
+        if (!setupGpiDma(clkSel, seHz)) {
+            return false;
+        }
+    } else {
+        rc = baldur_geni_spi_setup(&gSpi, 0u, 0u);
+        if (!rc) {
+            const uint32_t targetHz = seHz >= 9600000u ? 9600000u : seHz;
+            rc = baldur_geni_spi_set_clock(&gSpi, targetHz, seHz, clkSel);
+        }
+        if (rc) {
+            gTouchStep = "spi-clk-fail";
+            gTouchErr = uint32_t(rc);
+            IOLog("BALDUR Touch: baldur_geni_spi_setup/clock failed rc=%d\n", rc);
+            return false;
+        }
     }
 
-    IOLog("BALDUR Touch: QUP4 SE0 ready (fw=%#x qup=%#x fifo_dis=%u depth=%u seHz=%u speed=%u)\n",
+    IOLog("BALDUR Touch: QUP4 SE0 ready (fw=%#x qup=%#x fifo_dis=%u gpi=%u depth=%u seHz=%u)\n",
           gSpi.info.fw_revision, gSpi.info.qup_hw_version, gSpi.info.fifo_disabled,
-          gSpi.info.tx_fifo_depth, seHz, gSpi.cur_speed_hz);
+          gUseGpiDma ? 1u : 0u, gSpi.info.tx_fifo_depth, seHz);
     return true;
 }
 
@@ -383,7 +842,7 @@ int nvtSpiRead(uint8_t *buf, size_t len)
     bzero(gRxSmall, len + 1u);
     memcpy(gTxSmall, buf, len);
     gTxSmall[0] &= 0x7fu;
-    const int rc = baldur_geni_spi_transfer(&gSpi, gTxSmall, gRxSmall, len + 1u, 0u);
+    const int rc = touchSpiTransfer(gTxSmall, gRxSmall, len + 1u);
     if (rc) {
         return rc;
     }
@@ -398,7 +857,7 @@ int nvtSpiWrite(const uint8_t *buf, size_t len)
     }
     memcpy(gFwBuf, buf, len);
     gFwBuf[0] |= 0x80u;
-    return baldur_geni_spi_transfer(&gSpi, gFwBuf, nullptr, len, 0u);
+    return touchSpiTransfer(gFwBuf, nullptr, len);
 }
 
 int nvtSpiWriteChunk(uint8_t addr, const uint8_t *data, size_t len)
@@ -408,7 +867,7 @@ int nvtSpiWriteChunk(uint8_t addr, const uint8_t *data, size_t len)
     }
     gFwBuf[0] = uint8_t((addr & 0x7fu) | 0x80u);
     memcpy(gFwBuf + 1u, data, len);
-    return baldur_geni_spi_transfer(&gSpi, gFwBuf, nullptr, len + 1u, 0u);
+    return touchSpiTransfer(gFwBuf, nullptr, len + 1u);
 }
 
 int nvtSetPage(uint32_t addr)
@@ -613,28 +1072,43 @@ bool nvtUploadFirmware(const uint8_t *fwData, uint32_t fwLen)
     unsigned numParts = 0;
     bool cascade = false;
     if (!nvtParseFirmware(fwData, fwLen, parts, &numParts, &cascade)) {
+        gTouchStep = "fw-parse";
+        gTouchErr = fwLen;
         IOLog("BALDUR Touch: firmware header parse failed (len=%u)\n", fwLen);
         return false;
     }
 
-    if (nvtWriteAddr(kNvtEngRst, 0x5au)) {
-        IOLog("BALDUR Touch: ENG_RST failed\n");
+    int rc = nvtWriteAddr(kNvtEngRst, 0x5au);
+    if (rc) {
+        gTouchStep = "eng-rst";
+        gTouchErr = uint32_t(rc);
+        IOLog("BALDUR Touch: ENG_RST failed rc=%d\n", rc);
         return false;
     }
     IOSleep(12);
-    if (nvtBootloaderReset()) {
-        IOLog("BALDUR Touch: bootloader reset failed\n");
+    rc = nvtBootloaderReset();
+    if (rc) {
+        gTouchStep = "bl-rst";
+        gTouchErr = uint32_t(rc);
+        IOLog("BALDUR Touch: bootloader reset failed rc=%d\n", rc);
         return false;
     }
 
     uint8_t trim[7] = {uint8_t(kNvtChipVerTrim & 0x7fu), 0, 0, 0, 0, 0, 0};
-    if (nvtSetPage(kNvtChipVerTrim) || nvtSpiWrite(trim, sizeof(trim))) {
-        IOLog("BALDUR Touch: trim write failed\n");
+    rc = nvtSetPage(kNvtChipVerTrim);
+    if (!rc) rc = nvtSpiWrite(trim, sizeof(trim));
+    if (rc) {
+        gTouchStep = "trim-wr";
+        gTouchErr = uint32_t(rc);
+        IOLog("BALDUR Touch: trim write failed rc=%d\n", rc);
         return false;
     }
     trim[0] = uint8_t(kNvtChipVerTrim & 0x7fu);
-    if (nvtSpiRead(trim, sizeof(trim))) {
-        IOLog("BALDUR Touch: trim read failed\n");
+    rc = nvtSpiRead(trim, sizeof(trim));
+    if (rc) {
+        gTouchStep = "trim-rd";
+        gTouchErr = uint32_t(rc);
+        IOLog("BALDUR Touch: trim read failed rc=%d\n", rc);
         return false;
     }
     IOLog("BALDUR Touch: trim ID %02x %02x %02x %02x %02x %02x\n",
@@ -681,9 +1155,12 @@ bool nvtUploadFirmware(const uint8_t *fwData, uint32_t fwLen)
         uint32_t sramAddr = parts[i].sramAddr;
         while (rem) {
             const size_t chunk = rem > kNvtFwChunkLen ? kNvtFwChunkLen : rem;
-            if (nvtSetPage(sramAddr) ||
-                nvtSpiWriteChunk(uint8_t(sramAddr & 0x7fu), fwData + binAddr, chunk)) {
-                IOLog("BALDUR Touch: partition %u write failed at sram=%#x\n", i, sramAddr);
+            rc = nvtSetPage(sramAddr);
+            if (!rc) rc = nvtSpiWriteChunk(uint8_t(sramAddr & 0x7fu), fwData + binAddr, chunk);
+            if (rc) {
+                gTouchStep = "fw-wr";
+                gTouchErr = (i << 24) | (uint32_t(rc) & 0xffu);
+                IOLog("BALDUR Touch: partition %u write failed at sram=%#x rc=%d\n", i, sramAddr, rc);
                 return false;
             }
             sramAddr += uint32_t(chunk);

@@ -14,7 +14,7 @@
 #define BUFFER_OFFSET 8192u
 #define EP_BUFFER_BYTES 4096u
 #define TX_BYTES DWC3_TX_BYTES
-#define COMMAND_POLLS 10000u
+#define COMMAND_POLLS 50000u
 #define CONFIG_ACTION_MODIFY (2u << 30)
 
 enum control_state {
@@ -575,10 +575,10 @@ int dwc3_init(void *context, size_t context_bytes,
         return -2;
     interrupts = (rd(d, DWC3_GHWPARAMS1) >> 15) & 63u;
     if (!interrupts || interrupts > 32) return -2;
-    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
+    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~(DWC3_DCTL_RUN_STOP | (0xfu << 5)));
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
-    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) | DWC3_DCTL_CSFTRST);
-    if (wait_mask(d, DWC3_DCTL, DWC3_DCTL_CSFTRST, 0)) return -3;
+    wr(d, DWC3_DCTL, (rd(d, DWC3_DCTL) & ~(DWC3_DCTL_RUN_STOP | (0xfu << 5))) | DWC3_DCTL_CSFTRST);
+    if (wait_mask(d, DWC3_DCTL, DWC3_DCTL_CSFTRST, 0)) return -5;
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
     /* A previous USB owner may have left other interrupters and unacknowledged
      * event counts. Halt precedes replacing any event-DMA mapping. */
