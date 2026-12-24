@@ -1233,9 +1233,9 @@ baldur_usb_cdc_pc_connected (void)
     soffn_init = 0u;
     return 0;
   }
-  if (dwc3_ready (dev ())) {
-    return 1;
-  }
+  /* Always check live DSTS.USBLNKST==U0 and advancing SOFFN rather than trusting
+   * latched dwc3_ready(): QSCRATCH software VBUS override keeps configured/dtr
+   * latched even after the PC cable is unplugged. */
   dctl = rd (regs, 0xc704);
   dsts = rd (regs, 0xc70c);
   /* Require RUN_STOP=1, DEVCTRLHLT=0, and USBLNKST==0 (U0/On). */

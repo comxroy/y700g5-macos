@@ -2001,7 +2001,7 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
 static vm_offset_t gpu_pool_va;
 static uint64_t gpu_pool_pa, gpu_pool_bytes;
 static bool gpu_pool_carved;
-#define GPU_POOL_EXTENTS  4096u
+#define GPU_POOL_EXTENTS  8192u
 static uint64_t gpu_ext_off[GPU_POOL_EXTENTS], gpu_ext_len[GPU_POOL_EXTENTS];
 static unsigned gpu_next;
 

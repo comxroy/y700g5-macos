@@ -81,10 +81,20 @@ constexpr uint8_t kRepForce19p2 = 0x40u;
 constexpr uint64_t kAppsSmmuPhys = 0x15000000ull;
 constexpr uint32_t kAppsSmmuBytes = 0x200000u;
 constexpr uint32_t kUsbSmmuSid = 0x40u;
-/* TB323FU DDR window [0x8c0000000, 0xc00000000): 13 GiB at 1 GiB L1 indices 35..47 */
+/* TB323FU RAM windows mapped 1:1 in APPS SMMU Stage-1 WB-IS:
+ *  - Low DDR <4 GiB: [0x80000000, 0xc0000000) via L1[2] (1 GiB block)
+ *                    [0xc0000000, 0xfc000000) via L1[3] -> L2[0..479] (2 MiB blocks,
+ *                    stopping before the 0xfc800000 GOP framebuffer)
+ *  - High DDR:       [0x8c0000000, 0xc00000000) via L1[35..47] (13 GiB, 1 GiB blocks) */
+constexpr uint32_t kLowDramL1Idx = 2u;
+constexpr uint32_t kLow3gL1Idx = 3u;
+constexpr uint32_t kLow3gL2Blocks = 480u; /* 480 * 2 MiB = 960 MiB: [0xc0000000, 0xfc000000) */
 constexpr uint32_t kDramL1Start = 35u;
 constexpr uint32_t kDramL1End = 48u;
+constexpr uint32_t kSmmuPtBytes = 8192u;  /* page 0 = L1, page 1 = L2 for L1[3] */
 constexpr uint64_t kSmmuL1BlockWbIs = 0x0060000000000741ull; /* UXN|PXN|AF|SH_INNER|AP_RW|Attr0|Block */
+constexpr uint64_t kSmmuL1TableDesc = 0x3ull;
+constexpr uint32_t kSmmuQcomDummyVal = 0xffffffffu;
 
 /* DWC3 global & device register offsets */
 constexpr uint32_t kDwcGctl = 0xc110u;
@@ -117,10 +127,12 @@ bool gHidPersonalitiesAdded = false;
 IOMemoryMap *gDwcMap = nullptr;
 IOMemoryMap *gQsMap = nullptr;
 IOMemoryMap *gTlmmMap = nullptr;
+IOMemoryMap *gSmmuCbMap = nullptr;
 IOBufferMemoryDescriptor *gSmmuL1Desc = nullptr;
 uintptr_t gDwcVa = 0;
 uintptr_t gQsVa = 0;
 uintptr_t gTlmmVa = 0;
+uintptr_t gSmmuCbVa = 0;
 
 uint32_t gPortMode = 2u;   /* 0 = short-edge, 1 = long-edge, 2 = auto */
 uint32_t gActivePort = 0u;
@@ -526,10 +538,11 @@ void configureEusb2RepeaterHost(void)
 }
 
 /* Install a cache-coherent Write-Back Inner-Shareable 1:1 Stage-1 identity map
- * for APPS SMMU SID 0x40 covering TB323FU RAM [0x8c0000000, 0xc00000000) (13 GiB)
- * using 13 1-GiB L1 block descriptors in one 4 KiB table.  AppleUSBXHCI allocates
- * DCBAA / Command Ring / Event Ring / Transfer TRBs in normal cacheable memory
- * and requires hardware-coherent DMA. */
+ * for APPS SMMU SID 0x40 covering BOTH low <4 GiB RAM [0x80000000, 0xfc000000)
+ * (adopted by XNU for 32-bit DMA buffers like IOUSBHostDevice GET_DESCRIPTOR)
+ * and high DDR [0x8c0000000, 0xc00000000) (13 GiB) using two 4 KiB pages
+ * (page 0 = L1, page 1 = L2 for [0xc0000000, 0xfc000000), leaving the
+ * 0xfc800000 GOP framebuffer unmapped). */
 bool setupAppsSmmuIdentity(void)
 {
     if (!gSmmuL1Desc) {
@@ -538,14 +551,14 @@ bool setupAppsSmmuIdentity(void)
             static_cast<IOOptionBits>(kIODirectionInOut) |
                 static_cast<IOOptionBits>(kIOMemoryMapperNone) |
                 static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-            static_cast<mach_vm_size_t>(4096u),
+            static_cast<mach_vm_size_t>(kSmmuPtBytes),
             ((1ull << 36) - 1ull) & ~4095ull);
         if (!gSmmuL1Desc) {
-            printf("BALDUR UsbHost: SMMU identity L1 table alloc failed\n");
+            printf("BALDUR UsbHost: SMMU identity PT alloc failed\n");
             return false;
         }
         if (gSmmuL1Desc->prepare() != kIOReturnSuccess) {
-            printf("BALDUR UsbHost: SMMU identity L1 table prepare failed\n");
+            printf("BALDUR UsbHost: SMMU identity PT prepare failed\n");
             OSSafeReleaseNULL(gSmmuL1Desc);
             return false;
         }
@@ -553,16 +566,23 @@ bool setupAppsSmmuIdentity(void)
     uint64_t *l1 = (uint64_t *)gSmmuL1Desc->getBytesNoCopy();
     IOByteCount segLen = 0;
     const uint64_t l1Pa = (uint64_t)gSmmuL1Desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
-    if (!l1 || !l1Pa || segLen < 4096u || (l1Pa & 0xfffu) != 0u) {
-        printf("BALDUR UsbHost: invalid SMMU L1 va=%p pa=%#llx len=%llu\n",
+    if (!l1 || !l1Pa || segLen < kSmmuPtBytes || (l1Pa & 0xfffu) != 0u) {
+        printf("BALDUR UsbHost: invalid SMMU PT va=%p pa=%#llx len=%llu\n",
                l1, (unsigned long long)l1Pa, (unsigned long long)segLen);
         return false;
     }
-    memset(l1, 0, 4096u);
+    uint64_t *l2_3g = l1 + 512u;
+    const uint64_t l2Pa = l1Pa + 4096ull;
+    memset(l1, 0, kSmmuPtBytes);
+    l1[kLowDramL1Idx] = ((uint64_t)kLowDramL1Idx << 30) | kSmmuL1BlockWbIs;
+    l1[kLow3gL1Idx] = l2Pa | kSmmuL1TableDesc;
+    for (uint32_t m = 0u; m < kLow3gL2Blocks; ++m) {
+        l2_3g[m] = (0xc0000000ull + ((uint64_t)m << 21)) | kSmmuL1BlockWbIs;
+    }
     for (uint32_t g = kDramL1Start; g < kDramL1End; ++g) {
         l1[g] = ((uint64_t)g << 30) | kSmmuL1BlockWbIs;
     }
-    cleanDcacheRange(l1, 4096u);
+    cleanDcacheRange(l1, kSmmuPtBytes);
 
     IOMemoryMap *smmuMap = nullptr;
     uintptr_t smmu = 0;
@@ -717,15 +737,15 @@ bool setupAppsSmmuIdentity(void)
     wr32(smmu + cb + 0x3cu, 0u);
     dsbSy();
 
-    wr32(smmu + cb + 0x618u, 0u);              /* TLBIALL */
-    wr32(smmu + cb + 0x7f0u, 0u);              /* TLBSYNC */
+    wr32(smmu + cb + 0x618u, kSmmuQcomDummyVal); /* TLBIALL (non-WZR for qsmmu) */
+    wr32(smmu + cb + 0x7f0u, kSmmuQcomDummyVal); /* TLBSYNC */
     for (unsigned i = 0; i < 1000u && (rd32(smmu + cb + 0x7f4u) & 1u) != 0u; ++i) {
         IODelay(1u);
     }
-    wr32(smmu + cb, 0x27u);                    /* SCTLR = M|TRE|AFE|CFRE */
+    wr32(smmu + cb, 0x1027u);                    /* SCTLR = ASIDPNE|CFRE|AFE|TRE|M */
     dsbSy();
-    wr32(smmu + cb + 0x618u, 0u);
-    wr32(smmu + cb + 0x7f0u, 0u);
+    wr32(smmu + cb + 0x618u, kSmmuQcomDummyVal);
+    wr32(smmu + cb + 0x7f0u, kSmmuQcomDummyVal);
     for (unsigned i = 0; i < 1000u && (rd32(smmu + cb + 0x7f4u) & 1u) != 0u; ++i) {
         IODelay(1u);
     }
@@ -740,9 +760,18 @@ bool setupAppsSmmuIdentity(void)
         wr32(smmu + kSmmuSmrBase + 4u * slot, 0x80000000u | kUsbSmmuSid);
     }
     dsbSy();
+    wr32(smmu + 0x68u, kSmmuQcomDummyVal);       /* TLBIALLNSNH */
+    wr32(smmu + 0x70u, kSmmuQcomDummyVal);       /* sTLBGSYNC */
+    for (unsigned i = 0; i < 1000u && (rd32(smmu + 0x74u) & 1u) != 0u; ++i) {
+        IODelay(1u);
+    }
 
-    printf("BALDUR UsbHost: SMMU SID 0x%x WB identity S1 slot=%u bank=%u asid=%u l1=%#llx sctlr=%#x tcr=%#x tcr2=%#x fsr=%#x\n",
-           kUsbSmmuSid, slot, bank, asid, (unsigned long long)l1Pa,
+    OSSafeReleaseNULL(gSmmuCbMap);
+    gSmmuCbVa = 0;
+    (void)mapMmioRange(kAppsSmmuPhys + cb, 0x1000u, &gSmmuCbMap, &gSmmuCbVa);
+
+    printf("BALDUR UsbHost: SMMU SID 0x%x WB identity S1 (low+high) slot=%u bank=%u asid=%u l1=%#llx l2=%#llx sctlr=%#x tcr=%#x tcr2=%#x fsr=%#x\n",
+           kUsbSmmuSid, slot, bank, asid, (unsigned long long)l1Pa, (unsigned long long)l2Pa,
            rd32(smmu + cb), rd32(smmu + cb + 0x30u), rd32(smmu + cb + 0x10u), rd32(smmu + cb + 0x58u));
     smmuMap->release();
     return true;
@@ -1088,11 +1117,30 @@ void runAutoPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
 {
     const uint32_t count = maxPorts < 16u ? maxPorts : 16u;
     bool everConnected = false;
+    bool loggedOnce = false;
     uint64_t lastConnectedMs = nowMs();
 
     printf("BALDUR UsbHost: auto port mux watch active (ports=%u, interval=4s)\n", count);
     for (;;) {
         IOSleep(4000u);
+        const uint32_t usbcmd = rd32(opBase + kXhciOpUsbCmd);
+        const uint32_t usbsts = rd32(opBase + kXhciOpUsbSts);
+        uint32_t smmuFsr = 0u;
+        if (gSmmuCbVa) {
+            smmuFsr = rd32(gSmmuCbVa + 0x58u);
+            if ((smmuFsr & kSmmuFsrFaultMask) != 0u) {
+                const uint64_t far = (uint64_t)rd32(gSmmuCbVa + 0x60u) |
+                                     ((uint64_t)rd32(gSmmuCbVa + 0x64u) << 32);
+                const uint32_t fsynr0 = rd32(gSmmuCbVa + 0x68u);
+                printf("BALDUR UsbHost: SMMU FAULT fsr=%08x far=%#llx fsynr0=%08x cmd=%08x sts=%08x irq(hw=%llu del=%llu poll=%u)\n",
+                       smmuFsr, (unsigned long long)far, fsynr0, usbcmd, usbsts,
+                       (unsigned long long)__atomic_load_n(&gIrq.hwEntries, __ATOMIC_RELAXED),
+                       (unsigned long long)__atomic_load_n(&gIrq.delivered, __ATOMIC_RELAXED),
+                       __atomic_load_n(&gIrq.polled, __ATOMIC_RELAXED));
+                wr32(gSmmuCbVa + 0x58u, smmuFsr);
+                dsbSy();
+            }
+        }
         bool anyConnected = false;
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t portsc = rd32(opBase + kXhciOpPortBase + kXhciOpPortStride * i);
@@ -1104,6 +1152,14 @@ void runAutoPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
                 gUsbHostPortsc0 = portsc;
                 break;
             }
+        }
+        if (!loggedOnce || (usbsts & ((1u << 12) | (1u << 2))) != 0u) {
+            loggedOnce = true;
+            printf("BALDUR UsbHost: watch cmd=%08x sts=%08x fsr=%08x portsc0=%08x irq(hw=%llu del=%llu poll=%u)\n",
+                   usbcmd, usbsts, smmuFsr, gUsbHostPortsc0,
+                   (unsigned long long)__atomic_load_n(&gIrq.hwEntries, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_load_n(&gIrq.delivered, __ATOMIC_RELAXED),
+                   __atomic_load_n(&gIrq.polled, __ATOMIC_RELAXED));
         }
         const uint64_t now = nowMs();
         if (anyConnected) {

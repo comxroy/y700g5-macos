@@ -452,8 +452,12 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			    (unsigned long long)(w.timeout_ns / 1000000ull), waits);
 		}
 	} else if (ret != kIOReturnSuccess) {
-		uc_log("[BALDUR-A840-UC] client %d method %u in %u out %u -> 0x%x\n", client_, m, in_len, out_len,
-		    (unsigned)ret);
+		static uint32_t err_logs;
+		const uint32_t n = ++err_logs;
+		if (n <= 32u || (n & 0xffu) == 0u) {
+			uc_log("[BALDUR-A840-UC] client %d method %u in %u out %u -> 0x%x (#%u)\n", client_, m,
+			    in_len, out_len, (unsigned)ret, n);
+		}
 	}
 	return ret;
 }
