@@ -112,6 +112,47 @@ def verify_lock() -> None:
         raise SystemExit(f"UniXNU HEAD {head} != pinned {wanted}")
 
 
+def _clang_supports_flag(flag: str) -> bool:
+    """Probe whether both PATH clang++ and xcrun clang++ accept a warning flag."""
+    for cmd in (["clang++"], ["xcrun", "clang++"]):
+        try:
+            r = subprocess.run(
+                cmd + ["-fsyntax-only", "-Werror", flag, "-x", "c++", "/dev/null"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if r.returncode != 0:
+                return False
+        except FileNotFoundError:
+            continue
+    return True
+
+
+def _apply_clang_warning_compat() -> None:
+    """Strip Clang-20-only -Wno-unnecessary-virtual-specifier on Xcode 26.3 / LLVM 19 runners."""
+    flag = "-Wno-unnecessary-virtual-specifier"
+    if _clang_supports_flag(flag):
+        return
+    print(f"ci_kernel: host clang rejects {flag}; patching ephemeral scripts -> -Wno-unknown-warning-option", flush=True)
+    dirs = [WORK_UX / "scripts"]
+    board = load_board()
+    for tree in WORK_UX.glob(f"out/{board['name']}/*/*/tree"):
+        if (tree / "scripts").is_dir():
+            dirs.append(tree / "scripts")
+    patched = 0
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.py")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            if flag in text:
+                p.write_text(text.replace(flag, "-Wno-unknown-warning-option"), encoding="utf-8")
+                patched += 1
+    print(f"ci_kernel: patched {patched} script(s) for compiler warning compatibility", flush=True)
+
+
 def sync_device_scripts() -> None:
     """Refresh this repository's scripts into every cached build tree."""
     board = load_board()
@@ -122,6 +163,7 @@ def sync_device_scripts() -> None:
         for src in (ROOT / "scripts").iterdir():
             if src.is_file():
                 shutil.copy2(src, dst / src.name)
+    _apply_clang_warning_compat()
 
 
 def configure() -> None:
