@@ -1186,18 +1186,42 @@ baldur_usb_cdc_panic (void)
   if (!active) {
     return;
   }
-  drain (3000000u);
-  (void)dwc3_queue (dev (), begin, sizeof (begin) - 1);
   drain (1000000u);
+  (void)dwc3_queue (dev (), begin, sizeof (begin) - 1);
+  drain (500000u);
+
+  /* Dump the tail of XNU's kernel msgbufp (which captures panic strings, registers,
+   * and backtraces even when disableConsoleOutput=TRUE or gPanicBase is absent). */
+  if (msgbufp != NULL && msgbufp->msg_size > 0 && msgbufp->msg_bufc != NULL) {
+    uint32_t sz = (uint32_t)msgbufp->msg_size;
+    uint32_t w = (uint32_t)msgbufp->msg_bufx % sz;
+    uint32_t want = sz < 16384u ? sz : 16384u;
+    uint32_t pos = (w + sz - want) % sz;
+    uint8_t prev = 0;
+    for (uint32_t k = 0; k < want; k++) {
+      uint8_t ch = (uint8_t)msgbufp->msg_bufc[(pos + k) % sz];
+      if (ch == 0) {
+        continue;
+      }
+      if (ch == '\n' && prev != '\r') {
+        ring_put ('\r');
+      }
+      ring_put (ch);
+      prev = ch;
+      if ((k & 511u) == 511u) {
+        pump (32);
+      }
+    }
+    drain (2500000u);
+  }
+
   (void)dwc3_queue (dev (), end, sizeof (end) - 1);
   drain (1000000u);
 
-  /* Give the host time to read the framed panic before the watchdog bites. */
+  /* Give the host time to read the framed panic before the watchdog bites.
+   * We already own dev_lock (or took it over from a halted CPU), so pump directly. */
   for (unsigned i = 0; i < 5000u; i++) {
-    if (trylock (&dev_lock)) {
-      pump (16);
-      unlock (&dev_lock);
-    }
+    pump (16);
     spin_us (1000u);
   }
 }

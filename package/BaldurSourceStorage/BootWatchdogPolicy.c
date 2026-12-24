@@ -25,6 +25,14 @@ static const char policy_head[] =
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>";
 static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
+static const char policy_spotlight[] =
+    "<key>com.apple.metadata.mds</key><true/>"
+    "<key>com.apple.metadata.mds.index</key><true/>"
+    "<key>com.apple.metadata.mds.scan</key><true/>"
+    "<key>com.apple.corespotlightd</key><true/>"
+    "<key>com.apple.spotlightknowledged</key><true/>"
+    "<key>com.apple.mediaanalysisd</key><true/>"
+    "<key>com.apple.photoanalysisd</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
 
 volatile int baldur_watchdog_policy_status = -1;
@@ -85,15 +93,17 @@ int
 native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 {
     unsigned enabled = 0;
+    unsigned no_spotlight = 0;
     char jobs[256] = { 0 };
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
+    PE_parse_boot_argn("disable-spotlight", &no_spotlight, sizeof(no_spotlight));
     PE_parse_boot_arg_str("disable-jobs", jobs, sizeof(jobs));
 
     /* Non-fatal P0-5 diagnostic: verify Preboot & Cryptexes/OS visibility before launchd. */
     probe_path(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS");
     probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
 
-    if (!enabled && !jobs[0]) {
+    if (!enabled && !no_spotlight && !jobs[0]) {
         baldur_watchdog_policy_status = 0;
         return 0;
     }
@@ -103,6 +113,9 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     strlcat(policy, policy_head, sizeof(policy));
     if (enabled) {
         strlcat(policy, policy_watchdogd, sizeof(policy));
+    }
+    if (no_spotlight) {
+        strlcat(policy, policy_spotlight, sizeof(policy));
     }
     int error = 0;
     for (const char *c = jobs; *c;) {
@@ -203,7 +216,8 @@ done:
         }
     }
     baldur_watchdog_policy_status = error;
-    printf("BALDUR boot-policy: disable-watchdogd=%u status=%d\n", enabled, error);
+    printf("BALDUR boot-policy: disable-watchdogd=%u disable-spotlight=%u status=%d\n",
+           enabled, no_spotlight, error);
     if (!error && enabled == 1u) {
         /* The plist only gates launchd's job import; pl45b showed the job still ran
          * (exec pid 84/239 watchdogd) and its brk #1 exit panicked the kernel. The

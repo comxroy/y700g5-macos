@@ -504,7 +504,7 @@ gpu_level3(void)
 #define GMU_ASID          1u
 #define GMU_SLOT          2u
 #define GMU_TABLE_PAGES   64u
-#define GPU_TABLE_PAGES   2048u        /* 8 MiB: level-9 tables + room for ~4 GiB of later 4K maps */
+#define GPU_TABLE_PAGES   4096u        /* 16 MiB: level-9 tables + room for ~8 GiB of later 4K maps */
 #define GPU_INPUT_BITS    36u
 
 struct gmu_buf {
@@ -2087,10 +2087,10 @@ baldur_a840_pool_reserve(void)
 		gpu_pool_ready(carve[1]);
 		return;
 	}
-	uint32_t pool_mb = 1024u;
+	uint32_t pool_mb = 1536u;
 	(void)PE_parse_boot_argn("baldur-a840-pool-mb", &pool_mb, sizeof(pool_mb));
 	if (pool_mb < 16u) pool_mb = 16u;
-	if (pool_mb > 1536u) pool_mb = 1536u;
+	if (pool_mb > 2560u) pool_mb = 2560u;
 	const uint64_t want_max = (uint64_t)pool_mb << 20;
 	const uint64_t want_min = MIN(want_max, GPU_POOL_MIN);
 	for (uint64_t want = want_max; want >= want_min; want /= 2) {
@@ -2356,7 +2356,7 @@ LCK_GRP_DECLARE(gpu_lck_grp, "baldur_a840");
 LCK_MTX_DECLARE(gpu_lock, &gpu_lck_grp);
 
 #define GPU_MAX_BOS       8192u
-#define GPU_MAX_CLIENTS   15u
+#define GPU_MAX_CLIENTS   30u
 #define GPU_MAX_IBS       160u
 struct gpu_bo {
 	bool used;
@@ -2397,7 +2397,7 @@ static struct {
 	uint32_t allocs, imports, maps, submits, frees, fence;
 } gpu_clients[GPU_MAX_CLIENTS];
 
-static const uint64_t gpu_window32[GPU_MAX_CLIENTS][2] = {
+static const uint64_t gpu_window32[4][2] = {
 	{ 0x20000000ull, 0x40000000ull }, { 0x60000000ull, 0xaaa9000ull },
 	{ 0x6aaa9000ull, 0xaaa9000ull }, { 0x75552000ull, 0xaaa9000ull },
 };
@@ -2406,11 +2406,12 @@ static void
 gpu_window_of(unsigned client, uint64_t *start, uint64_t *size)
 {
 	if (gpu_smmu.tcfg.input_bits >= 36) {
-		*start = (uint64_t)(client + 1) << 32;
-		*size = 1ull << 32;
+		/* 30 x 2 GiB windows in [0x1_0000_0000, 0x10_0000_0000), fitting 36-bit IOVA. */
+		*start = 0x100000000ull + (uint64_t)client * (2ull << 30);
+		*size = 2ull << 30;
 	} else {
-		*start = gpu_window32[client][0];
-		*size = gpu_window32[client][1];
+		*start = gpu_window32[client & 3u][0];
+		*size = gpu_window32[client & 3u][1];
 	}
 }
 
@@ -3778,7 +3779,8 @@ gpu_watch_thread(void *arg, wait_result_t result)
 {
 	(void)arg;
 	(void)result;
-	char last[GPU_MAX_CLIENTS][160] = { { 0 } };
+	static char last[GPU_MAX_CLIENTS][160];
+	memset(last, 0, sizeof(last));
 	uint32_t last_ring = ~0u, last_fsr = 0, dumped = ~0u, last_issued = 0;
 	printf("[BALDUR-A840] WATCH: thread started\n");
 	for (unsigned t = 0; ; t++) {
