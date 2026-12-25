@@ -9,8 +9,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/errno.h>
-extern "C" {
 #include <sys/sysctl.h>
+extern "C" {
 SYSCTL_DECL(_machdep);
 }
 
@@ -133,8 +133,9 @@ int sysctlKeyHandler SYSCTL_HANDLER_ARGS {
     } else if (val == 5 && &baldur_kbd_consumer != nullptr) {
         (void)baldur_kbd_consumer(0x04u);   // Mute
     } else if (val >= 0x10000 && &baldur_kbd_key != nullptr) {
-        const uint8_t usage = static_cast<uint8_t>(val & 0xffu);
-        const uint8_t mods = static_cast<uint8_t>((val >> 8) & 0xffu);
+        const uint32_t uval = static_cast<uint32_t>(val);
+        const uint8_t usage = static_cast<uint8_t>(uval & 0xffu);
+        const uint8_t mods = static_cast<uint8_t>((uval >> 8) & 0xffu);
         (void)baldur_kbd_key(usage, mods);
     } else {
         return EINVAL;
