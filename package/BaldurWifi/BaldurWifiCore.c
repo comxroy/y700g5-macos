@@ -53,6 +53,7 @@
 
 extern kern_return_t thread_terminate(thread_t);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+extern vnode_t rootvnode;
 
 static int wifi_boot_mode;
 static volatile int wifi_last_err;
@@ -317,6 +318,9 @@ pandora_firmware_pread(const char *name, uint64_t off, void *buf, size_t len, ui
 			}
 			return 0;
 		}
+	}
+	if (rootvnode == NULLVP) {
+		return ENOENT;
 	}
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
@@ -1898,6 +1902,10 @@ wifi_thread(void *unused, wait_result_t result)
 {
     (void)unused; (void)result;
     wifi_sleep(NULL, 6000000);
+    /* Wait until bsd_init finishes vfs_mountroot() so BSD networking, en0, and VFS are live. */
+    for (unsigned rw = 0; rw < 120u && rootvnode == NULLVP; rw++) {
+        wifi_sleep(NULL, 250000);
+    }
     int err = peach_net_init();
     if (!err) err = wifi_start();
     if (!err) {
