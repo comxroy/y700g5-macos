@@ -28,7 +28,7 @@ def main() -> None:
     device, tree, framework, _ = resolve_context()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     record = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
-    bsd_record = load_compile_record(tree, "bsd/DEVELOPMENT/kern_exec.o.json")
+    bsd_record = load_compile_record(tree, "bsd/DEVELOPMENT/bsd_init.o.json")
 
     aks_dir = framework / "drivers/AppleKeyStoreState"
     aes_dir = framework / "drivers/SoftwareAES"
