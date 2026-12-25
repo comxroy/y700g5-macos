@@ -223,9 +223,8 @@ jobs:
                   root_policies=True,
               )
               data = bytearray(raw_adt)
-              changed = 0
+              changed = [0]
               def walk(off: int) -> int:
-                  nonlocal changed
                   n_props, n_children = struct.unpack_from("<II", data, off)
                   off += 8
                   for _ in range(n_props):
@@ -233,7 +232,7 @@ jobs:
                       plen = struct.unpack_from("<I", data, off + 32)[0]
                       if name == b"phandle" and plen == 4:
                           data[off : off + 32] = b"AAPL,phandle".ljust(32, b"\x00")
-                          changed += 1
+                          changed[0] += 1
                       off += 36 + ((plen + 3) & ~3)
                   for _ in range(n_children):
                       off = walk(off)
@@ -244,7 +243,7 @@ jobs:
               dtb_path.unlink(missing_ok=True)
               report["baldur_adt_bytes"] = adt_path.stat().st_size
               report["baldur_adt_sha256"] = hashlib.sha256(adt_path.read_bytes()).hexdigest()
-              report["baldur_adt_aapl_phandle"] = changed
+              report["baldur_adt_aapl_phandle"] = changed[0]
           except Exception as exc:
               report["baldur_adt_error"] = str(exc)
 
