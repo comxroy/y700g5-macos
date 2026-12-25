@@ -9,16 +9,16 @@ on:
         options: [native, prelink]
         default: prelink
       runner:
-        description: GitHub-hosted macOS runner label (default macos-26; use macos-15-intel or macos-15 when macos-26 arm64 pool is congested)
+        description: Runner label. Default avrea-macos-26-8-vcpu runs on Avrea (8 vCPU / 24 GB); macos-* labels fall back to GitHub-hosted runners.
         type: choice
-        options: [macos-26, macos-15-intel, macos-15]
-        default: macos-26
+        options: [avrea-macos-26-8-vcpu, avrea-macos-26-16-vcpu, macos-26, macos-15-intel, macos-15]
+        default: avrea-macos-26-8-vcpu
 
 permissions:
   contents: read
 
 concurrency:
-  group: baldur-macos-kernel-${{ inputs.runner || 'macos-26' }}
+  group: baldur-macos-kernel-${{ inputs.runner || 'avrea-macos-26-8-vcpu' }}
   cancel-in-progress: false
 
 env:
@@ -28,7 +28,7 @@ env:
 
 jobs:
   kernel:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'avrea-macos-26-8-vcpu' }}
     timeout-minutes: 180
     steps:
       - name: Select Xcode 26 toolchain
