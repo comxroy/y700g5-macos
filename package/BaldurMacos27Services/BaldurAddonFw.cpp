@@ -17,7 +17,7 @@ namespace {
 constexpr uint32_t kHeaderBytes = 24u;
 constexpr uint32_t kEntryBytes = 24u;
 constexpr uint32_t kPrefixBytes = 16u;
-constexpr uint32_t kMaxFwBytes = 8u * 1024u * 1024u;
+constexpr uint32_t kMaxFwBytes = 12u * 1024u * 1024u;
 
 inline uint32_t le32(const uint8_t *p)
 {
@@ -224,12 +224,18 @@ struct CachedA840Blob {
     uint32_t len;
 };
 
-CachedA840Blob gA840Cache[5] = {
+CachedA840Blob gA840Cache[11] = {
     {"firmware/gen80200_gmu.bin", "gen80200_gmu.bin", nullptr, 0},
     {"firmware/gen80200_sqe.fw", "gen80200_sqe.fw", nullptr, 0},
     {"firmware/gen80200_aqe.fw", "gen80200_aqe.fw", nullptr, 0},
     {"firmware/gen80200_zap.mbn", "gen80200_zap.mbn", nullptr, 0},
     {"firmware/novatek_ts_fw.bin", "novatek_ts_fw.bin", nullptr, 0},
+    {"firmware/wcn7860/amss.bin", "amss.bin", nullptr, 0},
+    {"firmware/wcn7860/m3.bin", "m3.bin", nullptr, 0},
+    {"firmware/wcn7860/bdwlan.elf", "bdwlan.elf", nullptr, 0},
+    {"firmware/wcn7860/aux_ucode.bin", "aux_ucode.bin", nullptr, 0},
+    {"firmware/wcn7860/regdb.bin", "regdb.bin", nullptr, 0},
+    {"firmware/wcn7860/qdss.cfg", "qdss.cfg", nullptr, 0},
 };
 uint32_t gA840PrecacheStarted = 0;
 
@@ -269,13 +275,16 @@ extern "C" unsigned baldur_addon_fw_precache_a840(void)
             ++count;
         }
     }
-    IOLog("BALDUR AddonFw: precached %u/5 blobs (gmu=%u sqe=%u aqe=%u zap=%u touch=%u)\n",
+    IOLog("BALDUR AddonFw: precached %u/11 blobs (gmu=%u sqe=%u aqe=%u zap=%u touch=%u wifi_amss=%u m3=%u bdf=%u)\n",
           count,
           gA840Cache[0].len,
           gA840Cache[1].len,
           gA840Cache[2].len,
           gA840Cache[3].len,
-          gA840Cache[4].len);
+          gA840Cache[4].len,
+          gA840Cache[5].len,
+          gA840Cache[6].len,
+          gA840Cache[7].len);
     return count;
 }
 

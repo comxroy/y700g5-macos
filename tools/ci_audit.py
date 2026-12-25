@@ -117,6 +117,7 @@ EXPECTED_ARCHIVES = [
     "build-baldur-gop-display.py",
     "build-baldur-touch.py",
     "build-baldur-usbhost.py",
+    "build-baldur-wifi.py",
 ]
 
 BALDUR_ARCHIVE_SCRIPTS = (
@@ -129,6 +130,7 @@ BALDUR_ARCHIVE_SCRIPTS = (
     "build-baldur-gop-display.py",
     "build-baldur-touch.py",
     "build-baldur-usbhost.py",
+    "build-baldur-wifi.py",
 )
 
 M3_LD_ARCHIVES = (
@@ -140,6 +142,7 @@ M3_LD_ARCHIVES = (
     "{tree}/build/baldur-gop-display/libBaldurGopDisplay.a",
     "{tree}/build/baldur-touch/libBaldurTouch.a",
     "{tree}/build/baldur-usbhost/libBaldurUsbHost.a",
+    "{tree}/build/baldur-wifi/libBaldurWifi.a",
 )
 
 M3_CFLAGS = (
@@ -151,6 +154,7 @@ M3_CFLAGS = (
     "-DXNU_BALDUR_A840=1",
     "-DXNU_BALDUR_TOUCH=1",
     "-DXNU_BALDUR_USBHOST=1",
+    "-DXNU_BALDUR_WIFI=1",
 )
 
 M3_KCONFIG = (
@@ -275,6 +279,7 @@ WORKFLOW_BALDUR_ARCHIVES = (
     "libBaldurGopDisplay.a",
     "libBaldurTouch.a",
     "libBaldurUsbHost.a",
+    "libBaldurWifi.a",
 )
 
 M3_ARTIFACTS = (

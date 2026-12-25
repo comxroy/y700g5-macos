@@ -33,6 +33,9 @@ static const char policy_spotlight[] =
     "<key>com.apple.spotlightknowledged</key><true/>"
     "<key>com.apple.mediaanalysisd</key><true/>"
     "<key>com.apple.photoanalysisd</key><true/>";
+static const char policy_noisy[] =
+    "<key>com.apple.bluetoothd</key><true/>"
+    "<key>com.apple.seputil</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
 
 volatile int baldur_watchdog_policy_status = -1;
@@ -94,16 +97,18 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 {
     unsigned enabled = 0;
     unsigned no_spotlight = 0;
+    unsigned no_noisy = 0;
     char jobs[256] = { 0 };
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
     PE_parse_boot_argn("disable-spotlight", &no_spotlight, sizeof(no_spotlight));
+    PE_parse_boot_argn("disable-noisy", &no_noisy, sizeof(no_noisy));
     PE_parse_boot_arg_str("disable-jobs", jobs, sizeof(jobs));
 
     /* Non-fatal P0-5 diagnostic: verify Preboot & Cryptexes/OS visibility before launchd. */
     probe_path(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS");
     probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
 
-    if (!enabled && !no_spotlight && !jobs[0]) {
+    if (!enabled && !no_spotlight && !no_noisy && !jobs[0]) {
         baldur_watchdog_policy_status = 0;
         return 0;
     }
@@ -116,6 +121,9 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     }
     if (no_spotlight) {
         strlcat(policy, policy_spotlight, sizeof(policy));
+    }
+    if (no_noisy) {
+        strlcat(policy, policy_noisy, sizeof(policy));
     }
     int error = 0;
     for (const char *c = jobs; *c;) {
@@ -216,8 +224,8 @@ done:
         }
     }
     baldur_watchdog_policy_status = error;
-    printf("BALDUR boot-policy: disable-watchdogd=%u disable-spotlight=%u status=%d\n",
-           enabled, no_spotlight, error);
+    printf("BALDUR boot-policy: disable-watchdogd=%u disable-spotlight=%u disable-noisy=%u status=%d\n",
+           enabled, no_spotlight, no_noisy, error);
     if (!error && enabled == 1u) {
         /* The plist only gates launchd's job import; pl45b showed the job still ran
          * (exec pid 84/239 watchdogd) and its brk #1 exit panicked the kernel. The

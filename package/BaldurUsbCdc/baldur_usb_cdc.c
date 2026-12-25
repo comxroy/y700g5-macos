@@ -867,11 +867,11 @@ baldur_usb_cdc_init (void)
 
 /* ---- interactive USB CDC command console (edl/reboot/fastboot/diag/host) - */
 
-static char cmd_buf[64];
+static char cmd_buf[128];
 static unsigned cmd_len;
 static uint32_t cmd_rx_gen;
 
-/* Optional weak touch diagnostics exported by BaldurTouch. */
+/* Optional weak touch & wifi diagnostics/control exported by BaldurTouch / BaldurWifi. */
 extern void baldur_touch_diag (const char **outStep, uint32_t *outErr,
                                uint32_t *outTrim, uint64_t *outPackets,
                                uint64_t *outReports) __attribute__((weak_import));
@@ -879,6 +879,101 @@ extern void baldur_touch_diag_ext (uint32_t *outMode, uint32_t *outIrqLive,
                                    uint64_t *outIrqCount, uint64_t *outZeroSkips,
                                    uint32_t *outIntrCfg, uint32_t *outIntrStatus,
                                    uint32_t *outPinLevel) __attribute__((weak_import));
+extern void baldur_wifi_diag (int *out_mode, unsigned *out_phase, const char **out_step,
+                              int *out_err, unsigned *out_net_state, unsigned *out_bss_count,
+                              char *out_iface, size_t iface_cap,
+                              uint64_t *out_rx_ok, uint64_t *out_tx_ok) __attribute__((weak_import));
+extern int baldur_wifi_cmd_scan (void) __attribute__((weak_import));
+extern int baldur_wifi_cmd_bss (unsigned index, char *ssid_out, size_t ssid_cap,
+                                uint32_t *freq_out, int32_t *rssi_out, uint32_t *priv_out) __attribute__((weak_import));
+extern int baldur_wifi_cmd_join (const char *ssid, const char *passphrase) __attribute__((weak_import));
+extern int baldur_wifi_cmd_leave (void) __attribute__((weak_import));
+
+/* SM8850P TSENS read-only junction temperature telemetry (tsens1/3/5). */
+static vm_offset_t tsens_va[3];
+static int32_t
+read_tsens_max_deci_c (unsigned grp, uint64_t pa, unsigned count)
+{
+  if (tsens_va[grp] == 0) {
+    tsens_va[grp] = ml_io_map ((vm_offset_t)pa, 0x1000u);
+  }
+  if (tsens_va[grp] == 0) {
+    return -9999;
+  }
+  int32_t best = -9999;
+  for (unsigned s = 0; s < count; s++) {
+    uint32_t v = rd (tsens_va[grp], 0xa0u + s * 4u);
+    if ((v & (1u << 21)) == 0u) {
+      continue;
+    }
+    int32_t t = (int32_t)(v << 20) >> 20;
+    if (t > best) {
+      best = t;
+    }
+  }
+  return best;
+}
+
+static void
+ring_dec (uint64_t v)
+{
+  char tmp[24];
+  unsigned n = 0;
+  if (v == 0) {
+    ring_put ('0');
+    return;
+  }
+  while (v != 0 && n < sizeof (tmp)) {
+    tmp[n++] = (char)('0' + (v % 10u));
+    v /= 10u;
+  }
+  while (n > 0) {
+    ring_put ((uint8_t)tmp[--n]);
+  }
+}
+
+static void
+ring_sdec (int32_t v)
+{
+  if (v < 0) {
+    ring_put ('-');
+    ring_dec ((uint64_t)(-(int64_t)v));
+  } else {
+    ring_dec ((uint64_t)v);
+  }
+}
+
+static void
+ring_deci_c (int32_t deci)
+{
+  if (deci <= -9000) {
+    ring_puts ("na");
+    return;
+  }
+  if (deci < 0) {
+    ring_put ('-');
+    deci = -deci;
+  }
+  ring_dec ((uint64_t)(deci / 10));
+  ring_put ('.');
+  ring_dec ((uint64_t)(deci % 10));
+  ring_put ('C');
+}
+
+static int
+cmd_prefix (const char *line, const char *prefix)
+{
+  while (*prefix) {
+    char ca = (*line >= 'A' && *line <= 'Z') ? (char)(*line + 32) : *line;
+    char cb = (*prefix >= 'A' && *prefix <= 'Z') ? (char)(*prefix + 32) : *prefix;
+    if (ca != cb) {
+      return 0;
+    }
+    line++;
+    prefix++;
+  }
+  return *line == ' ' || *line == '\t';
+}
 
 /* TB323FU / SM8850P Qualcomm SCM + TCSR download cookie (verified from stock DT:
  * syscon@1fc0000 + qcom,dload-mode offset 0x19000 = 0x1fd9000). */
@@ -948,24 +1043,6 @@ qcom_scm_avail (uint32_t query)
 {
   uint32_t avail = 0;
   return qcom_scm_call (BALDUR_SCM_INFO, 1u, query, 0ULL, &avail) == 0 && avail == 1u;
-}
-
-static void
-ring_dec (uint64_t v)
-{
-  char tmp[24];
-  unsigned n = 0;
-  if (v == 0) {
-    ring_put ('0');
-    return;
-  }
-  while (v != 0 && n < sizeof (tmp)) {
-    tmp[n++] = (char)('0' + (v % 10u));
-    v /= 10u;
-  }
-  while (n > 0) {
-    ring_put ((uint8_t)tmp[--n]);
-  }
 }
 
 static void __attribute__((noreturn))
@@ -1056,7 +1133,117 @@ handle_cmd_line (const char *line)
     return;
   }
   if (cmd_eq (line, "help")) {
-    ring_puts ("BALDUR_USB: commands: ping diag dmesg touch edlprobe edl edl-legacy fastboot reboot host\r\n");
+    ring_puts ("BALDUR_USB: commands: ping diag dmesg touch temp wifi wifiscan wifibss wifijoin wifileave edlprobe edl edl-legacy fastboot reboot host\r\n");
+    return;
+  }
+  if (cmd_eq (line, "temp")) {
+    int32_t c0 = read_tsens_max_deci_c (0u, 0x0c22a000ULL, 12u);
+    int32_t c1 = read_tsens_max_deci_c (1u, 0x0c22c000ULL, 4u);
+    int32_t gpu = read_tsens_max_deci_c (2u, 0x0c22e000ULL, 12u);
+    ring_puts ("BALDUR_USB: temp cpuE=");
+    ring_deci_c (c0);
+    ring_puts (" cpuP=");
+    ring_deci_c (c1);
+    ring_puts (" gpu_ddr=");
+    ring_deci_c (gpu);
+    ring_puts ("\r\n");
+    return;
+  }
+  if (cmd_eq (line, "wifi")) {
+    int wmode = 0, werr = 0;
+    unsigned wphase = 0, wstate = 0, wbss = 0;
+    const char *wstep = "unlinked";
+    char wiface[20] = "none";
+    uint64_t wrx = 0, wtx = 0;
+    if (baldur_wifi_diag != NULL) {
+      baldur_wifi_diag (&wmode, &wphase, &wstep, &werr, &wstate, &wbss, wiface, sizeof (wiface), &wrx, &wtx);
+    }
+    ring_puts ("BALDUR_USB: wifi mode=");
+    ring_sdec (wmode);
+    ring_puts (" phase=");
+    ring_dec (wphase);
+    ring_puts (" state=");
+    ring_dec (wstate);
+    ring_puts (" err=");
+    ring_sdec (werr);
+    ring_puts (" bss=");
+    ring_dec (wbss);
+    ring_puts (" iface=");
+    ring_puts (wiface);
+    ring_puts (" rx=");
+    ring_dec (wrx);
+    ring_puts (" tx=");
+    ring_dec (wtx);
+    ring_puts (" step=");
+    ring_puts (wstep ? wstep : "null");
+    ring_puts ("\r\n");
+    return;
+  }
+  if (cmd_eq (line, "wifiscan")) {
+    int rc = baldur_wifi_cmd_scan != NULL ? baldur_wifi_cmd_scan () : -1;
+    ring_puts ("BALDUR_USB: wifiscan rc=");
+    ring_sdec (rc);
+    ring_puts ("\r\n");
+    return;
+  }
+  if (cmd_eq (line, "wifibss")) {
+    if (baldur_wifi_cmd_bss == NULL) {
+      ring_puts ("BALDUR_USB: wifibss unlinked\r\n");
+      return;
+    }
+    unsigned shown = 0;
+    for (unsigned i = 0; i < 16u; i++) {
+      char ssid[36] = {0};
+      uint32_t freq = 0, priv = 0;
+      int32_t rssi = 0;
+      if (baldur_wifi_cmd_bss (i, ssid, sizeof (ssid), &freq, &rssi, &priv) != 0) {
+        break;
+      }
+      ring_puts ("BALDUR_USB: bss#");
+      ring_dec (i);
+      ring_puts (" ");
+      ring_dec (freq);
+      ring_puts ("MHz rssi=");
+      ring_sdec (rssi);
+      ring_puts (priv ? " wpa ssid=" : " open ssid=");
+      ring_puts (ssid);
+      ring_puts ("\r\n");
+      shown++;
+    }
+    if (shown == 0u) {
+      ring_puts ("BALDUR_USB: wifibss empty\r\n");
+    }
+    return;
+  }
+  if (cmd_prefix (line, "wifijoin")) {
+    if (baldur_wifi_cmd_join == NULL) {
+      ring_puts ("BALDUR_USB: wifijoin unlinked\r\n");
+      return;
+    }
+    const char *p = line + 8;
+    while (*p == ' ' || *p == '\t') p++;
+    char ssid[36] = {0};
+    char pass[68] = {0};
+    unsigned sn = 0, pn = 0;
+    while (*p && *p != ' ' && *p != '\t' && sn + 1u < sizeof (ssid)) {
+      ssid[sn++] = *p++;
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    while (*p && pn + 1u < sizeof (pass)) {
+      pass[pn++] = *p++;
+    }
+    int rc = baldur_wifi_cmd_join (ssid, pn ? pass : NULL);
+    for (unsigned i = 0; i < sizeof (pass); i++) pass[i] = 0;
+    ring_puts ("BALDUR_USB: wifijoin rc=");
+    ring_sdec (rc);
+    ring_puts ("\r\n");
+    return;
+  }
+  if (cmd_eq (line, "wifileave")) {
+    int rc = baldur_wifi_cmd_leave != NULL ? baldur_wifi_cmd_leave () : -1;
+    ring_puts ("BALDUR_USB: wifileave rc=");
+    ring_sdec (rc);
+    ring_puts ("\r\n");
     return;
   }
   if (cmd_eq (line, "edlprobe")) {

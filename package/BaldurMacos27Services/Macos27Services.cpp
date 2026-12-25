@@ -29,6 +29,7 @@ extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import
 extern "C" void native_baldur_a840_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_touch_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_usbhost_start(void) __attribute__((weak_import));
+extern "C" void native_baldur_wifi_start(void) __attribute__((weak_import));
 extern "C" int baldur_a840_ready(void) __attribute__((weak_import));
 extern "C" int baldur_a840_accel_ready(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_chip_id(void) __attribute__((weak_import));
@@ -321,6 +322,10 @@ extern "C" void native_baldur_services_start(void)
 
     if (native_baldur_usbhost_start) {
         native_baldur_usbhost_start();
+    }
+
+    if (native_baldur_wifi_start) {
+        native_baldur_wifi_start();
     }
 
     if (baldur_ethernet_probe) {
