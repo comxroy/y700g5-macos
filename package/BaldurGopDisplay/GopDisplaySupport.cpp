@@ -545,6 +545,44 @@ extern "C" __attribute__((weak)) bool baldur_backlight_power(bool on)
 namespace {
 volatile uintptr_t gBootScanoutVa = 0;
 uint64_t gBootScanoutBytes = 0;
+volatile uint32_t gSoftBlank = 0;
+}
+
+extern "C" int baldur_gop_nosleep_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t v = 1u;
+        PE_parse_boot_argn("baldur-gop-nosleep", &v, sizeof(v));
+        cached = (v != 0u) ? 1 : 0;
+    }
+    return cached;
+}
+
+extern "C" int baldur_gop_is_soft_blank(void)
+{
+    return __atomic_load_n(&gSoftBlank, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}
+
+extern "C" void baldur_gop_blank_now(void);
+
+extern "C" void baldur_gop_set_soft_blank(int blank)
+{
+    const uint32_t want = blank ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&gSoftBlank, want, __ATOMIC_ACQ_REL);
+    if (want) {
+        baldur_gop_blank_now();
+    }
+    if (prev != want) {
+        printf("BALDUR GopDisplay: soft_blank -> %u\n", want);
+    }
+}
+
+extern "C" int baldur_gop_toggle_soft_blank(void)
+{
+    const int next = baldur_gop_is_soft_blank() ? 0 : 1;
+    baldur_gop_set_soft_blank(next);
+    return next;
 }
 
 extern "C" bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryMap *mapping,

@@ -35,6 +35,10 @@
 extern "C" IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context)
     __attribute__((weak_import));
 
+extern "C" int baldur_gop_is_soft_blank(void) __attribute__((weak_import));
+extern "C" void baldur_gop_set_soft_blank(int blank) __attribute__((weak_import));
+extern "C" int baldur_kbd_key(uint8_t usage, uint8_t mods) __attribute__((weak_import));
+
 namespace {
 
 constexpr uint64_t kGccBasePa = 0x00100000ull;
@@ -1714,6 +1718,14 @@ void touchWorker(void *, wait_result_t)
                 contacts[count++] = baldurtouch::GestureContact{uint8_t(rawId + 1u), isPalm, lp.x, lp.y};
             }
 
+            if (count > 0u) {
+                if (baldur_gop_is_soft_blank && baldur_gop_set_soft_blank && baldur_gop_is_soft_blank()) {
+                    baldur_gop_set_soft_blank(0);
+                    if (baldur_kbd_key) {
+                        (void)baldur_kbd_key(0xe1u, 0u);
+                    }
+                }
+            }
             if (count > 0u || hadContacts) {
                 hadContacts = (count > 0u);
                 if (nativeMode) {
@@ -1822,8 +1834,11 @@ extern "C" void baldur_touch_diag_ext(uint32_t *outMode, uint32_t *outIrqLive,
     if (outPinLevel) *outPinLevel = va ? (rd32(va + kTlmmIoOff) & 1u) : 0u;
 }
 
+extern "C" void baldur_kbd_buttons_start(void);
+
 extern "C" void native_baldur_touch_start(void)
 {
+    baldur_kbd_buttons_start();
     uint32_t mode = 2u;
     if (!PE_parse_boot_argn("baldur-touch", &mode, sizeof(mode))) {
         mode = 2u;

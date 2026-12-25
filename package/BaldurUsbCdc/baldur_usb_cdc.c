@@ -888,6 +888,15 @@ extern int baldur_wifi_cmd_bss (unsigned index, char *ssid_out, size_t ssid_cap,
                                 uint32_t *freq_out, int32_t *rssi_out, uint32_t *priv_out) __attribute__((weak_import));
 extern int baldur_wifi_cmd_join (const char *ssid, const char *passphrase) __attribute__((weak_import));
 extern int baldur_wifi_cmd_leave (void) __attribute__((weak_import));
+extern int baldur_kbd_type (const char *ascii, int send_enter) __attribute__((weak_import));
+extern int baldur_kbd_key (uint8_t usage, uint8_t mods) __attribute__((weak_import));
+extern int baldur_kbd_consumer (uint8_t bits) __attribute__((weak_import));
+extern void baldur_kbd_diag (uint32_t *out_ready, uint32_t *out_btn_live,
+                             uint64_t *out_keys, uint64_t *out_btns,
+                             uint32_t *out_raw_mask) __attribute__((weak_import));
+extern void baldur_gop_set_soft_blank (int blank) __attribute__((weak_import));
+extern int baldur_gop_is_soft_blank (void) __attribute__((weak_import));
+extern int baldur_gop_toggle_soft_blank (void) __attribute__((weak_import));
 
 /* SM8850P TSENS read-only junction temperature telemetry (tsens1/3/5). */
 static vm_offset_t tsens_va[3];
@@ -1133,7 +1142,108 @@ handle_cmd_line (const char *line)
     return;
   }
   if (cmd_eq (line, "help")) {
-    ring_puts ("BALDUR_USB: commands: ping diag dmesg touch temp wifi wifiscan wifibss wifijoin wifileave edlprobe edl edl-legacy fastboot reboot host\r\n");
+    ring_puts ("BALDUR_USB: commands: ping diag dmesg touch kbd type typeraw key screen temp wifi wifiscan wifibss wifijoin wifileave edlprobe edl edl-legacy fastboot reboot host\r\n");
+    return;
+  }
+  if (cmd_eq (line, "kbd")) {
+    uint32_t kready = 0, blive = 0, rawm = 0;
+    uint64_t ksent = 0, bsent = 0;
+    int blank = baldur_gop_is_soft_blank != NULL ? baldur_gop_is_soft_blank () : -1;
+    if (baldur_kbd_diag != NULL) {
+      baldur_kbd_diag (&kready, &blive, &ksent, &bsent, &rawm);
+    }
+    ring_puts ("BALDUR_USB: kbd ready=");
+    ring_dec (kready);
+    ring_puts (" btn_live=");
+    ring_dec (blive);
+    ring_puts (" keys=");
+    ring_dec (ksent);
+    ring_puts (" btns=");
+    ring_dec (bsent);
+    ring_puts (" raw=");
+    ring_hex (rawm);
+    ring_puts (" blank=");
+    ring_sdec (blank);
+    ring_puts ("\r\n");
+    return;
+  }
+  if (cmd_prefix (line, "type")) {
+    const char *p = line + 4;
+    if (*p == ' ' || *p == '\t') p++;
+    int rc = baldur_kbd_type != NULL ? baldur_kbd_type (p, 1) : -1;
+    ring_puts ("BALDUR_USB: type queued=");
+    ring_sdec (rc);
+    ring_puts ("\r\n");
+    return;
+  }
+  if (cmd_prefix (line, "typeraw")) {
+    const char *p = line + 7;
+    if (*p == ' ' || *p == '\t') p++;
+    int rc = baldur_kbd_type != NULL ? baldur_kbd_type (p, 0) : -1;
+    ring_puts ("BALDUR_USB: typeraw queued=");
+    ring_sdec (rc);
+    ring_puts ("\r\n");
+    return;
+  }
+  if (cmd_prefix (line, "key")) {
+    const char *p = line + 3;
+    while (*p == ' ' || *p == '\t') p++;
+    int rc = -2;
+    if (cmd_eq (p, "enter") || cmd_eq (p, "return")) {
+      rc = baldur_kbd_key != NULL ? baldur_kbd_key (0x28u, 0u) : -1;
+    } else if (cmd_eq (p, "esc")) {
+      rc = baldur_kbd_key != NULL ? baldur_kbd_key (0x29u, 0u) : -1;
+    } else if (cmd_eq (p, "bksp") || cmd_eq (p, "backspace")) {
+      rc = baldur_kbd_key != NULL ? baldur_kbd_key (0x2au, 0u) : -1;
+    } else if (cmd_eq (p, "tab")) {
+      rc = baldur_kbd_key != NULL ? baldur_kbd_key (0x2bu, 0u) : -1;
+    } else if (cmd_eq (p, "space")) {
+      rc = baldur_kbd_key != NULL ? baldur_kbd_key (0x2cu, 0u) : -1;
+    } else if (cmd_eq (p, "a11y")) {
+      rc = baldur_kbd_key != NULL ? baldur_kbd_key (0x3eu, 0x0cu) : -1; /* Opt+Cmd+F5 */
+    } else if (cmd_eq (p, "cmdspace")) {
+      rc = baldur_kbd_key != NULL ? baldur_kbd_key (0x2cu, 0x08u) : -1; /* Cmd+Space */
+    } else if (cmd_eq (p, "lock")) {
+      rc = baldur_kbd_key != NULL ? baldur_kbd_key (0x14u, 0x09u) : -1; /* Ctrl+Cmd+Q */
+    } else if (cmd_eq (p, "wake")) {
+      if (baldur_gop_set_soft_blank != NULL) baldur_gop_set_soft_blank (0);
+      rc = baldur_kbd_key != NULL ? baldur_kbd_key (0xe1u, 0u) : -1;
+    } else if (cmd_eq (p, "volup")) {
+      rc = baldur_kbd_consumer != NULL ? baldur_kbd_consumer (0x01u) : -1;
+    } else if (cmd_eq (p, "voldown")) {
+      rc = baldur_kbd_consumer != NULL ? baldur_kbd_consumer (0x02u) : -1;
+    } else if (cmd_eq (p, "mute")) {
+      rc = baldur_kbd_consumer != NULL ? baldur_kbd_consumer (0x04u) : -1;
+    }
+    ring_puts ("BALDUR_USB: key rc=");
+    ring_sdec (rc);
+    ring_puts ("\r\n");
+    return;
+  }
+  if (cmd_prefix (line, "screen")) {
+    const char *p = line + 6;
+    while (*p == ' ' || *p == '\t') p++;
+    int state = -1;
+    if (cmd_eq (p, "off")) {
+      if (baldur_gop_set_soft_blank != NULL) {
+        baldur_gop_set_soft_blank (1);
+        state = 1;
+      }
+    } else if (cmd_eq (p, "on")) {
+      if (baldur_gop_set_soft_blank != NULL) {
+        baldur_gop_set_soft_blank (0);
+        if (baldur_kbd_key != NULL) (void)baldur_kbd_key (0xe1u, 0u);
+        state = 0;
+      }
+    } else if (cmd_eq (p, "toggle")) {
+      if (baldur_gop_toggle_soft_blank != NULL) {
+        state = baldur_gop_toggle_soft_blank ();
+        if (state == 0 && baldur_kbd_key != NULL) (void)baldur_kbd_key (0xe1u, 0u);
+      }
+    }
+    ring_puts ("BALDUR_USB: screen blank=");
+    ring_sdec (state);
+    ring_puts ("\r\n");
     return;
   }
   if (cmd_eq (line, "temp")) {

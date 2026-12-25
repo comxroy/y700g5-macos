@@ -225,6 +225,8 @@ extern "C" void native_legacy_parent_display_dimensions(void *,uint32_t *,uint32
 extern "C" int native_legacy_parent_apply_state_request(void *,OriginalLegacyStateRequest *,bool);
 extern "C" void native_legacy_parent_create_default_surface(void *);
 extern "C" void native_legacy_power_transition(bool);
+extern "C" int baldur_gop_nosleep_enabled(void);
+extern "C" int baldur_gop_is_soft_blank(void);
 '''
     for slot, base in renames:
         header += f'#define {base} {abi["names"][base][0]}\n'
@@ -466,9 +468,10 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        native_legacy_pm_observed(4,status,ordinal);return status;\n',
          '        IOReturn status=native_legacy_parent_set_power_state(this,ordinal,device);\n'
          '        if(status==kIOReturnSuccess) {\n'
-         '            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}\n'
+         '            const bool keepAwake=(baldur_gop_nosleep_enabled()!=0);\n'
+         '            if(ordinal==0 && !keepAwake){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}\n'
          '            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);}\n'
-         '            native_legacy_power_transition(ordinal!=0);\n'
+         '            if(ordinal!=0 || !keepAwake)native_legacy_power_transition(ordinal!=0);\n'
          '        }\n'
          '        native_legacy_pm_observed(4,status,ordinal);return status;\n'),
         ('    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
@@ -979,6 +982,9 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         'static inline int native_legacy_copy_scanout(volatile void *destination,uint64_t destinationBytes,\n'
         '    uint64_t destinationStride,const void *source,uint64_t sourceBytes,uint64_t sourceStride,\n'
         '    uint32_t width,uint32_t height) {\n'
+        '#ifdef KERNEL\n'
+        '    if (baldur_gop_is_soft_blank()) return 1;\n'
+        '#endif\n'
         '    const unsigned rot=native_legacy_rotate_mode();\n'
         '    const bool useSrgb=(native_legacy_gamma_mode()==1u);\n'
         '    if (rot==0u) {\n'
@@ -1032,6 +1038,9 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         'static inline int native_legacy_convert_half_scanout(volatile void *destination,uint64_t destinationBytes,\n'
         '    uint64_t destinationStride,const void *source,uint64_t sourceBytes,uint64_t sourceStride,\n'
         '    uint32_t width,uint32_t height,const uint8_t *tbl) {\n'
+        '#ifdef KERNEL\n'
+        '    if (baldur_gop_is_soft_blank()) return 1;\n'
+        '#endif\n'
         '    const unsigned rot=native_legacy_rotate_mode();\n'
         '    if (rot==0u) return 0;\n'
         '    if (!destination || !source || !tbl || !width || !height || width>16384u || height>16384u) return 0;\n'

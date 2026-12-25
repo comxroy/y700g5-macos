@@ -92,21 +92,175 @@ probe_path(proc_t p, user_addr_t scratch, const char *path)
     printf("BALDUR boot-policy: open %s -> %d\n", path, err);
 }
 
+static int
+write_plist_file(proc_t p, user_addr_t scratch, const char *path,
+                 const char *body, uid_t uid, gid_t gid)
+{
+    int32_t result = 0;
+    int fd = -1;
+    int error = copyout(path, scratch, strlen(path) + 1);
+    if (error != 0) {
+        return error;
+    }
+    struct open_args op = {
+        .path = scratch,
+        .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+        .mode = 0644,
+    };
+    if ((error = open(p, &op, &result)) != 0) {
+        return error;
+    }
+    fd = result;
+    for (size_t sent = 0, blen = strlen(body); sent < blen;) {
+        size_t piece = blen - sent < 0x1f0 ? blen - sent : 0x1f0;
+        if ((error = copyout(body + sent, scratch + 0x200, piece)) != 0) {
+            break;
+        }
+        struct write_args wr = { .fd = fd, .cbuf = scratch + 0x200, .nbyte = piece };
+        user_ssize_t written = 0;
+        if ((error = write(p, &wr, &written)) != 0) {
+            break;
+        }
+        if (written != (user_ssize_t)piece) {
+            error = EIO;
+            break;
+        }
+        sent += piece;
+    }
+    if (!error) {
+        struct fchown_args owner = { .fd = fd, .uid = uid, .gid = gid };
+        (void)fchown(p, &owner, &result);
+        struct fchmod_args mode = { .fd = fd, .mode = 0644 };
+        (void)fchmod(p, &mode, &result);
+        struct fsync_args sync = { .fd = fd };
+        (void)fsync(p, &sync, &result);
+    }
+    struct close_args cl = { .fd = fd };
+    (void)sys_close(p, &cl, &result);
+    return error;
+}
+
+static void
+apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
+{
+    if (!mode) {
+        return;
+    }
+    int32_t result = 0;
+    const char *marker = "/private/var/db/.baldur_tablet_ui_v1";
+    if (mode == 1u && copyout(marker, scratch, strlen(marker) + 1) == 0) {
+        struct open_args chk = { .path = scratch, .flags = O_RDONLY, .mode = 0 };
+        if (open(p, &chk, &result) == 0 && result >= 0) {
+            struct close_args cl = { .fd = result };
+            (void)sys_close(p, &cl, &result);
+            printf("BALDUR tablet-ui: already seeded (%s)\n", marker);
+            return;
+        }
+    }
+
+    static const char kScreensaverPlist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>askForPassword</key><integer>0</integer>"
+        "<key>askForPasswordDelay</key><integer>0</integer>"
+        "<key>idleTime</key><integer>0</integer>"
+        "</dict></plist>\n";
+
+    static const char kUniversalAccessPlist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>virtualKeyboardOnOff</key><true/>"
+        "<key>virtualKeyboardAutoCapitalizationEnabled</key><true/>"
+        "</dict></plist>\n";
+
+    static const char kLoginWindowPlist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>autoLoginUser</key><string>admin</string>"
+        "<key>AccessibilityKeyboardEnabled</key><true/>"
+        "</dict></plist>\n";
+
+    static const char kPowerMgmtPlist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>Custom Profile</key><dict>"
+        "<key>Battery Power</key><dict>"
+        "<key>Display Sleep Timer</key><integer>0</integer>"
+        "<key>System Sleep Timer</key><integer>0</integer>"
+        "<key>Sleep On Power Button</key><integer>0</integer>"
+        "</dict>"
+        "<key>AC Power</key><dict>"
+        "<key>Display Sleep Timer</key><integer>0</integer>"
+        "<key>System Sleep Timer</key><integer>0</integer>"
+        "<key>Sleep On Power Button</key><integer>0</integer>"
+        "</dict>"
+        "</dict></dict></plist>\n";
+
+    /* Ensure /Users/admin/Library/Preferences exists if /Users/admin exists. */
+    const char *dirs[] = {
+        "/Users/admin/Library",
+        "/Users/admin/Library/Preferences",
+        "/Library/Preferences",
+    };
+    for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (copyout(dirs[i], scratch, strlen(dirs[i]) + 1) == 0) {
+            struct mkdir_args md = { .path = scratch, .mode = 0755 };
+            (void)mkdir(p, &md, &result);
+        }
+    }
+
+    int e_ss = write_plist_file(p, scratch,
+                                "/Users/admin/Library/Preferences/com.apple.screensaver.plist",
+                                kScreensaverPlist, 501, 20);
+    int e_ua = write_plist_file(p, scratch,
+                                "/Users/admin/Library/Preferences/com.apple.universalaccess.plist",
+                                kUniversalAccessPlist, 501, 20);
+    int e_lw = write_plist_file(p, scratch,
+                                "/Library/Preferences/com.apple.loginwindow.plist",
+                                kLoginWindowPlist, 0, 0);
+    int e_pm = write_plist_file(p, scratch,
+                                "/Library/Preferences/com.apple.PowerManagement.plist",
+                                kPowerMgmtPlist, 0, 0);
+    printf("BALDUR tablet-ui: mode=%u ss=%d ua=%d lw=%d pm=%d\n",
+           mode, e_ss, e_ua, e_lw, e_pm);
+
+    if (e_ss == 0 && e_ua == 0 && copyout(marker, scratch, strlen(marker) + 1) == 0) {
+        struct open_args mk = {
+            .path = scratch,
+            .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+            .mode = 0644,
+        };
+        if (open(p, &mk, &result) == 0 && result >= 0) {
+            struct close_args cl = { .fd = result };
+            (void)sys_close(p, &cl, &result);
+        }
+    }
+}
+
 int
 native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 {
     unsigned enabled = 0;
     unsigned no_spotlight = 0;
     unsigned no_noisy = 0;
+    unsigned tablet_ui = 0;
     char jobs[256] = { 0 };
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
     PE_parse_boot_argn("disable-spotlight", &no_spotlight, sizeof(no_spotlight));
     PE_parse_boot_argn("disable-noisy", &no_noisy, sizeof(no_noisy));
+    tablet_ui = no_noisy ? 1u : 0u;
+    (void)PE_parse_boot_argn("tablet-ui", &tablet_ui, sizeof(tablet_ui));
     PE_parse_boot_arg_str("disable-jobs", jobs, sizeof(jobs));
 
     /* Non-fatal P0-5 diagnostic: verify Preboot & Cryptexes/OS visibility before launchd. */
     probe_path(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS");
     probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
+
+    apply_tablet_ui_defaults(p, scratch, tablet_ui);
 
     if (!enabled && !no_spotlight && !no_noisy && !jobs[0]) {
         baldur_watchdog_policy_status = 0;
