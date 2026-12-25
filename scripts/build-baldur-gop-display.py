@@ -227,6 +227,7 @@ extern "C" void native_legacy_parent_create_default_surface(void *);
 extern "C" void native_legacy_power_transition(bool);
 extern "C" int baldur_gop_nosleep_enabled(void);
 extern "C" int baldur_gop_is_soft_blank(void);
+extern "C" unsigned baldur_gop_get_rotate(void);
 '''
     for slot, base in renames:
         header += f'#define {base} {abi["names"][base][0]}\n'
@@ -731,11 +732,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         '    }\n'
         '    return 1;\n'
         '}\n'
-        '// Boot-arg baldur-rotate=<0|90|180|270>: logical scanout rotation onto physical GOP.\n'
+        '// Boot-arg baldur-rotate=<0|90|180|270> only seeds the value: every scan path\n'
+        '// reads the live angle from GopDisplaySupport so the COM5 / sysctl rotate\n'
+        '// controls take effect on the next copied frame.\n'
         'static inline unsigned native_legacy_rotate_mode(void) {\n'
-        '    static unsigned rot=0xffffffffu;\n'
-        '    if(rot==0xffffffffu){unsigned v=0u;PE_parse_boot_argn("baldur-rotate",&v,sizeof v);rot=(v==90u||v==180u||v==270u)?v:0u;}\n'
-        '    return rot;\n'
+        '    return baldur_gop_get_rotate();\n'
         '}\n'
         'static inline uint32_t native_legacy_logical_width(uint32_t physW,uint32_t physH) {\n'
         '    const unsigned r=native_legacy_rotate_mode();\n'

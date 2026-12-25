@@ -1686,9 +1686,7 @@ extern "C" __attribute__((weak)) bool native_dpu_retain_ubwc_companion(
 extern "C" void baldur_gop_diag(uint32_t *outRot, uint64_t *outFrames,
                                 uint64_t *outTransfers, uint64_t *outRejected)
 {
-    unsigned rot = 0;
-    PE_parse_boot_argn("baldur-rotate", &rot, sizeof(rot));
-    if (outRot) *outRot = (rot == 90u || rot == 180u || rot == 270u) ? rot : 0u;
+    if (outRot) *outRot = baldur_gop_get_rotate();
     if (outFrames) *outFrames = gFrames;
     if (outTransfers) *outTransfers = gTransfers;
     if (outRejected) *outRejected = gRejectedSurfaces;

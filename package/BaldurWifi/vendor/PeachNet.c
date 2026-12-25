@@ -21,6 +21,10 @@
 #include <net/bpf.h>
 #include <pexpert/pexpert.h>
 
+#ifndef EJUSTRETURN
+#define EJUSTRETURN (-2)
+#endif
+
 #define TX_QUEUE 64u
 static LCK_GRP_DECLARE(net_group, "nezha-wifi");
 static LCK_MTX_DECLARE(net_lock, &net_group);
@@ -126,6 +130,16 @@ int peach_net_take_request(PeachNetRequest *out)
     }
     lck_mtx_unlock(&net_lock); return action != 0;
 }
+/* XNU ifnet link quality metric (IFNET_LQM_THRESH_*, if_private.h): configd
+ * publishes it as the interface's LinkQuality and apsd never uses an interface
+ * whose quality is OFF (-2). Same thresholds as the OnePlus WCN7860 port. */
+static int peach_net_quality(unsigned state, int rssi)
+{
+    if (state != PeachNetOnline) return -2;   /* off while not authorized */
+    if (!rssi || rssi >= -75) return 100;     /* good */
+    if (rssi >= -82) return 50;               /* poor */
+    return 20;                                /* minimally viable */
+}
 void peach_net_status(const PeachWmi *w, unsigned state, int error)
 {
     lck_mtx_lock(&net_lock);
@@ -170,6 +184,13 @@ void peach_net_status(const PeachWmi *w, unsigned state, int error)
         }
     }
     lck_mtx_unlock(&net_lock);
+    if (net_interface) {
+        int rssi;
+        lck_mtx_lock(&net_lock);
+        rssi = net_info_data.current.rssi;
+        lck_mtx_unlock(&net_lock);
+        peach_net_set_link_quality(peach_net_quality(state, rssi));
+    }
     if (state == PeachNetOnline) peach_net_link(1);
     else if (state == PeachNetReady || state == PeachNetHandshake || state == PeachNetFailed ||
              state == PeachNetRecovering) peach_net_link(0);
@@ -219,7 +240,10 @@ static errno_t output(ifnet_t interface, mbuf_t m)
 }
 static errno_t interface_ioctl(ifnet_t p, u_long cmd, void *data)
 {
-    if (cmd == 0x802869c8u || cmd == 0xc02869c9u) return peach_apple80211_ioctl(cmd, data);
+    if (cmd == 0x802869c8u || cmd == 0xc02869c9u) {
+        int err = peach_apple80211_ioctl(cmd, data);
+        return err ? err : EJUSTRETURN; /* filter convention: handled == EJUSTRETURN */
+    }
     struct ifreq *r = data;
     switch (cmd) {
     case SIOCSIFADDR: return ifnet_set_flags(p, IFF_UP, IFF_UP);
@@ -307,6 +331,7 @@ int peach_net_attach(const unsigned char mac[6])
             snprintf(net_snapshot.interface_name, sizeof(net_snapshot.interface_name),
                      "%s%u", ifnet_name(p), ifnet_unit(p));
             lck_mtx_unlock(&net_lock);
+            peach_net_set_link_quality(-2); /* non-Online initial value: off, not unknown */
             peach_apple80211_publish_initial();
             printf("[BALDUR-WIFI] bound PeachNet directly to unified %s (mac %02x:%02x:%02x:%02x:%02x:%02x)\n",
                    net_snapshot.interface_name, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -346,6 +371,7 @@ int peach_net_attach(const unsigned char mac[6])
     err = ifnet_attach(p, NULL);
     if (err) { ifnet_release(p); return err; }
     net_interface = p; /* retain until reboot, including a later link failure */
+    peach_net_set_link_quality(-2); /* non-Online initial value: off, not unknown */
     err = ifnet_set_lladdr(p, mac, 6);
     if (err) return err;
     /* IPConfiguration receives DHCP via BPF. BSD input alone does not
@@ -386,7 +412,6 @@ static void set_link(unsigned up, unsigned voluntary)
     if (net_shared_en0 && &baldur_eth_wifi_link != NULL) {
         baldur_eth_wifi_link(up ? 1u : 0u);
     }
-    peach_net_set_link_quality(up ? 100 : -2);
     link_event(up); peach_apple80211_link(up ? 1 : voluntary ? 0 : 2, rssi);
 }
 void peach_net_link(unsigned up) { set_link(up, 0); }

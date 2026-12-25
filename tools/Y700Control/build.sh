@@ -41,5 +41,5 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP"
+codesign --force --deep --sign - --pagesize 4096 "$APP"
 echo "Built $APP ($(du -sh "$APP" | awk '{print $1}'))"

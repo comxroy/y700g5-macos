@@ -6,7 +6,7 @@
 // TimeSync clock and WindowServer waits indefinitely instead of presenting frames.
 //
 // When baldur-wifi=1 is set, this same IOEthernetController + IOEthernetInterface en0 acts
-// as macOS 27.3's native built-in Wi-Fi interface (matching Opd2515Ethernet + Sm8750Wifi80211):
+// as macOS 27.3's native built-in Wi-Fi interface (same pattern as the sibling 802.11 driver):
 //   - configureInterface() sets IFF_UP + IFNET_SUBFAMILY_WIFI (3) before BSD attachment,
 //     plus IOClassNameOverride="IO80211Interface" / IO80211InterfaceRole="Infrastructure" /
 //     IOBuiltin=true / IOPrimaryInterface=true;
@@ -357,7 +357,11 @@ errno_t wifiFilterIoctl(void *, ifnet_t, protocol_family_t, unsigned long cmd, v
     }
     if (cmd == kSiocSa80211 || cmd == kSiocGa80211) {
         if (&peach_apple80211_ioctl != nullptr) {
-            return peach_apple80211_ioctl(cmd, arg);
+            int err = peach_apple80211_ioctl(cmd, arg);
+            /* Consume the ioctl in the filter (EJUSTRETURN maps to 0 in
+             * dlil's ifnet_ioctl) instead of letting it fall through to the
+             * protocol and interface handlers. */
+            return err ? err : EJUSTRETURN;
         }
         return ENXIO;
     }

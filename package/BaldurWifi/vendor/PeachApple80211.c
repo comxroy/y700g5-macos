@@ -112,6 +112,17 @@ typedef struct {
     uint32_t version, flags, available, unused0, reason, subreason;
     uint8_t unused1[APPLE_DRIVER_AVAIL_BYTES - 24];
 } AppleDriverAvailability;
+/* macOS 27.3 (26C5035r) ASSOC_DONE (event 9) payload, 548 bytes. The 540-byte
+ * layout from older ports lacks the trailing join_addr this build reads. */
+typedef struct {
+    uint8_t  attempts[10][52];   /* +0x000 opaque per-attempt records */
+    uint32_t reserved[2];        /* +0x208 */
+    uint32_t reason;             /* +0x210 */
+    uint32_t result;             /* +0x214: 0=pending, 1=ok, 2=fail, 9=timeout */
+    uint32_t has_result;         /* +0x218 */
+    uint8_t  join_addr[6];       /* +0x21c: current BSSID */
+    uint8_t  pad[2];             /* +0x222 */
+} AppleAssocEvent27;
 
 _Static_assert(sizeof(AppleRequest) == 40 && offsetof(AppleRequest, data) == 32,
                "Apple80211 ioctl envelope");
@@ -124,6 +135,13 @@ _Static_assert(sizeof(AppleJoin) == 0x88 && offsetof(AppleJoin, key) == 0x48 &&
                sizeof(AppleLink) == 32 && sizeof(ApplePower) == 24 &&
                sizeof(AppleDriverAvailability) == APPLE_DRIVER_AVAIL_BYTES,
                "Apple80211 join/link/power/avail ABI");
+_Static_assert(sizeof(AppleAssocEvent27) == 548 &&
+               offsetof(AppleAssocEvent27, reserved) == 0x208 &&
+               offsetof(AppleAssocEvent27, reason) == 0x210 &&
+               offsetof(AppleAssocEvent27, result) == 0x214 &&
+               offsetof(AppleAssocEvent27, has_result) == 0x218 &&
+               offsetof(AppleAssocEvent27, join_addr) == 0x21c,
+               "macOS 27.3 ASSOC_DONE payload ABI");
 
 typedef struct {
     PeachAppleCopyInFn in_fn;
@@ -354,7 +372,12 @@ static int get(AppleRequest *r, const AppleIo *io)
     }
     case 19: {
         if (info.state == PeachNetFailed) return ENXIO;
-        ApplePower power = { .version = 1u, .radios = 1u, .state = { powered, 0u, 0u, 0u } };
+        /* Report the requested state: airportd issues SET 19 well before the
+         * firmware is ready (29 s vs 37.8 s) and adopts GET 19 as its view of
+         * power. The old code answered with hardware readiness (0) here and
+         * the SET path returned ENXIO, so airportd gave up powering the
+         * interface and never reached scan/join. */
+        ApplePower power = { .version = 1u, .radios = 1u, .state = { soft_on ? 1u : 0u, 0u, 0u, 0u } };
         int err = give_trunc(r, io, &power, sizeof(power));
         if (!err && info.powered) {
             char caller[32] = {0};
@@ -581,7 +604,6 @@ static int set(const AppleRequest *r, const AppleIo *io)
     }
     if (r->type == 19) {
         PeachNetInfo info; peach_net_info(&info);
-        if (info.state == PeachNetFailed || !info.powered) return ENXIO;
         unsigned want_on = 0u;
         if (r->length == 0u || !r->data) {
             want_on = r->value != 0 ? 1u : 0u;
@@ -605,7 +627,11 @@ static int set(const AppleRequest *r, const AppleIo *io)
             (void)peach_net_request(&leave_req);
         }
         post_power_event(want_on);
-        if (want_on) post_driver_available(1u);
+        /* Only announce DriverAvailable once the firmware is actually up;
+         * before that the attach-time publish_initial() / GET19 adoption
+         * posts it. The SET itself is accepted either way (macOS issues it
+         * before the driver is ready). */
+        if (want_on && info.powered) post_driver_available(1u);
         return 0;
     }
     /* macOS 27.3 airportd/CoreWiFi benign SET requests (verified in Opd2515WifiNet.cpp:923-940). */
@@ -678,6 +704,21 @@ void peach_apple80211_event(unsigned code)
         unsigned powered = (info.powered && apple_soft_power) ? 1u : 0u;
         lck_mtx_unlock(&apple_lock);
         post_power_event(powered);
+        return;
+    }
+    if (code == PeachAppleJoinDone) {
+        /* airportd's 27.3 join completion reads has_result/result/reason and
+         * the BSSID from this 548-byte payload (KEV class 6 is allowed up to
+         * MCLBYTES by native-wifi-association-event.patch). */
+        PeachNetInfo info;
+        AppleAssocEvent27 ev;
+        memset(&ev, 0, sizeof(ev));
+        peach_net_info(&info);
+        ev.result = (uint32_t)info.result;
+        ev.has_result = 1u;
+        memcpy(ev.attempts[0], info.current.bssid, 6u);
+        memcpy(ev.join_addr, info.current.bssid, 6u);
+        post(code, &ev, sizeof(ev));
         return;
     }
     post(code, NULL, 0);

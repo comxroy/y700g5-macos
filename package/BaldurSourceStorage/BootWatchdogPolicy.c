@@ -520,6 +520,10 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 
     if (enabled && key_count < 48u) {
         key_list[key_count++] = "com.apple.watchdogd";
+        /* Legacy label kept alongside by other ports: harmless when absent. */
+        if (key_count < 48u) {
+            key_list[key_count++] = "com.apple.watchdog";
+        }
     }
     if (no_spotlight) {
         for (unsigned i = 0; i < sizeof(kSpotlightJobs) / sizeof(kSpotlightJobs[0]) && key_count < 48u; ++i) {
@@ -577,22 +581,25 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     if (!error) {
         error = write_raw_file(p, scratch, path, bplist, bplist_len, 0, 0);
     }
+    /* macOS 27 launchd only consults disabled.plist while the legacy
+     * disabled.migrated marker is absent (UniXNU e5 round 71 device note:
+     * "launchd honors disabled.plist after removing disabled.migrated").
+     * Older ports seeded the marker here, which made the whole override a
+     * no-op: watchdogd, prngseedd/seputil, bluetoothd and the noisy jobs
+     * kept respawning every ~10 s. Never create it; remove a stale copy. */
     if (!error) {
         const char *marker = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
-        error = copyout(marker, scratch, strlen(marker) + 1);
-        if (!error) {
-            struct open_args mark = {
-                .path = scratch,
-                .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
-                .mode = 0644,
-            };
-            error = open(p, &mark, &result);
-            if (!error) {
-                struct close_args cl = { .fd = result };
-                error = sys_close(p, &cl, &result);
-            } else if (error == EEXIST) {
-                error = 0;
-            }
+        int uerr = -1;
+        if (copyout(marker, scratch, strlen(marker) + 1) == 0) {
+            struct unlink_args ua = { .path = scratch };
+            uerr = unlink(p, &ua, &result);
+        }
+        if (uerr == ENOENT) {
+            uerr = 0;
+        }
+        printf("BALDUR boot-policy: remove disabled.migrated -> %d\n", uerr);
+        if (uerr != 0) {
+            error = uerr;
         }
     }
     if (!error && no_noisy) {

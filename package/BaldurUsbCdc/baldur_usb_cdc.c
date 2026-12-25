@@ -1263,7 +1263,7 @@ handle_cmd_line (const char *line)
     return;
   }
   if (cmd_eq (line, "help")) {
-    ring_puts ("BALDUR_USB: commands: ping diag dmesg touch kbd type typeraw key screen cpu boost temp wifi wifiscan wifibss wifijoin wifileave edlprobe edl edl-legacy fastboot reboot host\r\n");
+    ring_puts ("BALDUR_USB: commands: ping diag dmesg touch kbd type typeraw key screen cpu boost temp wifi wifiscan wifibss wifijoin wifileave edlprobe edl edl-legacy fastboot reboot host bl rot ls cat stat ps\r\n");
     return;
   }
   if (cmd_eq (line, "cpu")) {
@@ -1687,6 +1687,39 @@ handle_cmd_line (const char *line)
     }
     return;
   }
+  if (cmd_prefix (line, "ls") || cmd_prefix (line, "cat") || cmd_prefix (line, "stat")) {
+    extern int baldur_shell_ls (const char *path) __attribute__((weak_import));
+    extern int baldur_shell_cat (const char *path) __attribute__((weak_import));
+    extern int baldur_shell_stat (const char *path) __attribute__((weak_import));
+    const char *spath = line;
+    while (*spath != ' ' && *spath != '\t' && *spath != 0) {
+      spath++;
+    }
+    while (*spath == ' ' || *spath == '\t') {
+      spath++;
+    }
+    int src = -1;
+    if ((line[0] == 'l' || line[0] == 'L') && &baldur_shell_ls != NULL) {
+      src = baldur_shell_ls (spath);
+    } else if ((line[0] == 'c' || line[0] == 'C') && &baldur_shell_cat != NULL) {
+      src = baldur_shell_cat (spath);
+    } else if ((line[0] == 's' || line[0] == 'S') && &baldur_shell_stat != NULL) {
+      src = baldur_shell_stat (spath);
+    }
+    ring_puts ("BALDUR_USB: shell rc=");
+    ring_sdec (src);
+    ring_puts ("\r\n");
+    return;
+  }
+  if (cmd_eq (line, "ps")) {
+    extern void baldur_dump_procs (void) __attribute__((weak_import));
+    if (&baldur_dump_procs != NULL) {
+      baldur_dump_procs ();
+    } else {
+      ring_puts ("BALDUR_USB: ps unavailable\r\n");
+    }
+    return;
+  }
   if (cmd_eq (line, "reboot")) {
     ring_puts ("BALDUR_USB: cold reboot (PSCI_SYSTEM_RESET)\r\n");
     drain (500000u);
@@ -1732,7 +1765,49 @@ handle_cmd_line (const char *line)
     }
     return;
   }
-  ring_puts ("BALDUR_USB: unknown command (try: help ping diag dmesg disp dpu bl touch wifi temp edlprobe edl fastboot reboot poweroff host)\r\n");
+  if (cmd_eq (line, "rot") || cmd_prefix (line, "rot")) {
+    extern unsigned baldur_gop_get_rotate (void) __attribute__((weak_import));
+    extern void baldur_gop_set_rotate (unsigned rot) __attribute__((weak_import));
+    extern unsigned baldur_touch_get_rotate (void) __attribute__((weak_import));
+    extern void baldur_touch_set_rotate (unsigned deg) __attribute__((weak_import));
+    const char *rarg = NULL;
+    if (cmd_prefix (line, "rot")) {
+      rarg = line + 3;
+      while (*rarg == ' ' || *rarg == '\t') {
+        rarg++;
+      }
+    }
+    if (rarg && *rarg >= '0' && *rarg <= '9') {
+      unsigned v = 0u;
+      while (*rarg >= '0' && *rarg <= '9') {
+        v = v * 10u + (unsigned)(*rarg++ - '0');
+      }
+      while (*rarg == ' ' || *rarg == '\t') {
+        rarg++;
+      }
+      if (*rarg == 0 && (v == 0u || v == 90u || v == 180u || v == 270u)) {
+        if (&baldur_gop_set_rotate != NULL) {
+          baldur_gop_set_rotate (v);
+        }
+        if (&baldur_touch_set_rotate != NULL) {
+          baldur_touch_set_rotate (v);
+        }
+        ring_puts ("BALDUR_USB: rot set=");
+        ring_dec ((uint64_t)v);
+        ring_puts ("\r\n");
+      } else {
+        ring_puts ("BALDUR_USB: rot arg must be 0|90|180|270\r\n");
+      }
+      return;
+    }
+    ring_puts ("BALDUR_USB: rot gop=");
+    ring_sdec (&baldur_gop_get_rotate != NULL ? (int32_t)baldur_gop_get_rotate () : -1);
+    ring_puts (" touch=");
+    ring_sdec (&baldur_touch_get_rotate != NULL ? (int32_t)baldur_touch_get_rotate () : -1);
+    ring_puts ("\r\n");
+    return;
+  }
+  ring_puts ("BALDUR_USB: unknown command (try: help ping diag dmesg disp dpu bl rot touch wifi temp edlprobe edl fastboot reboot poweroff host ls cat stat ps)\r\n");
 }
 
 /* Live-tail XNU's kernel msgbufp into the USB CDC ring so post-boot printf()/IOLog()

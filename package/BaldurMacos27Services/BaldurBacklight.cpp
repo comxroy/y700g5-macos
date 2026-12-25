@@ -73,8 +73,13 @@ constexpr uint32_t kGccQup2S4Rcgr = 0x1e504u;
 constexpr uint64_t kSePa = 0x00890000ull;
 constexpr uint32_t kSeLen = 0x4000u;
 constexpr uint8_t  kAw99706Addr = 0x76u;
+constexpr uint8_t  kAw99706Cfg0 = 0x00u; // dimming / fade config
+constexpr uint8_t  kAw99706Cfg1 = 0x01u; // switching frequency / current limit
+constexpr uint8_t  kAw99706Cfg2 = 0x02u; // full-scale current / headroom
 constexpr uint8_t  kAw99706Cfg4 = 0x04u; // BRT_MSB [3:0]
 constexpr uint8_t  kAw99706Cfg5 = 0x05u; // BRT_LSB [7:0]
+constexpr uint8_t  kAw99706CfgD = 0x0du; // enable / dimming mode (bit7 = on)
+constexpr uint8_t  kAw99706ChipId = 0x11u; // reads 0x07 on AW99706A
 
 // Qualcomm GENI QUPv3 I2C register offsets.
 constexpr uint32_t kGeniForceDefault  = 0x0020u;
@@ -104,13 +109,20 @@ constexpr uint32_t kGeniSIrqClear     = 0x0648u;
 constexpr uint32_t kGeniTxFifo0       = 0x0700u;
 constexpr uint32_t kGeniRxFifo0       = 0x0780u;
 constexpr uint32_t kGeniRxFifoStatus  = 0x0804u;
+constexpr uint32_t kGeniTxWatermark   = 0x080cu;
+constexpr uint32_t kGeniRxWatermark   = 0x0810u;
+constexpr uint32_t kGeniRxRfrWm       = 0x0814u;
+constexpr uint32_t kGeniHwParam1      = 0x0e28u;
 constexpr uint32_t kGeniGsiEventEn    = 0x0e18u;
 constexpr uint32_t kGeniIrqEn         = 0x0e1cu;
 constexpr uint32_t kGeniDmaGenCfg     = 0x0e30u;
 
 constexpr uint32_t kGeniProtoI2c      = 3u;
-constexpr uint32_t kGeniPack8Cfg0     = 0x0004380eu;
-constexpr uint32_t kGeniPack8Cfg1     = 0x000c3e0eu;
+// GENI SE packing for I2C: geni_se_config_packing(se, 8, 4, true, true, true)
+// (msb_to_lsb=true). The old 0x0004380e/0x000c3e0e pair is the UART LSB-first
+// layout and makes every register byte come back bit-reversed.
+constexpr uint32_t kGeniPack8Cfg0     = 0x0007f8feu;
+constexpr uint32_t kGeniPack8Cfg1     = 0x000ffefeu;
 constexpr uint32_t kI2cCmdWrite       = 1u;
 constexpr uint32_t kI2cCmdRead        = 2u;
 constexpr uint32_t kI2cStopStretch    = 1u << 2;
@@ -119,6 +131,32 @@ constexpr uint32_t kMIrqNack          = 1u << 10;
 constexpr uint32_t kMIrqBusProto      = 1u << 12;
 constexpr uint32_t kMIrqArbLost       = 1u << 13;
 constexpr uint32_t kMIrqErrMask       = (1u << 1) | (1u << 2) | (1u << 3) | kMIrqNack | kMIrqBusProto | kMIrqArbLost;
+
+// TLMM pin page for QUP2 SE4 (i2c12): GPIO208 = SDA at 0x0f1d0000,
+// GPIO209 = SCL at +0x1000. Stock DTS muxes both to function 1 (qup2_se4_l0 /
+// l1) with pull-up, 2 mA drive and the I2C pull bit; UEFI leaves them alone,
+// so the GENI block sees a floating bus until this is programmed.
+constexpr uint64_t kTlmmI2cPa   = 0x0f1d0000ull;
+constexpr uint32_t kTlmmI2cLen  = 0x2000u;
+constexpr uint32_t kTlmmI2cCtl  = 0x00002007u; // pull-up[1:0]=3, func[5:2]=1, drive[8:6]=0, OE=0, i2c_pull[13]=1
+constexpr uint32_t kTlmmCtlMask = 0x000003ffu;
+constexpr uint32_t kTlmmEgpioPresent = 1u << 11;
+constexpr uint32_t kTlmmEgpioEnable  = 1u << 12;
+
+// AW99706A HWEN = PMK8850 SPMI GPIO9: PPID 0x590 (SID 5, peripheral 0x90),
+// register block at offset 0x9000 inside that peripheral (index 8 = gpio9).
+constexpr uint64_t kSpmiMapPa = 0x0c403000ull;
+constexpr uint64_t kSpmiOwnPa = 0x0c42a000ull;
+constexpr uint64_t kSpmiObsPa = 0x0c4c0000ull;
+constexpr uint64_t kSpmiRwPa  = 0x0c900000ull;
+constexpr uint32_t kSpmiMapLen = 0x8000u;
+constexpr uint32_t kSpmiObsLen = 0x40000u;
+constexpr uint32_t kSpmiRwLen  = 0x40000u;
+constexpr uint16_t kPmicGpioHwenPpid = 0x0590u;
+constexpr uint8_t kPmicGpioRegType = 0x04u, kPmicGpioRegSubtype = 0x05u, kPmicGpioRegRtSts = 0x10u,
+                  kPmicGpioRegModeCtl = 0x40u, kPmicGpioRegVinCtl = 0x41u, kPmicGpioRegPullCtl = 0x42u,
+                  kPmicGpioRegInCtl = 0x43u, kPmicGpioRegOutSrc = 0x44u, kPmicGpioRegOutCtl = 0x45u,
+                  kPmicGpioRegEnCtl = 0x46u, kPmicGpioRegAnaPass = 0x4au;
 
 constexpr uint32_t clampPct(int pct) {
     return pct < static_cast<int>(kMinPct) ? kMinPct : (pct > 100 ? 100u : static_cast<uint32_t>(pct));
@@ -280,6 +318,133 @@ int i2cRegWrite(uint8_t addr, uint8_t reg, uint8_t val) {
     return i2cXferWrite(addr, pkt, 2u, false);
 }
 
+// ---- TLMM i2c12 pinmux + SPMI HWEN -----------------------------------------
+IOMemoryMap *gTlmmMap = nullptr;
+volatile uint8_t *gTlmmVa = nullptr;
+IOMemoryMap *gSpmiMap = nullptr, *gSpmiOwn = nullptr, *gSpmiObs = nullptr, *gSpmiRw = nullptr;
+volatile uint8_t *gSpmiMapVa = nullptr, *gSpmiOwnVa = nullptr, *gSpmiObsVa = nullptr, *gSpmiRwVa = nullptr;
+
+bool mapIoOnce(uint64_t pa, uint32_t len, IOMemoryMap **outMap, volatile uint8_t **outVa) {
+    if (*outVa) return true;
+    IODeviceMemory *mem = IODeviceMemory::withRange(pa, len);
+    if (!mem) return false;
+    IOMemoryMap *m = mem->map(kIOMapInhibitCache);
+    mem->release();
+    if (!m || !m->getVirtualAddress()) {
+        if (m) m->release();
+        return false;
+    }
+    *outMap = m;
+    *outVa = reinterpret_cast<volatile uint8_t *>(m->getVirtualAddress());
+    return true;
+}
+
+bool backlightMuxI2c() {
+    if (!mapIoOnce(kTlmmI2cPa, kTlmmI2cLen, &gTlmmMap, &gTlmmVa)) {
+        printf("BALDUR Backlight: TLMM i2c12 pinmux map failed\n");
+        return false;
+    }
+    for (uint32_t pin = 0; pin < 2u; ++pin) {
+        const uint32_t off = pin * 0x1000u;
+        const uint32_t old = rd32(gTlmmVa, off);
+        uint32_t v = (old & ~kTlmmCtlMask) | kTlmmI2cCtl;
+        if (old & kTlmmEgpioPresent) v |= kTlmmEgpioEnable;
+        wr32(gTlmmVa, off, v);
+        printf("BALDUR Backlight: TLMM gpio%u ctl %08x -> %08x\n", 208u + pin, old, v);
+    }
+    return true;
+}
+
+int spmiRwWait(uint32_t off) {
+    for (unsigned i = 0; i < 2000u; ++i) {
+        const uint32_t st = rd32(gSpmiRwVa, off + 0x08u);
+        if (st & 1u) return (st & 0x5eu) ? -5 : 0;
+        IODelay(1);
+    }
+    return -110;
+}
+
+int spmiWriteByte(uint16_t apid, uint8_t reg, uint8_t val) {
+    if (!gSpmiRwVa) return -19;
+    const uint32_t off = 0x200u * static_cast<uint32_t>(apid);
+    int rc = spmiRwWait(off);
+    if (rc) return rc;
+    wr32(gSpmiRwVa, off + 0x10u, val);                      // WDATA0
+    wr32(gSpmiRwVa, off + 0x00u, static_cast<uint32_t>(reg) << 4); // EXT_WRITEL, 1 byte
+    return spmiRwWait(off);
+}
+
+int spmiReadByte(uint16_t apid, uint8_t reg, uint8_t *out) {
+    if (!gSpmiObsVa || !out) return -19;
+    const uint32_t off = 0x20u * static_cast<uint32_t>(apid);
+    wr32(gSpmiObsVa, off, (1u << 27) | (static_cast<uint32_t>(reg) << 4)); // EXT_READL, 1 byte
+    for (unsigned i = 0; i < 1000u; ++i) {
+        const uint32_t st = rd32(gSpmiObsVa, off + 0x08u);
+        if (st & 1u) {
+            if (st & 0x0eu) return -5;
+            *out = static_cast<uint8_t>(rd32(gSpmiObsVa, off + 0x18u));
+            return 0;
+        }
+        IODelay(1);
+    }
+    return -110;
+}
+
+// Drive PMK8850 GPIO9 high through the SPMI arbiter (same fields Linux
+// pinctrl-spmi-gpio writes for the stock bl_active pinctrl state).
+bool backlightHwenOn() {
+    if (!mapIoOnce(kSpmiMapPa, kSpmiMapLen, &gSpmiMap, &gSpmiMapVa) ||
+        !mapIoOnce(kSpmiOwnPa, kSpmiMapLen, &gSpmiOwn, &gSpmiOwnVa) ||
+        !mapIoOnce(kSpmiObsPa, kSpmiObsLen, &gSpmiObs, &gSpmiObsVa) ||
+        !mapIoOnce(kSpmiRwPa, kSpmiRwLen, &gSpmiRw, &gSpmiRwVa)) {
+        printf("BALDUR Backlight: SPMI arbiter map failed\n");
+        return false;
+    }
+    uint16_t apid = 0xffffu;
+    for (uint32_t i = 0; i < 512u; ++i) {
+        if ((rd32(gSpmiMapVa, 4u * i) & 0x1fffu) != kPmicGpioHwenPpid) continue;
+        if ((rd32(gSpmiOwnVa, 4u * i) & 7u) != 0u) continue;
+        apid = static_cast<uint16_t>(i);
+        break;
+    }
+    if (apid == 0xffffu) {
+        printf("BALDUR Backlight: HWEN SPMI PPID 0x590 not found\n");
+        return false;
+    }
+    uint8_t type = 0, subtype = 0, mode = 0, vin = 0, en = 0, rts = 0, outctl = 0;
+    (void)spmiReadByte(apid, kPmicGpioRegType, &type);
+    (void)spmiReadByte(apid, kPmicGpioRegSubtype, &subtype);
+    (void)spmiReadByte(apid, kPmicGpioRegModeCtl, &mode);
+    (void)spmiReadByte(apid, kPmicGpioRegVinCtl, &vin);
+    (void)spmiReadByte(apid, kPmicGpioRegOutCtl, &outctl);
+    (void)spmiReadByte(apid, kPmicGpioRegEnCtl, &en);
+    (void)spmiReadByte(apid, kPmicGpioRegRtSts, &rts);
+    const bool lv = subtype >= 0x10u && subtype <= 0x15u;
+    int rc = spmiWriteByte(apid, kPmicGpioRegVinCtl, 0x00u);       // power source 0 (stock bl_active)
+    if (!rc) rc = spmiWriteByte(apid, kPmicGpioRegPullCtl, 0x05u); // pull none
+    if (!rc) rc = spmiWriteByte(apid, kPmicGpioRegOutCtl, 0x02u);  // push-pull, medium drive
+    if (!rc) rc = spmiWriteByte(apid, kPmicGpioRegInCtl, 0x00u);   // dtest off
+    if (!rc && lv) {
+        rc = spmiWriteByte(apid, kPmicGpioRegModeCtl, 0x01u);      // output
+        if (!rc) rc = spmiWriteByte(apid, kPmicGpioRegAnaPass, 0x00u);
+        if (!rc) rc = spmiWriteByte(apid, kPmicGpioRegOutSrc, 0x80u); // normal source, output high
+    } else if (!rc) {
+        rc = spmiWriteByte(apid, kPmicGpioRegModeCtl, 0x11u);      // output, normal, high
+    }
+    if (!rc) rc = spmiWriteByte(apid, kPmicGpioRegEnCtl, 0x80u);   // master enable
+    IODelay(2000);
+    uint8_t mode2 = 0, en2 = 0, rts2 = 0;
+    (void)spmiReadByte(apid, kPmicGpioRegModeCtl, &mode2);
+    (void)spmiReadByte(apid, kPmicGpioRegEnCtl, &en2);
+    (void)spmiReadByte(apid, kPmicGpioRegRtSts, &rts2);
+    printf("BALDUR Backlight: HWEN gpio9 apid=%u type=%02x sub=%02x lv=%u "
+           "old[mode=%02x vin=%02x outc=%02x en=%02x rts=%02x] rc=%d "
+           "new[mode=%02x en=%02x rts=%02x]\n",
+           (unsigned)apid, type, subtype, lv ? 1u : 0u, mode, vin, outctl, en, rts, rc,
+           mode2, en2, rts2);
+    return rc == 0;
+}
+
 int hwWriteRaw(uint32_t raw) {
     if (!__atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE) || !gI2cLock) {
         return -19;
@@ -417,21 +582,28 @@ extern "C" void baldur_backlight_hw_init(void)
     if (__atomic_exchange_n(&gHwInited, 1u, __ATOMIC_ACQ_REL)) {
         return;
     }
-    gI2cLock = IOLockAlloc();
     if (!gI2cLock) {
+        gI2cLock = IOLockAlloc();
+    }
+    if (!gI2cLock) {
+        __atomic_store_n(&gHwInited, 0u, __ATOMIC_RELEASE);
         return;
     }
 
     // 1. Enable QUP2 wrapper + SE4 (i2c12) clocks via SM8850P GCC vote 0x52010.
-    IODeviceMemory *gccMem = IODeviceMemory::withRange(kGccPa, kGccLen);
-    if (!gccMem) {
-        printf("BALDUR Backlight: GCC range failed\n");
-        return;
+    if (!gGccMap) {
+        IODeviceMemory *gccMem = IODeviceMemory::withRange(kGccPa, kGccLen);
+        if (!gccMem) {
+            printf("BALDUR Backlight: GCC range failed\n");
+            __atomic_store_n(&gHwInited, 0u, __ATOMIC_RELEASE);
+            return;
+        }
+        gGccMap = gccMem->map(kIOMapInhibitCache);
+        gccMem->release();
     }
-    gGccMap = gccMem->map(kIOMapInhibitCache);
-    gccMem->release();
     if (!gGccMap || !gGccMap->getVirtualAddress()) {
         printf("BALDUR Backlight: GCC map failed\n");
+        __atomic_store_n(&gHwInited, 0u, __ATOMIC_RELEASE);
         return;
     }
     volatile uint8_t *gcc = reinterpret_cast<volatile uint8_t *>(gGccMap->getVirtualAddress());
@@ -455,15 +627,19 @@ extern "C" void baldur_backlight_hw_init(void)
     }
 
     // 2. Map QUP2 SE4 (i2c12 @ 0x00890000) and verify GENI I2C FIFO availability.
-    IODeviceMemory *seMem = IODeviceMemory::withRange(kSePa, kSeLen);
-    if (!seMem) {
-        printf("BALDUR Backlight: SE4 range failed\n");
-        return;
+    if (!gSeMap) {
+        IODeviceMemory *seMem = IODeviceMemory::withRange(kSePa, kSeLen);
+        if (!seMem) {
+            printf("BALDUR Backlight: SE4 range failed\n");
+            __atomic_store_n(&gHwInited, 0u, __ATOMIC_RELEASE);
+            return;
+        }
+        gSeMap = seMem->map(kIOMapInhibitCache);
+        seMem->release();
     }
-    gSeMap = seMem->map(kIOMapInhibitCache);
-    seMem->release();
     if (!gSeMap || !gSeMap->getVirtualAddress()) {
         printf("BALDUR Backlight: SE4 map failed\n");
+        __atomic_store_n(&gHwInited, 0u, __ATOMIC_RELEASE);
         return;
     }
     gSeVa = reinterpret_cast<volatile uint8_t *>(gSeMap->getVirtualAddress());
@@ -473,11 +649,20 @@ extern "C" void baldur_backlight_hw_init(void)
     if (proto != kGeniProtoI2c || (gIfDis & 1u) != 0u) {
         printf("BALDUR Backlight: QUP2 SE4 unsupported fw=%08x proto=%u if_dis=%08x\n",
                gFwRev, proto, gIfDis);
+        __atomic_store_n(&gHwInited, 0u, __ATOMIC_RELEASE);
         return;
     }
 
+    // 2b. Route GPIO208/209 to QUP2 SE4 (function 1, pull-up, I2C pull) and
+    // drive the AW99706A HWEN pin (PMK8850 SPMI GPIO9) high. Neither is done
+    // by the bootloader, so the bus stays dead without this.
+    (void)backlightMuxI2c();
+    (void)backlightHwenOn();
+    IODelay(2000);
+
     if (!i2cWaitIdle()) {
         printf("BALDUR Backlight: QUP2 SE4 busy\n");
+        __atomic_store_n(&gHwInited, 0u, __ATOMIC_RELEASE);
         return;
     }
     wr32(gSeVa, kGeniGsiEventEn, 0u);
@@ -496,6 +681,11 @@ extern "C" void baldur_backlight_hw_init(void)
     wr32(gSeVa, kGeniRxPack0, kGeniPack8Cfg0);
     wr32(gSeVa, kGeniRxPack1, kGeniPack8Cfg1);
     wr32(gSeVa, kGeniByteGran, 0u);
+    uint32_t rxDepth = (rd32(gSeVa, kGeniHwParam1) >> 16) & 0xffu;
+    if (rxDepth <= 2u) rxDepth = 16u;
+    wr32(gSeVa, kGeniTxWatermark, 1u);
+    wr32(gSeVa, kGeniRxWatermark, 1u);
+    wr32(gSeVa, kGeniRxRfrWm, rxDepth - 2u);
 
     // Preserve UEFI's I2C timing if already programmed; otherwise configure 400 kHz from 19.2 MHz.
     if ((rd32(gSeVa, kGeniSerMClkCfg) & 1u) == 0u || rd32(gSeVa, kI2cSclCounters) == 0u) {
@@ -511,16 +701,37 @@ extern "C" void baldur_backlight_hw_init(void)
     gBootCfg4 = c4;
     gBootCfg5 = c5;
     if (r5 != 0) {
-        printf("BALDUR Backlight: AW99706A@0x76 probe failed r4=%d r5=%d fw=%08x\n", r4, r5, gFwRev);
+        printf("BALDUR Backlight: AW99706A@0x76 probe failed r4=%d r5=%d fw=%08x (will retry)\n", r4, r5, gFwRev);
+        __atomic_store_n(&gHwInited, 0u, __ATOMIC_RELEASE);
         return;
     }
-    const uint32_t raw = ((static_cast<uint32_t>(c4) & 0x0fu) << 8) | c5;
-    const int pct = static_cast<int>(clampPct(static_cast<int>((raw * 100u + kMaxRaw / 2u) / kMaxRaw)));
+    // 4. Full AW99706A init (Linux aw99706.c defaults): dimming config, current,
+    // headroom and the init-register sequence. The old driver only ever poked
+    // CFG4/CFG5, so the chip stayed in its power-on state.
+    uint8_t chipId = 0;
+    const int rid = i2cRegRead(kAw99706Addr, kAw99706ChipId, &chipId);
+    int ir = i2cRegWrite(kAw99706Addr, kAw99706Cfg0, 0x65u);
+    if (!ir) ir = i2cRegWrite(kAw99706Addr, kAw99706Cfg1, 0x39u);
+    if (!ir) ir = i2cRegWrite(kAw99706Addr, kAw99706Cfg2, 0x2eu);
+    static constexpr uint8_t kInitSeq[][2] = {
+        {0x0du, 0x00u}, {0x0cu, 0x48u}, {0x06u, 0x99u}, {0x07u, 0x05u}, {kAw99706CfgD, 0xf8u},
+    };
+    for (unsigned i = 0; i < sizeof(kInitSeq) / sizeof(kInitSeq[0]); ++i) {
+        if (!ir) ir = i2cRegWrite(kAw99706Addr, kInitSeq[i][0], kInitSeq[i][1]);
+    }
+    if (rid != 0 || ir != 0) {
+        printf("BALDUR Backlight: AW99706A init failed chip=%02x rid=%d rc=%d (will retry)\n", chipId, rid, ir);
+        __atomic_store_n(&gHwInited, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint32_t raw = rawFromPct(static_cast<int>(__atomic_load_n(&gCurPct, __ATOMIC_ACQUIRE)));
+    const int pct = static_cast<int>(clampPct(static_cast<int>(__atomic_load_n(&gCurPct, __ATOMIC_ACQUIRE))));
     __atomic_store_n(&gCurRaw, raw, __ATOMIC_RELEASE);
     __atomic_store_n(&gCurPct, pct, __ATOMIC_RELEASE);
     __atomic_store_n(&gHwReady, 1u, __ATOMIC_RELEASE);
-    printf("BALDUR Backlight: AW99706A@0x76 online (fw=%08x cfg4=%02x cfg5=%02x raw=%u pct=%d%%)\n",
-           gFwRev, c4, c5, raw, pct);
+    const int wr = hwWriteRaw(raw);
+    printf("BALDUR Backlight: AW99706A@0x76 online (fw=%08x chip=%02x boot_cfg4=%02x boot_cfg5=%02x "
+           "raw=%u pct=%d%% wr=%d)\n", gFwRev, chipId, c4, c5, raw, pct, wr);
 }
 
 extern "C" int baldur_backlight_get_pct(void)
