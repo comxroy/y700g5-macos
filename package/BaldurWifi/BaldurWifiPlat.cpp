@@ -9,6 +9,7 @@
 #include <libkern/libkern.h>
 #include <mach/vm_types.h>
 #include <pexpert/pexpert.h>
+#include <vm/pmap.h>
 #include <stdint.h>
 #include <string.h>
 

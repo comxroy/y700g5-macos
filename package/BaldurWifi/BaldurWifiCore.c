@@ -29,6 +29,8 @@
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <vm/pmap.h>
+#include <vm/vm_kern.h>
 #include <stdarg.h>
 #include <libkern/libkern.h>
 #include "BaldurWifi.h"
