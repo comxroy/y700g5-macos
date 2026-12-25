@@ -28,6 +28,7 @@ def main() -> None:
     device, tree, framework, _ = resolve_context()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     record = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
+    bsd_record = load_compile_record(tree, "bsd/DEVELOPMENT/kern_exec.o.json")
 
     aks_dir = framework / "drivers/AppleKeyStoreState"
     aes_dir = framework / "drivers/SoftwareAES"
@@ -151,7 +152,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (svc_dir / "BaldurAddonFw.cpp", []),
         (svc_dir / "BaldurCpuThermal.cpp", []),
         (svc_dir / "BaldurBacklight.cpp", []),
-        (svc_dir / "BaldurControlSysctl.cpp", []),
+        (svc_dir / "BaldurControlSysctl.c", []),
         (svc_dir / "NativeSoftGpu.cpp", []),
         (svc_dir / "Macos27Services.cpp", []),
     ]
@@ -159,8 +160,9 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
     objects: list[Path] = []
     for path, extra in sources:
         obj = output / (path.stem + ".o")
-        cmd = build_compile_cmd(record, path, obj, includes, extra)
-        res = subprocess.run(cmd, cwd=record["directory"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        rec = bsd_record if path.suffix == ".c" else record
+        cmd = build_compile_cmd(rec, path, obj, includes, extra)
+        res = subprocess.run(cmd, cwd=rec["directory"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (output / f"{path.stem}.log").write_text(res.stdout)
         if res.returncode:
             raise SystemExit(f"{path.name} compile failed:\n{res.stdout[-6000:]}")

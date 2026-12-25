@@ -196,7 +196,7 @@ final class Y700State: ObservableObject {
             }
         }
         if kr == KERN_SUCCESS {
-            let page = UInt64(vm_kernel_page_size)
+            let page = UInt64(max(4096, Int(getpagesize())))
             let used = (UInt64(stats.active_count) + UInt64(stats.wire_count) + UInt64(stats.compressor_page_count)) * page
             s.memUsedGB = Double(used) / (1024.0 * 1024.0 * 1024.0)
             s.memPercent = total > 0 ? Int((Double(used) / Double(total)) * 100.0) : 0
@@ -251,6 +251,18 @@ struct GlassCard<Content: View>: View {
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
     }
 }
+
+struct RotOption: Identifiable {
+    let id: Int
+    let label: String
+}
+
+private let kRotOptions: [RotOption] = [
+    RotOption(id: 0, label: "0° 竖屏"),
+    RotOption(id: 90, label: "90° 横屏"),
+    RotOption(id: 180, label: "180°"),
+    RotOption(id: 270, label: "270°"),
+]
 
 // MARK: - Control Center Popover View
 
@@ -343,12 +355,12 @@ struct ControlPopoverView: View {
                         Button(action: { BaldurBridge.sendPreset(2) }) { Image(systemName: "magnifyingglass") }.buttonStyle(.bordered).controlSize(.mini)
                     }
                     HStack(spacing: 6) {
-                        ForEach([(0, "0° 竖屏"), (90, "90° 横屏"), (180, "180°"), (270, "270°")], id: \.0) { deg, lbl in
-                            Button(lbl) { state.setRotation(deg) }
-                                .font(.system(size: 11, weight: state.rotationDeg == deg ? .semibold : .regular))
+                        ForEach(kRotOptions) { opt in
+                            Button(opt.label) { state.setRotation(opt.id) }
+                                .font(.system(size: 11, weight: state.rotationDeg == opt.id ? .semibold : .regular))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 5)
-                                .background(state.rotationDeg == deg ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.08),
+                                .background(state.rotationDeg == opt.id ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.08),
                                             in: RoundedRectangle(cornerRadius: 8))
                                 .buttonStyle(.plain)
                         }
