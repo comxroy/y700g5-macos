@@ -299,16 +299,15 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
     }
     int32_t result = 0;
     const char *marker = "/private/var/db/.baldur_tablet_ui_v3";
+    int already_seeded = 0;
     if (mode == 1u && copyout(marker, scratch, strlen(marker) + 1) == 0) {
         struct open_args chk = { .path = scratch, .flags = O_RDONLY, .mode = 0 };
         if (open(p, &chk, &result) == 0 && result >= 0) {
             struct close_args cl = { .fd = result };
             (void)sys_close(p, &cl, &result);
-            printf("BALDUR tablet-ui: already seeded (%s)\n", marker);
-            return;
+            already_seeded = 1;
         }
     }
-
     static const char kScreensaverPlist[] =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -333,6 +332,7 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
         "<plist version=\"1.0\"><dict>"
         "<key>autoLoginUser</key><string>admin</string>"
+        "<key>autoLoginUserScreenLocked</key><false/>"
         "<key>AccessibilityKeyboardEnabled</key><true/>"
         "<key>accessibilitySettings</key><dict>"
         "<key>AssistiveControlType</key><integer>2</integer>"
@@ -383,6 +383,19 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
         "<key>Sleep On Power Button</key><integer>0</integer>"
         "</dict>"
         "</dict></dict></plist>\n";
+
+    /* The login window flips autoLoginUserScreenLocked back to true whenever the
+     * console session locks, and a locked console cannot be opened without a
+     * hardware keyboard. Refresh the loginwindow defaults on every boot so the
+     * automatic login always lands on an unlocked desktop. The remaining seed
+     * items below (screensaver, keyboard type, crash reporter...) stay one-shot. */
+    if (already_seeded) {
+        int e_lw_refresh = write_plist_file(p, scratch,
+                                            "/Library/Preferences/com.apple.loginwindow.plist",
+                                            kLoginWindowPlist, 0, 0);
+        printf("BALDUR tablet-ui: refreshed loginwindow plist -> %d\n", e_lw_refresh);
+        return;
+    }
 
     /* Ensure /Users/admin/Library/Preferences exists if /Users/admin exists. */
     const char *dirs[] = {
