@@ -38,6 +38,7 @@ extern "C" IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), vo
 extern "C" int baldur_gop_is_soft_blank(void) __attribute__((weak_import));
 extern "C" void baldur_gop_set_soft_blank(int blank) __attribute__((weak_import));
 extern "C" int baldur_kbd_key(uint8_t usage, uint8_t mods) __attribute__((weak_import));
+extern "C" void baldur_cpu_input_boost(void) __attribute__((weak_import));
 
 namespace {
 
@@ -1719,6 +1720,9 @@ void touchWorker(void *, wait_result_t)
             }
 
             if (count > 0u) {
+                if (baldur_cpu_input_boost) {
+                    baldur_cpu_input_boost();
+                }
                 if (baldur_gop_is_soft_blank && baldur_gop_set_soft_blank && baldur_gop_is_soft_blank()) {
                     baldur_gop_set_soft_blank(0);
                     if (baldur_kbd_key) {

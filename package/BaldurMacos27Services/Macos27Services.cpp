@@ -5,10 +5,13 @@
 //   - Synthetic en0 Ethernet (for IOTimeSyncFamily / clocksyncd / WindowServer)
 //   - NativeSoftGpu (Stage 2 CPU Metal accelerator for WindowServer bring-up)
 //   - GopDisplay (macOS 27.3 IOMobileFramebufferLegacy 1904x3040 scanout)
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
 #include <libkern/OSKextLib.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSString.h>
 #include <mach/kmod.h>
@@ -30,6 +33,7 @@ extern "C" void native_baldur_a840_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_touch_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_usbhost_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_wifi_start(void) __attribute__((weak_import));
+extern "C" void native_baldur_cpu_thermal_start(void);
 extern "C" int baldur_a840_ready(void) __attribute__((weak_import));
 extern "C" int baldur_a840_accel_ready(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_chip_id(void) __attribute__((weak_import));
@@ -240,8 +244,71 @@ extern "C" const OSMetaClass *native_baldur_accel_parent(void)
     return gAccelParent;
 }
 
+static void seedPlatformIdentity(void)
+{
+    uint64_t chip = 0x0807f6e5d4c3b2a1ull;
+    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+        if (id && id->getLength() >= sizeof(chip)) {
+            memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));
+        }
+        chosen->release();
+    }
+    static const char kAlnum[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const uint32_t base = static_cast<uint32_t>(sizeof(kAlnum) - 1u);
+    auto gen = [&](char *dst, unsigned len, uint64_t salt) {
+        uint64_t x = chip ^ salt;
+        for (unsigned i = 0; i < len; ++i) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            dst[i] = kAlnum[(x * 2685821657736338717ull) % base];
+        }
+        dst[len] = '\0';
+    };
+    char serial[11];
+    char mlb[18];
+    serial[0] = 'C';
+    serial[1] = '0';
+    serial[2] = '2';
+    gen(serial + 3, 7u, 0x59373030534552ull);
+    mlb[0] = 'C';
+    mlb[1] = '0';
+    mlb[2] = '2';
+    gen(mlb + 3, 14u, 0x593730304d4c42ull);
+
+    if (IORegistryEntry *dtRoot = IORegistryEntry::fromPath("/", gIODTPlane)) {
+        if (!dtRoot->getProperty("serial-number")) {
+            OSData *sd = OSData::withBytes(serial, sizeof(serial));
+            if (sd) { dtRoot->setProperty("serial-number", sd); sd->release(); }
+        }
+        if (!dtRoot->getProperty("mlb-serial-number")) {
+            OSData *md = OSData::withBytes(mlb, sizeof(mlb));
+            if (md) { dtRoot->setProperty("mlb-serial-number", md); md->release(); }
+        }
+        dtRoot->release();
+    }
+    if (IOService *pe = IOService::getPlatform()) {
+        if (!pe->getProperty("IOPlatformSerialNumber")) {
+            pe->setProperty("IOPlatformSerialNumber", serial);
+        }
+        if (!pe->getProperty("IOPlatformUUID")) {
+            char uuid[37];
+            snprintf(uuid, sizeof(uuid), "%08X-%04X-4%03X-8%03X-%012llX",
+                     static_cast<unsigned>((chip >> 32) ^ 0x59373030u),
+                     static_cast<unsigned>((chip >> 16) & 0xffffu),
+                     static_cast<unsigned>(chip & 0x0fffu),
+                     static_cast<unsigned>((chip >> 48) & 0x0fffu),
+                     static_cast<unsigned long long>((chip ^ 0x42414c445552ull) & 0xffffffffffffull));
+            pe->setProperty("IOPlatformUUID", uuid);
+        }
+    }
+    printf("BALDUR Services: identity serial=%s mlb=%s\n", serial, mlb);
+}
+
 extern "C" void native_baldur_services_start(void)
 {
+    seedPlatformIdentity();
     if (__atomic_exchange_n(&gServicesStarted, 1u, __ATOMIC_ACQ_REL)) {
         return;
     }
@@ -327,6 +394,8 @@ extern "C" void native_baldur_services_start(void)
     if (native_baldur_wifi_start) {
         native_baldur_wifi_start();
     }
+
+    native_baldur_cpu_thermal_start();
 
     if (baldur_ethernet_probe) {
         baldur_ethernet_probe();

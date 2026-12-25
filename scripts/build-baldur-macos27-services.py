@@ -143,6 +143,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (svc_dir / "AppleKeyStoreHooks.cpp", []),
         (svc_dir / "BaldurEthernet.cpp", []),
         (svc_dir / "BaldurAddonFw.cpp", []),
+        (svc_dir / "BaldurCpuThermal.cpp", []),
         (svc_dir / "NativeSoftGpu.cpp", []),
         (svc_dir / "Macos27Services.cpp", []),
     ]

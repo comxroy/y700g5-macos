@@ -30,6 +30,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" int baldur_gop_toggle_soft_blank(void) __attribute__((weak_import));
 extern "C" void baldur_gop_set_soft_blank(int blank) __attribute__((weak_import));
 extern "C" int baldur_gop_is_soft_blank(void) __attribute__((weak_import));
+extern "C" void baldur_cpu_input_boost(void) __attribute__((weak_import));
 
 namespace {
 
@@ -432,6 +433,9 @@ void kbdButtonsWorker(void *, wait_result_t)
         KbdEvent ev;
         while (dequeueEvent(ev)) {
             didWork = true;
+            if (baldur_cpu_input_boost) {
+                baldur_cpu_input_boost();
+            }
             if (ev.kind == 1u) {
                 sendKbdReport(hidDev, kbdDesc, kbdBuf, ev.mods, ev.usage);
                 IOSleep(14);

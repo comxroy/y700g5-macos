@@ -897,6 +897,12 @@ extern void baldur_kbd_diag (uint32_t *out_ready, uint32_t *out_btn_live,
 extern void baldur_gop_set_soft_blank (int blank) __attribute__((weak_import));
 extern int baldur_gop_is_soft_blank (void) __attribute__((weak_import));
 extern int baldur_gop_toggle_soft_blank (void) __attribute__((weak_import));
+extern void baldur_cpu_diag (uint32_t *out_mode, uint32_t *out_ready,
+                             int32_t *out_m0, int32_t *out_m1,
+                             uint32_t *out_mhz0, uint32_t *out_mhz1,
+                             uint32_t *out_therm, uint64_t *out_boosts,
+                             uint32_t *out_changes) __attribute__((weak_import));
+extern void baldur_cpu_input_boost (void) __attribute__((weak_import));
 
 /* SM8850P TSENS read-only junction temperature telemetry (tsens1/3/5). */
 static vm_offset_t tsens_va[3];
@@ -1142,7 +1148,44 @@ handle_cmd_line (const char *line)
     return;
   }
   if (cmd_eq (line, "help")) {
-    ring_puts ("BALDUR_USB: commands: ping diag dmesg touch kbd type typeraw key screen temp wifi wifiscan wifibss wifijoin wifileave edlprobe edl edl-legacy fastboot reboot host\r\n");
+    ring_puts ("BALDUR_USB: commands: ping diag dmesg touch kbd type typeraw key screen cpu boost temp wifi wifiscan wifibss wifijoin wifileave edlprobe edl edl-legacy fastboot reboot host\r\n");
+    return;
+  }
+  if (cmd_eq (line, "cpu")) {
+    uint32_t cmode = 0, cready = 0, mhz0 = 0, mhz1 = 0, therm = 0, chg = 0;
+    int32_t m0 = -1, m1 = -1;
+    uint64_t boosts = 0;
+    if (baldur_cpu_diag != NULL) {
+      baldur_cpu_diag (&cmode, &cready, &m0, &m1, &mhz0, &mhz1, &therm, &boosts, &chg);
+    }
+    ring_puts ("BALDUR_USB: cpu mode=");
+    ring_dec (cmode);
+    ring_puts (" ready=");
+    ring_dec (cready);
+    ring_puts (" method=");
+    ring_sdec (m0);
+    ring_put ('/');
+    ring_sdec (m1);
+    ring_puts (" mhz=");
+    ring_dec (mhz0);
+    ring_put ('/');
+    ring_dec (mhz1);
+    ring_puts (" therm=");
+    ring_dec (therm);
+    ring_puts (" boosts=");
+    ring_dec (boosts);
+    ring_puts (" chg=");
+    ring_dec (chg);
+    ring_puts ("\r\n");
+    return;
+  }
+  if (cmd_eq (line, "boost")) {
+    if (baldur_cpu_input_boost != NULL) {
+      baldur_cpu_input_boost ();
+      ring_puts ("BALDUR_USB: boost triggered\r\n");
+    } else {
+      ring_puts ("BALDUR_USB: boost unlinked\r\n");
+    }
     return;
   }
   if (cmd_eq (line, "kbd")) {
