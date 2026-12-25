@@ -833,6 +833,9 @@ baldur_usb_cdc_write (const char *s, unsigned long len)
 
 /* ---- init ---------------------------------------------------------------- */
 
+extern int (*PE_halt_restart)(unsigned int type);
+static int baldur_pe_halt_restart (unsigned int type);
+
 void
 baldur_usb_cdc_init (void)
 {
@@ -1700,7 +1703,13 @@ handle_cmd_line (const char *line)
     extern int baldur_backlight_get_pct (void) __attribute__((weak_import));
     extern int baldur_backlight_set_pct (int pct) __attribute__((weak_import));
     extern void baldur_backlight_diag (void) __attribute__((weak_import));
-    const char *arg = cmd_prefix (line, "bl");
+    const char *arg = NULL;
+    if (cmd_prefix (line, "bl")) {
+      arg = line + 2;
+      while (*arg == ' ' || *arg == '\t') {
+        arg++;
+      }
+    }
     if (arg && *arg >= '0' && *arg <= '9' && &baldur_backlight_set_pct != NULL) {
       int v = 0;
       while (*arg >= '0' && *arg <= '9') {
