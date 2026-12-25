@@ -36,11 +36,16 @@ static const char *const kNoisyJobs[] = {
     "com.apple.endpointsecurity.endpointsecurityd",
     "com.apple.modelcatalogd",
     "com.apple.ReportCrash.Root",
+    "com.apple.PerfPowerServices",
+    "com.apple.studentd",
+    "com.apple.siri.inferenced",
+    "com.apple.SoftwareUpdateNotificationManager",
 };
 static const char *const kUser501Jobs[] = {
     "com.apple.ModelCatalogAgent",
     "com.apple.ReportCrash",
     "com.apple.ProblemReporter",
+    "com.apple.studentd",
 };
 
 volatile int baldur_watchdog_policy_status = -1;
@@ -432,6 +437,46 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
     }
 }
 
+/* One-shot cleanup of stale NetworkInterfaces.plist so configd assigns our
+ * unified built-in WCN7860 Wi-Fi interface to en0 (required by airportd & Apple ID). */
+static void
+reset_stale_network_interfaces_once(proc_t p, user_addr_t scratch)
+{
+    unsigned wifi_on = 0;
+    PE_parse_boot_argn("baldur-wifi", &wifi_on, sizeof(wifi_on));
+    if (wifi_on != 1u) {
+        return;
+    }
+    int32_t result = 0;
+    const char *marker = "/private/var/db/.baldur_netif_reset_v1";
+    if (copyout(marker, scratch, strlen(marker) + 1) == 0) {
+        struct open_args chk = { .path = scratch, .flags = O_RDONLY, .mode = 0 };
+        if (open(p, &chk, &result) == 0 && result >= 0) {
+            struct close_args cl = { .fd = result };
+            (void)sys_close(p, &cl, &result);
+            return;
+        }
+    }
+    const char *plist = "/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist";
+    int uerr = ENOENT;
+    if (copyout(plist, scratch, strlen(plist) + 1) == 0) {
+        struct unlink_args ua = { .path = scratch };
+        uerr = unlink(p, &ua, &result);
+    }
+    printf("BALDUR boot-policy: reset NetworkInterfaces.plist for unified Wi-Fi en0 -> %d\n", uerr);
+    if ((uerr == 0 || uerr == ENOENT) && copyout(marker, scratch, strlen(marker) + 1) == 0) {
+        struct open_args mk = {
+            .path = scratch,
+            .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+            .mode = 0644,
+        };
+        if (open(p, &mk, &result) == 0 && result >= 0) {
+            struct close_args cl = { .fd = result };
+            (void)sys_close(p, &cl, &result);
+        }
+    }
+}
+
 int
 native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 {
@@ -454,6 +499,7 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
 
     apply_tablet_ui_defaults(p, scratch, tablet_ui);
+    reset_stale_network_interfaces_once(p, scratch);
 
     if (no_noisy) {
         unsigned r1 = cleanup_stale_crash_reports(p, scratch, "/Library/Logs/DiagnosticReports");

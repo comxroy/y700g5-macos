@@ -150,10 +150,12 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (svc_dir / "BaldurEthernet.cpp", []),
         (svc_dir / "BaldurAddonFw.cpp", []),
         (svc_dir / "BaldurCpuThermal.cpp", []),
+        (svc_dir / "BaldurBacklight.cpp", []),
+        (svc_dir / "BaldurControlSysctl.cpp", []),
         (svc_dir / "NativeSoftGpu.cpp", []),
         (svc_dir / "Macos27Services.cpp", []),
     ]
-    deferred_names = {"NativeKeyStoreEvents.cpp", "NativeAES.cpp", "NativeSoftGpu.cpp"}
+    deferred_names = {"NativeKeyStoreEvents.cpp", "NativeAES.cpp", "NativeSoftGpu.cpp", "BaldurBacklight.cpp"}
     objects: list[Path] = []
     for path, extra in sources:
         obj = output / (path.stem + ".o")

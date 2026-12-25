@@ -839,6 +839,12 @@ baldur_usb_cdc_init (void)
   uint32_t on = 1u;
   const char *err;
 
+  /* Always wire native macOS Apple-Menu Restart/Shut Down (PE_halt_restart) to
+   * SM8850P PSCI SYSTEM_RESET / SYSTEM_OFF even when baldur-usb-cdc=0. */
+  if (PE_halt_restart == NULL) {
+    PE_halt_restart = baldur_pe_halt_restart;
+  }
+
   if (__atomic_load_n (&capture, __ATOMIC_ACQUIRE) != 0u) {
     return;
   }
@@ -999,9 +1005,21 @@ cmd_prefix (const char *line, const char *prefix)
 #define BALDUR_SCM_DISABLE_SDI  0xc2000109U
 #define BALDUR_SCM_OEM_REBOOT   0xc3000922U
 #define BALDUR_PSCI_VERSION     0x84000000U
+#define BALDUR_PSCI_SYSTEM_OFF  0x84000008U
+#define BALDUR_PSCI_SYSTEM_RST  0x84000009U
 #define BALDUR_PSCI_FEATURES    0x8400000aU
 #define BALDUR_PSCI_RESET2_64   0xc4000012U
 #define BALDUR_PSCI_RESET2_32   0x84000012U
+
+/* IOPlatformExpert.h halt/restart action types (kPE*CPU). */
+#define BALDUR_PE_HALT_CPU                      0u
+#define BALDUR_PE_RESTART_CPU                   1u
+#define BALDUR_PE_UPS_DELAY_HALT_CPU            3u
+#define BALDUR_PE_PANIC_RESTART_CPU             4u
+#define BALDUR_PE_PANIC_RESTART_CPU_NO_CALLOUTS 9u
+
+extern int (*PE_halt_restart)(unsigned int type);
+static int baldur_pe_halt_restart (unsigned int type);
 
 static int64_t
 psci_smc (uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2)
@@ -1076,10 +1094,104 @@ static void __attribute__((noreturn))
 psci_reset_cold (void)
 {
   (void)ml_set_interrupts_enabled (FALSE);
-  (void)psci_smc (0x84000009ULL, 0ULL, 0ULL, 0ULL);
+  (void)psci_smc (BALDUR_PSCI_SYSTEM_RST, 0ULL, 0ULL, 0ULL);
   for (;;) {
     __asm__ volatile ("wfe" ::: "memory");
   }
+}
+
+static void __attribute__((noreturn))
+psci_system_off (void)
+{
+  (void)ml_set_interrupts_enabled (FALSE);
+  (void)psci_smc (BALDUR_PSCI_SYSTEM_OFF, 0ULL, 0ULL, 0ULL);
+  for (;;) {
+    __asm__ volatile ("wfe" ::: "memory");
+  }
+}
+
+static void
+usb_soft_disconnect_before_reset (void)
+{
+  if (regs != 0) {
+    wr (regs, 0xc704, rd (regs, 0xc704) & ~(1u << 31));
+  }
+  if (freq != 0) {
+    spin_us (30000u);
+  }
+}
+
+static int
+baldur_pe_halt_restart (unsigned int type)
+{
+  switch (type) {
+  case BALDUR_PE_RESTART_CPU:
+  case BALDUR_PE_PANIC_RESTART_CPU:
+  case BALDUR_PE_PANIC_RESTART_CPU_NO_CALLOUTS:
+    ring_puts ("BALDUR_USB: PE_halt_restart(reboot) -> PSCI_SYSTEM_RESET\r\n");
+    drain (200000u);
+    usb_soft_disconnect_before_reset ();
+    psci_reset_cold ();
+  case BALDUR_PE_HALT_CPU:
+  case BALDUR_PE_UPS_DELAY_HALT_CPU:
+    ring_puts ("BALDUR_USB: PE_halt_restart(halt) -> PSCI_SYSTEM_OFF\r\n");
+    drain (200000u);
+    usb_soft_disconnect_before_reset ();
+    psci_system_off ();
+  default:
+    /* Preserve panic console streaming for kPEPanicBegin/End/Sync/kPEHangCPU. */
+    return 0;
+  }
+}
+
+int
+baldur_power_action (int action)
+{
+  if (action == 1) {
+    ring_puts ("BALDUR_USB: sysctl reboot (PSCI_SYSTEM_RESET -> Android/slot_a fallback)\r\n");
+    drain (200000u);
+    usb_soft_disconnect_before_reset ();
+    psci_reset_cold ();
+  }
+  if (action == 2) {
+    ring_puts ("BALDUR_USB: sysctl fastboot (PSCI_SYSTEM_RESET2 0x80010001 0x2)\r\n");
+    drain (200000u);
+    usb_soft_disconnect_before_reset ();
+    psci_reset2 (0x80010001ULL, 0x2ULL);
+  }
+  if (action == 3) {
+    uint32_t old_dload = 0, verify_dload = 0;
+    int can_scm = qcom_scm_avail (0x02000601U) &&
+                  qcom_scm_avail (0x02000501U) &&
+                  qcom_scm_avail (0x02000502U);
+    int oem_reset = can_scm ? qcom_scm_avail (0x03000922U) : 0;
+    int sdi_avail = can_scm ? qcom_scm_avail (0x02000109U) : 0;
+    if (can_scm &&
+        qcom_scm_call (BALDUR_SCM_IO_READ, 1u, BALDUR_TCSR_DLOAD_PA, 0ULL, &old_dload) == 0 &&
+        qcom_scm_call (BALDUR_SCM_IO_WRITE, 2u, BALDUR_TCSR_DLOAD_PA, 1ULL, NULL) == 0 &&
+        qcom_scm_call (BALDUR_SCM_IO_READ, 1u, BALDUR_TCSR_DLOAD_PA, 0ULL, &verify_dload) == 0 &&
+        verify_dload == 1u) {
+      if (sdi_avail) {
+        (void)qcom_scm_call (BALDUR_SCM_DISABLE_SDI, 2u, 1ULL, 0ULL, NULL);
+      }
+      ring_puts ("BALDUR_USB: sysctl edl 9008\r\n");
+      drain (200000u);
+      usb_soft_disconnect_before_reset ();
+      (void)ml_set_interrupts_enabled (FALSE);
+      if (oem_reset) {
+        (void)qcom_scm_call (BALDUR_SCM_OEM_REBOOT, 0u, 0ULL, 0ULL, NULL);
+      }
+      psci_reset2 (0ULL, 0ULL);
+    }
+    return -1;
+  }
+  if (action == 4) {
+    ring_puts ("BALDUR_USB: sysctl poweroff (PSCI_SYSTEM_OFF)\r\n");
+    drain (200000u);
+    usb_soft_disconnect_before_reset ();
+    psci_system_off ();
+  }
+  return -1;
 }
 
 static void
@@ -1575,13 +1687,43 @@ handle_cmd_line (const char *line)
   if (cmd_eq (line, "reboot")) {
     ring_puts ("BALDUR_USB: cold reboot (PSCI_SYSTEM_RESET)\r\n");
     drain (500000u);
-    if (regs != 0) {
-      wr (regs, 0xc704, rd (regs, 0xc704) & ~(1u << 31));
-    }
-    spin_us (30000u);
+    usb_soft_disconnect_before_reset ();
     psci_reset_cold ();
   }
-  ring_puts ("BALDUR_USB: unknown command (try: help ping diag dmesg disp dpu touch wifi temp edlprobe edl fastboot reboot host)\r\n");
+  if (cmd_eq (line, "poweroff") || cmd_eq (line, "shutdown")) {
+    ring_puts ("BALDUR_USB: power off (PSCI_SYSTEM_OFF)\r\n");
+    drain (500000u);
+    usb_soft_disconnect_before_reset ();
+    psci_system_off ();
+  }
+  if (cmd_eq (line, "bl") || cmd_prefix (line, "bl")) {
+    extern int baldur_backlight_get_pct (void) __attribute__((weak_import));
+    extern int baldur_backlight_set_pct (int pct) __attribute__((weak_import));
+    extern void baldur_backlight_diag (void) __attribute__((weak_import));
+    const char *arg = cmd_prefix (line, "bl");
+    if (arg && *arg >= '0' && *arg <= '9' && &baldur_backlight_set_pct != NULL) {
+      int v = 0;
+      while (*arg >= '0' && *arg <= '9') {
+        v = v * 10 + (*arg++ - '0');
+      }
+      int rc = baldur_backlight_set_pct (v);
+      ring_puts ("BALDUR_USB: bl set=");
+      ring_dec ((uint64_t)(v < 0 ? 0 : v));
+      ring_puts (" rc=");
+      ring_dec ((uint64_t)(rc < 0 ? (uint32_t)(-rc) : (uint32_t)rc));
+      ring_puts ("\r\n");
+    } else if (&baldur_backlight_diag != NULL) {
+      baldur_backlight_diag ();
+    } else if (&baldur_backlight_get_pct != NULL) {
+      ring_puts ("BALDUR_USB: bl pct=");
+      ring_dec ((uint64_t)baldur_backlight_get_pct ());
+      ring_puts ("\r\n");
+    } else {
+      ring_puts ("BALDUR_USB: bl unavailable\r\n");
+    }
+    return;
+  }
+  ring_puts ("BALDUR_USB: unknown command (try: help ping diag dmesg disp dpu bl touch wifi temp edlprobe edl fastboot reboot poweroff host)\r\n");
 }
 
 /* Live-tail XNU's kernel msgbufp into the USB CDC ring so post-boot printf()/IOLog()

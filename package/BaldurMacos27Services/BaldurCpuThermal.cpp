@@ -56,13 +56,13 @@ constexpr uint32_t kDom0Top = static_cast<uint32_t>(sizeof(kOppDom0) / sizeof(kO
 constexpr uint32_t kDom1Top = static_cast<uint32_t>(sizeof(kOppDom1) / sizeof(kOppDom1[0]) - 1u);
 
 // Thermal trip points in deci-Celsius (0.1 C) with generous hysteresis so the
-// governor glides smoothly instead of oscillating under burst loads.
-constexpr int32_t kTrip1On  = 780;   // 78.0 C: gentle comfort cap
-constexpr int32_t kTrip1Off = 680;
-constexpr int32_t kTrip2On  = 860;   // 86.0 C: strong throttle
-constexpr int32_t kTrip2Off = 760;
-constexpr int32_t kTrip3On  = 940;   // 94.0 C: emergency minimum OPP
-constexpr int32_t kTrip3Off = 840;
+// governor glides smoothly instead of oscillating under burst UI launches.
+constexpr int32_t kTrip1On  = 830;   // 83.0 C: gentle comfort cap
+constexpr int32_t kTrip1Off = 730;
+constexpr int32_t kTrip2On  = 890;   // 89.0 C: strong throttle
+constexpr int32_t kTrip2Off = 790;
+constexpr int32_t kTrip3On  = 950;   // 95.0 C: emergency minimum OPP
+constexpr int32_t kTrip3Off = 850;
 constexpr uint64_t kThermStepDownDwellNs = 2500000000ull;  // 2.5 s per step-down
 
 struct CpuDomain {
@@ -506,6 +506,14 @@ extern "C" void baldur_cpu_diag(uint32_t *out_mode, uint32_t *out_ready,
     if (out_therm) *out_therm = __atomic_load_n(&gThermLevel, __ATOMIC_ACQUIRE);
     if (out_boosts) *out_boosts = __atomic_load_n(&gBoostCount, __ATOMIC_RELAXED);
     if (out_changes) *out_changes = gDom[0].changes + gDom[1].changes;
+}
+
+extern "C" void baldur_cpu_temps(int32_t *out_e, int32_t *out_p, int32_t *out_g, uint32_t *out_therm)
+{
+    if (out_e) *out_e = __atomic_load_n(&gLastTemp[0], __ATOMIC_RELAXED);
+    if (out_p) *out_p = __atomic_load_n(&gLastTemp[1], __ATOMIC_RELAXED);
+    if (out_g) *out_g = __atomic_load_n(&gLastTemp[2], __ATOMIC_RELAXED);
+    if (out_therm) *out_therm = __atomic_load_n(&gThermLevel, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void native_baldur_cpu_thermal_start(void)

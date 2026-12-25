@@ -164,6 +164,15 @@ jobs:
           path: .work/UniXNU/out/feeds
           key: ${{ steps.cache-key.outputs.feeds-key }}
 
+      - name: Build Phase 3 Companion App (Y700Control.app)
+        run: |
+          set -euo pipefail
+          sed -i '' 's/\r$//' tools/Y700Control/build.sh
+          bash tools/Y700Control/build.sh out/y700control
+          mkdir -p out/upload
+          tar -C out/y700control -czf out/upload/Y700Control.app.tar.gz Y700Control.app
+          ls -lh out/upload/Y700Control.app.tar.gz
+
       - name: Prepare clean-room upload bundle (libBaldur*.a + prelink-report.json; encrypt the prelinked kernel only for a configured age recipient)
         env:
           ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}

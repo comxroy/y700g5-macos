@@ -151,6 +151,7 @@ struct MmioMap {
 
 uint32_t gTouchStarted = 0;
 uint32_t gTouchMode = 2u;
+volatile uint32_t gTouchRotateDeg = 0xffffffffu;
 const char *volatile gTouchStep = "uninit";
 volatile uint32_t gTouchErr = 0u;
 volatile uint32_t gTouchTrim = 0u;
@@ -1540,7 +1541,8 @@ void touchWorker(void *, wait_result_t)
 
     uint32_t rotateArg = 0u;
     (void)PE_parse_boot_argn("baldur-rotate", &rotateArg, sizeof(rotateArg));
-    const uint32_t rotateDeg = baldurtouch::normalizeRotation(rotateArg);
+    uint32_t rotateDeg = baldurtouch::normalizeRotation(rotateArg);
+    __atomic_store_n(&gTouchRotateDeg, rotateDeg, __ATOMIC_RELEASE);
     const bool nativeMode = (gTouchMode >= 3u);
 
     bool hidReady = false;
@@ -1618,7 +1620,7 @@ void touchWorker(void *, wait_result_t)
     reportDesc->setLength(reportBytesLen);
     uint8_t *reportBytes = static_cast<uint8_t *>(reportDesc->getBytesNoCopy());
 
-    const baldurtouch::LogicalPoint dims = baldurtouch::rotateTouchPoint(rotateDeg, 0, 0);
+    baldurtouch::LogicalPoint dims = baldurtouch::rotateTouchPoint(rotateDeg, 0, 0);
     baldurtouch::GestureMachine gesture;
     baldurtouch::GestureConfig gcfg;
     gcfg.gestures = (gTouchMode == 2u);
@@ -1695,6 +1697,13 @@ void touchWorker(void *, wait_result_t)
             baldurtouch::GestureContact contacts[kNvtMaxTouches];
             unsigned count = 0;
 
+            const uint32_t curRot = __atomic_load_n(&gTouchRotateDeg, __ATOMIC_ACQUIRE);
+            if (curRot != rotateDeg && (curRot == 0u || curRot == 90u || curRot == 180u || curRot == 270u)) {
+                rotateDeg = curRot;
+                dims = baldurtouch::rotateTouchPoint(rotateDeg, 0, 0);
+                baldurtouch::gestureReset(gesture, gcfg, dims.width, dims.height);
+                IOLog("BALDUR Touch: live rotate -> %u (%dx%d)\n", rotateDeg, dims.width, dims.height);
+            }
             for (unsigned i = 0; i < kNvtMaxTouches; ++i) {
                 const unsigned off = 1u + kNvtTouchRecLen * i;
                 const uint8_t status = gPointData[off] & 0x7u;
@@ -1836,6 +1845,23 @@ extern "C" void baldur_touch_diag_ext(uint32_t *outMode, uint32_t *outIrqLive,
     if (outIntrCfg) *outIntrCfg = va ? rd32(va + kTlmmIntrCfgOff) : 0u;
     if (outIntrStatus) *outIntrStatus = va ? rd32(va + kTlmmIntrStatusOff) : 0u;
     if (outPinLevel) *outPinLevel = va ? (rd32(va + kTlmmIoOff) & 1u) : 0u;
+}
+
+extern "C" void baldur_touch_set_rotate(uint32_t deg)
+{
+    const uint32_t norm = baldurtouch::normalizeRotation(deg);
+    __atomic_store_n(&gTouchRotateDeg, norm, __ATOMIC_RELEASE);
+}
+
+extern "C" uint32_t baldur_touch_get_rotate(void)
+{
+    uint32_t r = __atomic_load_n(&gTouchRotateDeg, __ATOMIC_ACQUIRE);
+    if (r == 0xffffffffu) {
+        uint32_t v = 0u;
+        (void)PE_parse_boot_argn("baldur-rotate", &v, sizeof(v));
+        r = baldurtouch::normalizeRotation(v);
+    }
+    return r;
 }
 
 extern "C" void baldur_kbd_buttons_start(void);

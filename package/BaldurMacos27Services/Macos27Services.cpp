@@ -23,6 +23,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_aks_meta_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" void baldur_aes_meta_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");
+extern "C" void baldur_backlight_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurBacklight.cpp");
 extern "C" void baldur_soft_gpu_meta_init(void) __asm__("__GLOBAL__sub_I_NativeSoftGpu.cpp") __attribute__((weak_import));
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" IOService *native_aes_allocate(void);
@@ -34,6 +35,9 @@ extern "C" void native_baldur_touch_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_usbhost_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_wifi_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_cpu_thermal_start(void);
+extern "C" void baldur_control_sysctls_init(void);
+extern "C" void baldur_backlight_hw_init(void);
+extern "C" void baldur_wifi_get_board_mac(unsigned char out[6]) __attribute__((weak_import));
 extern "C" int baldur_a840_ready(void) __attribute__((weak_import));
 extern "C" int baldur_a840_accel_ready(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_chip_id(void) __attribute__((weak_import));
@@ -228,6 +232,11 @@ void m45DiagThread(void *)
 }
 }
 
+extern "C" void baldur_backlight_run_meta_init(void)
+{
+    baldur_backlight_meta_init();
+}
+
 extern "C" const OSMetaClass *native_baldur_aes_parent(void)
 {
     if (!gAesParent) {
@@ -251,6 +260,16 @@ static void seedPlatformIdentity(void)
         OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
         if (id && id->getLength() >= sizeof(chip)) {
             memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));
+        }
+        /* Publish stable built-in Wi-Fi MAC into /chosen/mac-address-wifi0 for Apple ID / iCloud. */
+        if (!chosen->getProperty("mac-address-wifi0") && &baldur_wifi_get_board_mac != nullptr) {
+            unsigned char wmac[6] = {};
+            baldur_wifi_get_board_mac(wmac);
+            OSData *md = OSData::withBytes(wmac, sizeof(wmac));
+            if (md) {
+                chosen->setProperty("mac-address-wifi0", md);
+                md->release();
+            }
         }
         chosen->release();
     }
@@ -396,6 +415,8 @@ extern "C" void native_baldur_services_start(void)
     }
 
     native_baldur_cpu_thermal_start();
+    baldur_control_sysctls_init();
+    baldur_backlight_hw_init();
 
     if (baldur_ethernet_probe) {
         baldur_ethernet_probe();

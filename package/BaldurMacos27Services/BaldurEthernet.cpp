@@ -393,23 +393,23 @@ void attachWifiFilterIfReady(BaldurEthObj *obj)
         if (getIfnet) {
             ifp = getIfnet(obj->iface);
         }
-        if (!ifp) {
-            ifnet_t found = nullptr;
-            if (ifnet_find_by_name("en0", &found) == 0 && found) {
-                ifp = found;
-                ifnet_release(found);
-            }
-        }
         if (ifp) {
             break;
         }
         IOSleep(50);
     }
     if (!ifp) {
-        printf("BALDUR Ethernet: en0 ifnet did not appear within 10s\n");
+        printf("BALDUR Ethernet: iface ifnet did not appear within 10s\n");
         return;
     }
     __atomic_store_n(&gEn0Ifnet, ifp, __ATOMIC_RELEASE);
+
+    char bsdName[16] = {};
+    const char *ifn = ifnet_name(ifp);
+    snprintf(bsdName, sizeof(bsdName), "%s%u", ifn ? ifn : "en", (unsigned)ifnet_unit(ifp));
+    IOService *svc = reinterpret_cast<IOService *>(obj);
+    svc->setProperty("IOInterfaceName", bsdName);
+    obj->iface->setProperty("IOInterfaceName", bsdName);
 
     if (!obj->wifiMode) {
         return;
@@ -421,8 +421,8 @@ void attachWifiFilterIfReady(BaldurEthObj *obj)
     filter.iff_ioctl = wifiFilterIoctl;
     filter.iff_detached = wifiFilterDetached;
     errno_t err = iflt_attach(ifp, &filter, &gWifiFilter);
-    printf("BALDUR Ethernet: en0 ifnet=%p family=%u subfamily=%u flags=%#x filter=%d\n",
-           (void *)ifp, (unsigned)ifnet_family(ifp), (unsigned)ifnet_subfamily(ifp),
+    printf("BALDUR Ethernet: wifi ifnet=%s (%p) family=%u subfamily=%u flags=%#x filter=%d\n",
+           bsdName, (void *)ifp, (unsigned)ifnet_family(ifp), (unsigned)ifnet_subfamily(ifp),
            (unsigned)ifnet_flags(ifp), (int)err);
 }
 

@@ -565,6 +565,7 @@ extern "C" int baldur_gop_is_soft_blank(void)
 }
 
 extern "C" void baldur_gop_blank_now(void);
+extern "C" void baldur_backlight_set_blank(int blank) __attribute__((weak_import));
 
 extern "C" void baldur_gop_set_soft_blank(int blank)
 {
@@ -572,6 +573,9 @@ extern "C" void baldur_gop_set_soft_blank(int blank)
     const uint32_t prev = __atomic_exchange_n(&gSoftBlank, want, __ATOMIC_ACQ_REL);
     if (want) {
         baldur_gop_blank_now();
+    }
+    if (&baldur_backlight_set_blank != nullptr) {
+        baldur_backlight_set_blank(want ? 1 : 0);
     }
     if (prev != want) {
         printf("BALDUR GopDisplay: soft_blank -> %u\n", want);
@@ -1251,9 +1255,11 @@ extern "C" void baldur_gop_set_rotate(unsigned rot)
     printf("BALDUR GopDisplay: dynamic rotate -> %u\n", rot);
 }
 
-/* Pure read-only MDSS DPU 13.0 probe at 0x09800000 (SM8850P / TB323FU).
- * Discovers active splash SSPP pipes, CTL flush masks, and measures the physical
- * panel refresh rate from INTF frame counters over 100 ms (zero MMIO writes). */
+/* Pure read-only MDSS DPU 13.0 + apps-smmu probe (SM8850P / TB323FU).
+ * Uses exact DPU 13.0 block offsets (verified against SM8845P/SM8850P live DTS):
+ *   - MDSS @ 0x09800000 (size 0x1c9000): CTL0 +0x20000, VIG0/1 REC0 +0x2d000/+0x36000,
+ *     INTF0/1/2 +0x18e000/+0x18f000/+0x190000 (FRAME_COUNT at +0xac, LINE_COUNT at +0xb0)
+ *   - apps-smmu @ 0x15000000 (size 0x0d0000): display SID 0x800 SMR/S2CR/CB inspection */
 extern "C" void baldur_dpu_probe_readonly(void)
 {
     uint32_t probe = 1u;
@@ -1262,8 +1268,7 @@ extern "C" void baldur_dpu_probe_readonly(void)
         return;
     }
     constexpr uint64_t kMdssPa = 0x09800000ull;
-    constexpr uint32_t kMdssLen = 0x80000u;
-    constexpr uint32_t kMdpOff = 0x1000u;
+    constexpr uint32_t kMdssLen = 0x1c9000u;
     IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
         kMdssPa, kMdssLen, kIODirectionIn);
     if (!desc) {
@@ -1277,59 +1282,95 @@ extern "C" void baldur_dpu_probe_readonly(void)
         printf("BALDUR DPU-Probe: map failed\n");
         return;
     }
-    volatile const uint32_t *mdss = reinterpret_cast<volatile const uint32_t *>(map->getVirtualAddress());
+    volatile const uint8_t *mdss = reinterpret_cast<volatile const uint8_t *>(map->getVirtualAddress());
     auto rd = [mdss](uint32_t off) -> uint32_t {
-        uint32_t v = mdss[off / 4u];
-        __asm__ volatile("dsb ld" ::: "memory");
+        uint32_t v = 0;
+        volatile const uint8_t *addr = mdss + off;
+        __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(v) : "r"(addr) : "memory");
         return v;
     };
 
     const uint32_t mdssVer = rd(0x0000u);
-    const uint32_t mdpVer  = rd(kMdpOff + 0x0000u);
-    printf("BALDUR DPU-Probe: MDSS_VER=%08x MDP_VER=%08x\n", mdssVer, mdpVer);
+    const uint32_t mdpVer  = rd(0x1000u);
+    printf("BALDUR DPU13-Probe: MDSS_VER=%08x MDP_VER=%08x\n", mdssVer, mdpVer);
 
-    struct SsppDef { uint32_t off; const char *name; };
-    static constexpr SsppDef kSspps[] = {
-        {0x4000u, "VIG0"}, {0x6000u, "VIG1"}, {0x8000u, "VIG2"}, {0xa000u, "VIG3"},
-        {0x24000u, "DMA0"}, {0x26000u, "DMA1"}, {0x28000u, "DMA2"},
-        {0x2a000u, "DMA3"}, {0x2c000u, "DMA4"}, {0x2e000u, "DMA5"},
+    /* DPU 13.0 SSPP REC0 offsets (addr +0x4c, stride +0x5c, src_size +0x14, src_xy +0x18). */
+    struct Sspp13 { uint32_t rec0; const char *name; };
+    static constexpr Sspp13 kSspps[] = {
+        {0x02d000u, "VIG0"}, {0x036000u, "VIG1"}, {0x03f000u, "VIG2"}, {0x048000u, "VIG3"},
+        {0x099000u, "DMA0"}, {0x0a2000u, "DMA1"}, {0x0ab000u, "DMA2"}, {0x0b4000u, "DMA3"},
     };
     for (const auto &s : kSspps) {
-        const uint32_t a0 = rd(kMdpOff + s.off + 0x14u);
-        const uint32_t a1 = rd(kMdpOff + s.off + 0x1cu);
-        const uint32_t st0 = rd(kMdpOff + s.off + 0x24u) & 0xffffu;
-        const uint32_t fmt = rd(kMdpOff + s.off + 0x30u);
-        const uint32_t sz  = rd(kMdpOff + s.off + 0x00u);
-        if ((a0 >= 0xfc000000u && a0 < 0xff800000u) || (a1 >= 0xfc000000u && a1 < 0xff800000u)) {
-            printf("BALDUR DPU-Probe: active %s off=%x a0=%08x a1=%08x stride=%u sz=%08x fmt=%08x\n",
-                   s.name, s.off, a0, a1, st0, sz, fmt);
+        const uint32_t a0 = rd(s.rec0 + 0x4cu);
+        const uint32_t st = rd(s.rec0 + 0x5cu) & 0xffffu;
+        const uint32_t sz = rd(s.rec0 + 0x14u);
+        const uint32_t xy = rd(s.rec0 + 0x18u);
+        if (a0 >= 0x80000000u && a0 < 0xfff00000u) {
+            printf("BALDUR DPU13-Probe: %s rec0=%#x addr=%08x stride=%u sz=%ux%u xy=%ux%u\n",
+                   s.name, s.rec0, a0, st, sz & 0xffffu, sz >> 16, xy & 0xffffu, xy >> 16);
         }
     }
     for (unsigned c = 0; c < 4u; ++c) {
-        const uint32_t base = kMdpOff + 0x15000u + c * 0x1000u;
+        const uint32_t base = 0x20000u + c * 0x1000u;
         const uint32_t intf = rd(base + 0xf4u);
         const uint32_t flsh = rd(base + 0x18u);
-        if (intf) {
-            printf("BALDUR DPU-Probe: CTL%u intf_active=%08x flush=%08x\n", c, intf, flsh);
+        if (intf || flsh) {
+            printf("BALDUR DPU13-Probe: CTL%u intf_active=%08x flush=%08x\n", c, intf, flsh);
         }
     }
-    /* Sample INTF1/INTF2 frame counters (0x350ac / 0x360ac relative to MDP) over 100 ms. */
-    const uint32_t f0a = rd(kMdpOff + 0x340acu);
-    const uint32_t f1a = rd(kMdpOff + 0x350acu);
-    const uint32_t f2a = rd(kMdpOff + 0x360acu);
-    const uint32_t l1a = rd(kMdpOff + 0x350b0u);
-    const uint32_t l2a = rd(kMdpOff + 0x360b0u);
+    /* Sample DPU 13.0 INTF0/1/2 frame & line counters over 100 ms. */
+    const uint32_t f0a = rd(0x18e0acu), f1a = rd(0x18f0acu), f2a = rd(0x1900acu);
+    const uint32_t l1a = rd(0x18f0b0u), l2a = rd(0x1900b0u);
     IOSleep(100);
-    const uint32_t f0b = rd(kMdpOff + 0x340acu);
-    const uint32_t f1b = rd(kMdpOff + 0x350acu);
-    const uint32_t f2b = rd(kMdpOff + 0x360acu);
-    const uint32_t l1b = rd(kMdpOff + 0x350b0u);
-    const uint32_t l2b = rd(kMdpOff + 0x360b0u);
-    printf("BALDUR DPU-Probe: INTF 100ms dF0=%u dF1=%u dF2=%u (est Hz=%u/%u/%u) lines=%u->%u/%u->%u\n",
+    const uint32_t f0b = rd(0x18e0acu), f1b = rd(0x18f0acu), f2b = rd(0x1900acu);
+    const uint32_t l1b = rd(0x18f0b0u), l2b = rd(0x1900b0u);
+    printf("BALDUR DPU13-Probe: INTF 100ms dF=%u/%u/%u (est Hz=%u/%u/%u) lines1=%u->%u lines2=%u->%u\n",
            f0b - f0a, f1b - f1a, f2b - f2a,
            (f0b - f0a) * 10u, (f1b - f1a) * 10u, (f2b - f2a) * 10u,
            l1a, l1b, l2a, l2b);
     map->release();
+
+    /* Read-only apps-smmu SID 0x800 (display) survey for future DPU zero-copy scanout. */
+    IOMemoryDescriptor *sdesc = IOMemoryDescriptor::withPhysicalAddress(
+        0x15000000ull, 0x0d0000u, kIODirectionIn);
+    if (sdesc) {
+        IOMemoryMap *smap = sdesc->map(kIOMapAnywhere | kIOMapInhibitCache);
+        sdesc->release();
+        if (smap && smap->getVirtualAddress()) {
+            volatile const uint8_t *smmu = reinterpret_cast<volatile const uint8_t *>(smap->getVirtualAddress());
+            auto srd = [smmu](uint32_t off) -> uint32_t {
+                uint32_t v = 0;
+                volatile const uint8_t *addr = smmu + off;
+                __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(v) : "r"(addr) : "memory");
+                return v;
+            };
+            const uint32_t id0 = srd(0x20u);
+            const uint32_t id1 = srd(0x24u);
+            const uint32_t numSmr = id0 & 0xffu;
+            const uint32_t shift = (id1 & 0x80000000u) ? 16u : 12u;
+            const uint32_t pages = 2u << ((id1 >> 28) & 7u);
+            const uint32_t gr1 = 1u << shift;
+            for (uint32_t i = 0; i < numSmr && i < 128u; ++i) {
+                const uint32_t smr = srd(0x800u + 4u * i);
+                if ((smr & 0x80000000u) == 0u) continue;
+                const uint32_t sid = smr & 0x7fffu;
+                const uint32_t mask = (smr >> 16) & 0x7fffu;
+                if ((0x800u & ~mask) == (sid & ~mask)) {
+                    const uint32_t s2cr = srd(0xc00u + 4u * i);
+                    const uint32_t bank = s2cr & 0xffu;
+                    const uint32_t cbar = srd(gr1 + 4u * bank);
+                    const uint32_t cbOff = (pages + bank) << shift;
+                    const uint32_t sctlr = (cbOff + 0x60u <= 0x0d0000u) ? srd(cbOff + 0x00u) : 0u;
+                    const uint32_t fsr = (cbOff + 0x60u <= 0x0d0000u) ? srd(cbOff + 0x58u) : 0u;
+                    printf("BALDUR DPU13-Probe: SMMU SID0x800 SMR[%u]=%08x S2CR=%08x CB%u CBAR=%08x SCTLR=%08x FSR=%08x\n",
+                           i, smr, s2cr, bank, cbar, sctlr, fsr);
+                }
+            }
+            smap->release();
+        } else {
+            OSSafeReleaseNULL(smap);
+        }
+    }
 }
 
 extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)

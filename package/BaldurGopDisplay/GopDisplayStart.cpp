@@ -111,6 +111,7 @@ static OSData *baldur_display_edid(unsigned rot)
 extern "C" void baldur_gop_meta_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" void baldur_dpu_probe_readonly(void);
+extern "C" void baldur_backlight_attach(IOService *fb) __attribute__((weak_import));
 
 namespace {
 volatile uint32_t gGopStarted = 0;
@@ -739,6 +740,9 @@ extern "C" void native_baldur_gop_display_start(void)
         printf("BALDUR GopDisplay: registerService\n");
         display->registerService();
         printf("BALDUR GopDisplay: registered\n");
+        if (&baldur_backlight_attach != nullptr) {
+            baldur_backlight_attach(display);
+        }
     }
     display->release();
     resources->release();
