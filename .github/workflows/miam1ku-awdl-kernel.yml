@@ -103,11 +103,12 @@ jobs:
         run: |
           set -euo pipefail
           WIFI="$CI_SRC/xnu-kit/drivers/soc/wifi/Sm8750Wifi"
+          WIFI_INC="$CI_SRC/xnu-kit/drivers/soc/wifi/include"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -I"$WIFI" "$WIFI/tests/awdl_bridge_host.cpp" -o /tmp/awdl_bridge_host
+            -I"$WIFI" -I"$WIFI_INC" "$WIFI/tests/awdl_bridge_host.cpp" -o /tmp/awdl_bridge_host
           /tmp/awdl_bridge_host
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -I"$WIFI" "$WIFI/tests/awdl_radio_host.cpp" -o /tmp/awdl_radio_host
+            -I"$WIFI" -I"$WIFI_INC" "$WIFI/tests/awdl_radio_host.cpp" -o /tmp/awdl_radio_host
           /tmp/awdl_radio_host
           rm -f /tmp/awdl_bridge_host /tmp/awdl_radio_host
 
