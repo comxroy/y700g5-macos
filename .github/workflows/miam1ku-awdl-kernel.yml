@@ -99,6 +99,15 @@ jobs:
             git -C "$CI_SRC" diff --stat
           fi
 
+          # MiaM1ku's repo omits aw88261_acf.bin (gitignored .bin) though pins/audio.lock.toml pins its exact SHA-256
+          # from upstream yzddmr6/onepluspad-2pro-macos. Fetch and verify the pinned 4976-byte file.
+          ACF="$CI_SRC/xnu-kit/firmware/vendor/baldur/audio/aw88261_acf.bin"
+          if [ ! -f "$ACF" ]; then
+            curl -fSL --retry 5 --retry-delay 5 -o "$ACF" \
+              "https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/c5dee36fa8637bc6b558168fc0609f5ae8750547/firmware/vendor/erhai/audio/aw88261_acf.bin"
+          fi
+          echo "97ae5a34df87637eb7b68e92dbfedf1930253a1843c0140389d9fb0ae09d1ac7  $ACF" | sha256sum -c -
+
       - name: Run Sm8750Wifi AWDL host unit tests (ASan + UBSan + -Werror)
         run: |
           set -euo pipefail
