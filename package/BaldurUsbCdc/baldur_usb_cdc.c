@@ -871,40 +871,110 @@ static char cmd_buf[64];
 static unsigned cmd_len;
 static uint32_t cmd_rx_gen;
 
+/* Optional weak touch diagnostics exported by BaldurTouch. */
+extern void baldur_touch_diag (const char **outStep, uint32_t *outErr,
+                               uint32_t *outTrim, uint64_t *outPackets,
+                               uint64_t *outReports) __attribute__((weak_import));
+extern void baldur_touch_diag_ext (uint32_t *outMode, uint32_t *outIrqLive,
+                                   uint64_t *outIrqCount, uint64_t *outZeroSkips,
+                                   uint32_t *outIntrCfg, uint32_t *outIntrStatus,
+                                   uint32_t *outPinLevel) __attribute__((weak_import));
+
+/* TB323FU / SM8850P Qualcomm SCM + TCSR download cookie (verified from stock DT:
+ * syscon@1fc0000 + qcom,dload-mode offset 0x19000 = 0x1fd9000). */
+#define BALDUR_TCSR_DLOAD_PA    0x01fd9000ULL
+#define BALDUR_SCM_INFO         0xc2000601U
+#define BALDUR_SCM_IO_READ      0xc2000501U
+#define BALDUR_SCM_IO_WRITE     0xc2000502U
+#define BALDUR_SCM_DISABLE_SDI  0xc2000109U
+#define BALDUR_SCM_OEM_REBOOT   0xc3000922U
+#define BALDUR_PSCI_VERSION     0x84000000U
+#define BALDUR_PSCI_FEATURES    0x8400000aU
+#define BALDUR_PSCI_RESET2_64   0xc4000012U
+#define BALDUR_PSCI_RESET2_32   0x84000012U
+
+static int64_t
+psci_smc (uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2)
+{
+  register uint64_t x0 __asm__ ("x0") = fn;
+  register uint64_t x1 __asm__ ("x1") = a0;
+  register uint64_t x2 __asm__ ("x2") = a1;
+  register uint64_t x3 __asm__ ("x3") = a2;
+  __asm__ volatile ("dsb sy\n\tsmc #0"
+                    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
+                    :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                       "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
+  return (int64_t)x0;
+}
+
+static int
+qcom_scm_call (uint32_t fn, uint32_t argc, uint64_t arg0, uint64_t arg1, uint32_t *out_val)
+{
+  uint64_t call = fn;
+  uint64_t cookie = 0;
+
+  for (unsigned i = 0; i < 32u; i++) {
+    register uint64_t x0 __asm__ ("x0") = call;
+    register uint64_t x1 __asm__ ("x1") = argc;
+    register uint64_t x2 __asm__ ("x2") = arg0;
+    register uint64_t x3 __asm__ ("x3") = arg1;
+    register uint64_t x4 __asm__ ("x4") = 0ULL;
+    register uint64_t x5 __asm__ ("x5") = 0ULL;
+    register uint64_t x6 __asm__ ("x6") = cookie;
+    register uint64_t x7 __asm__ ("x7") = 0ULL;
+    __asm__ volatile ("dsb sy\n\tsmc #0"
+                      : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3),
+                        "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
+                      :: "x8", "x9", "x10", "x11", "x12", "x13",
+                         "x14", "x15", "x16", "x17", "memory", "cc");
+    if (x0 == 1ULL) {
+      call = 1ULL;
+      cookie = x6;
+      continue;
+    }
+    if (x0 != 0ULL) {
+      return -1;
+    }
+    if (out_val != NULL) {
+      *out_val = (uint32_t)x1;
+    }
+    return 0;
+  }
+  return -1;
+}
+
+static int
+qcom_scm_avail (uint32_t query)
+{
+  uint32_t avail = 0;
+  return qcom_scm_call (BALDUR_SCM_INFO, 1u, query, 0ULL, &avail) == 0 && avail == 1u;
+}
+
+static void
+ring_dec (uint64_t v)
+{
+  char tmp[24];
+  unsigned n = 0;
+  if (v == 0) {
+    ring_put ('0');
+    return;
+  }
+  while (v != 0 && n < sizeof (tmp)) {
+    tmp[n++] = (char)('0' + (v % 10u));
+    v /= 10u;
+  }
+  while (n > 0) {
+    ring_put ((uint8_t)tmp[--n]);
+  }
+}
+
 static void __attribute__((noreturn))
 psci_reset2 (uint64_t reset_type, uint64_t cookie)
 {
   (void)ml_set_interrupts_enabled (FALSE);
-  {
-    register uint64_t x0 __asm__ ("x0") = 0xc4000012ULL;  /* PSCI_SYSTEM_RESET2 (SMC64) */
-    register uint64_t x1 __asm__ ("x1") = reset_type;
-    register uint64_t x2 __asm__ ("x2") = cookie;
-    register uint64_t x3 __asm__ ("x3") = 0ULL;
-    __asm__ volatile ("dsb sy\n\tsmc #0"
-                      : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
-                      :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-                         "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-  }
-  {
-    register uint64_t x0 __asm__ ("x0") = 0x84000012ULL;  /* PSCI_SYSTEM_RESET2 (SMC32) */
-    register uint64_t x1 __asm__ ("x1") = reset_type;
-    register uint64_t x2 __asm__ ("x2") = cookie;
-    register uint64_t x3 __asm__ ("x3") = 0ULL;
-    __asm__ volatile ("dsb sy\n\tsmc #0"
-                      : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
-                      :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-                         "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-  }
-  {
-    register uint64_t x0 __asm__ ("x0") = 0x84000009ULL;  /* PSCI_SYSTEM_RESET fallback */
-    register uint64_t x1 __asm__ ("x1") = 0ULL;
-    register uint64_t x2 __asm__ ("x2") = 0ULL;
-    register uint64_t x3 __asm__ ("x3") = 0ULL;
-    __asm__ volatile ("dsb sy\n\tsmc #0"
-                      : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
-                      :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-                         "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-  }
+  (void)psci_smc (BALDUR_PSCI_RESET2_64, reset_type, cookie, 0ULL);
+  (void)psci_smc (BALDUR_PSCI_RESET2_32, reset_type, cookie, 0ULL);
+  (void)psci_smc (0x84000009ULL, 0ULL, 0ULL, 0ULL);
   for (;;) {
     __asm__ volatile ("wfe" ::: "memory");
   }
@@ -914,19 +984,46 @@ static void __attribute__((noreturn))
 psci_reset_cold (void)
 {
   (void)ml_set_interrupts_enabled (FALSE);
-  {
-    register uint64_t x0 __asm__ ("x0") = 0x84000009ULL;  /* PSCI_SYSTEM_RESET */
-    register uint64_t x1 __asm__ ("x1") = 0ULL;
-    register uint64_t x2 __asm__ ("x2") = 0ULL;
-    register uint64_t x3 __asm__ ("x3") = 0ULL;
-    __asm__ volatile ("dsb sy\n\tsmc #0"
-                      : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
-                      :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-                         "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-  }
+  (void)psci_smc (0x84000009ULL, 0ULL, 0ULL, 0ULL);
   for (;;) {
     __asm__ volatile ("wfe" ::: "memory");
   }
+}
+
+static void
+baldur_edl_probe_cmd (void)
+{
+  uint32_t mask = 0;
+  uint32_t dload_val = 0xffffffffu;
+  uint32_t oem_avail = 0;
+  int dload_rc = -1;
+  int sdi_avail = 0;
+  int64_t psci_ver = psci_smc (BALDUR_PSCI_VERSION, 0, 0, 0);
+  int64_t reset2_feat = psci_smc (BALDUR_PSCI_FEATURES, BALDUR_PSCI_RESET2_64, 0, 0);
+
+  if (qcom_scm_avail (0x02000601U)) mask |= 1u;
+  if (qcom_scm_avail (0x02000501U)) mask |= 2u;
+  if (qcom_scm_avail (0x02000502U)) mask |= 4u;
+  sdi_avail = qcom_scm_avail (0x02000109U);
+  (void)qcom_scm_call (BALDUR_SCM_INFO, 1u, 0x03000922U, 0ULL, &oem_avail);
+  if ((mask & 2u) != 0u) {
+    dload_rc = qcom_scm_call (BALDUR_SCM_IO_READ, 1u, BALDUR_TCSR_DLOAD_PA, 0ULL, &dload_val);
+  }
+  ring_puts ("BALDUR_USB: edlprobe scm_mask=");
+  ring_hex (mask);
+  ring_puts (" sdi=");
+  ring_hex ((uint32_t)sdi_avail);
+  ring_puts (" oem=");
+  ring_hex (oem_avail);
+  ring_puts (" dload_rc=");
+  ring_hex ((uint32_t)dload_rc);
+  ring_puts (" dload_val=");
+  ring_hex (dload_val);
+  ring_puts (" psci_ver=");
+  ring_hex ((uint32_t)psci_ver);
+  ring_puts (" reset2_feat=");
+  ring_hex ((uint32_t)reset2_feat);
+  ring_puts ("\r\n");
 }
 
 static int
@@ -959,7 +1056,50 @@ handle_cmd_line (const char *line)
     return;
   }
   if (cmd_eq (line, "help")) {
-    ring_puts ("BALDUR_USB: commands: ping diag dmesg edl fastboot reboot host\r\n");
+    ring_puts ("BALDUR_USB: commands: ping diag dmesg touch edlprobe edl edl-legacy fastboot reboot host\r\n");
+    return;
+  }
+  if (cmd_eq (line, "edlprobe")) {
+    baldur_edl_probe_cmd ();
+    return;
+  }
+  if (cmd_eq (line, "touch")) {
+    const char *step = "unlinked";
+    uint32_t err = 0, trim = 0;
+    uint64_t pkts = 0, reps = 0;
+    uint32_t mode = 0, irq_live = 0, intr_cfg = 0, intr_st = 0, pin_lvl = 0;
+    uint64_t irq_cnt = 0, zero_skips = 0;
+    if (baldur_touch_diag != NULL) {
+      baldur_touch_diag (&step, &err, &trim, &pkts, &reps);
+    }
+    if (baldur_touch_diag_ext != NULL) {
+      baldur_touch_diag_ext (&mode, &irq_live, &irq_cnt, &zero_skips, &intr_cfg, &intr_st, &pin_lvl);
+    }
+    ring_puts ("BALDUR_USB: touch step=");
+    ring_puts (step ? step : "null");
+    ring_puts (" mode=");
+    ring_dec (mode);
+    ring_puts (" err=");
+    ring_hex (err);
+    ring_puts (" trim=");
+    ring_hex (trim);
+    ring_puts (" pkts=");
+    ring_dec (pkts);
+    ring_puts (" reps=");
+    ring_dec (reps);
+    ring_puts (" irq_live=");
+    ring_dec (irq_live);
+    ring_puts (" irqs=");
+    ring_dec (irq_cnt);
+    ring_puts (" zero_skips=");
+    ring_dec (zero_skips);
+    ring_puts (" icfg=");
+    ring_hex (intr_cfg);
+    ring_puts (" ist=");
+    ring_hex (intr_st);
+    ring_puts (" pin=");
+    ring_dec (pin_lvl);
+    ring_puts ("\r\n");
     return;
   }
   if (cmd_eq (line, "dmesg")) {
@@ -1016,14 +1156,52 @@ handle_cmd_line (const char *line)
     return;
   }
   if (cmd_eq (line, "edl")) {
-    ring_puts ("BALDUR_USB: entering 9008 EDL (PSCI_SYSTEM_RESET2 0x80000000 0x1)\r\n");
+    /* Verified TB323FU/SM8850P EDL sequence (matches stock DT qcom,dload-mode
+     * @ 0x1fd9000 + Qualcomm SCM_DISABLE_SDI + OEM_REBOOT / PSCI_RESET2(0,0)). */
+    uint32_t old_dload = 0, verify_dload = 0;
+    int can_scm = qcom_scm_avail (0x02000601U) &&
+                  qcom_scm_avail (0x02000501U) &&
+                  qcom_scm_avail (0x02000502U);
+    int oem_reset = can_scm ? qcom_scm_avail (0x03000922U) : 0;
+    int sdi_avail = can_scm ? qcom_scm_avail (0x02000109U) : 0;
+    if (can_scm &&
+        qcom_scm_call (BALDUR_SCM_IO_READ, 1u, BALDUR_TCSR_DLOAD_PA, 0ULL, &old_dload) == 0 &&
+        qcom_scm_call (BALDUR_SCM_IO_WRITE, 2u, BALDUR_TCSR_DLOAD_PA, 1ULL, NULL) == 0 &&
+        qcom_scm_call (BALDUR_SCM_IO_READ, 1u, BALDUR_TCSR_DLOAD_PA, 0ULL, &verify_dload) == 0 &&
+        verify_dload == 1u) {
+      if (sdi_avail) {
+        (void)qcom_scm_call (BALDUR_SCM_DISABLE_SDI, 2u, 1ULL, 0ULL, NULL);
+      }
+      ring_puts ("BALDUR_USB: entering 9008 EDL (dload=1 sdi=");
+      ring_dec ((uint64_t)sdi_avail);
+      ring_puts (" oem=");
+      ring_dec ((uint64_t)oem_reset);
+      ring_puts (")\r\n");
+      drain (500000u);
+      if (regs != 0) {
+        wr (regs, 0xc704, rd (regs, 0xc704) & ~(1u << 31));
+      }
+      spin_us (30000u);
+      (void)ml_set_interrupts_enabled (FALSE);
+      if (oem_reset) {
+        (void)qcom_scm_call (BALDUR_SCM_OEM_REBOOT, 0u, 0ULL, 0ULL, NULL);
+      }
+      psci_reset2 (0ULL, 0ULL);
+    }
+    ring_puts ("BALDUR_USB: SCM dload unavailable/failed (old=");
+    ring_hex (old_dload);
+    ring_puts (" ver=");
+    ring_hex (verify_dload);
+    ring_puts ("), aborting EDL (use edl-legacy to force)\r\n");
+    return;
+  }
+  if (cmd_eq (line, "edl-legacy")) {
+    ring_puts ("BALDUR_USB: entering 9008 EDL legacy (PSCI_SYSTEM_RESET2 0x80000000 0x1)\r\n");
     drain (500000u);
-    /* Drop DWC3 RUN_STOP cleanly so Windows releases COM3 before 9008 reset. */
     if (regs != 0) {
       wr (regs, 0xc704, rd (regs, 0xc704) & ~(1u << 31));
     }
     spin_us (30000u);
-    /* SM8850P (kaanapali) psci reboot-mode: mode-edl = <0x80000000 0x1>. */
     psci_reset2 (0x80000000ULL, 0x1ULL);
   }
   if (cmd_eq (line, "fastboot") || cmd_eq (line, "bootloader")) {
@@ -1045,7 +1223,7 @@ handle_cmd_line (const char *line)
     spin_us (30000u);
     psci_reset_cold ();
   }
-  ring_puts ("BALDUR_USB: unknown command (try: help ping diag dmesg edl fastboot reboot host)\r\n");
+  ring_puts ("BALDUR_USB: unknown command (try: help ping diag dmesg touch edlprobe edl fastboot reboot host)\r\n");
 }
 
 /* Live-tail XNU's kernel msgbufp into the USB CDC ring so post-boot printf()/IOLog()

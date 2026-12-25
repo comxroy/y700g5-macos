@@ -1,18 +1,20 @@
-Subject: [PATCH] baldur: honor kern.maxvnodes and raise desiredvnodes floor to 65536 on >=2 GiB macOS 27
+Subject: [PATCH] baldur: honor kern.maxvnodes and raise default desiredvnodes floor to 65536 on >=2 GiB macOS 27
 
-Prevents vnode table exhaustion when macOS 27 launchd spawns 100+ system daemons.
+Prevents vnode table exhaustion when macOS 27 launchd spawns 100+ system daemons,
+while honoring explicit kern.maxvnodes boot-args (8192..262144) for memory tuning.
 
 diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
 index ec19ee79..af34ee00 100644
 --- a/bsd/dev/unix_startup.c
 +++ b/bsd/dev/unix_startup.c
-@@ -186,6 +186,14 @@ bsd_startupearly(void)
+@@ -186,6 +186,15 @@ bsd_startupearly(void)
  			}
  #endif
  		}
 +		{
 +			int boot_vnodes = 0;
-+			if (PE_parse_boot_argn("kern.maxvnodes", &boot_vnodes, sizeof(boot_vnodes)) && boot_vnodes > desiredvnodes) {
++			if (PE_parse_boot_argn("kern.maxvnodes", &boot_vnodes, sizeof(boot_vnodes)) &&
++			    boot_vnodes >= 8192 && boot_vnodes <= 262144) {
 +				desiredvnodes = boot_vnodes;
 +			} else if (desiredvnodes < 65536 && sane_size >= (2ULL << 30)) {
 +				desiredvnodes = 65536;

@@ -335,8 +335,22 @@ extern "C" IOService *baldur_hid_create_device(IOService *provider, const Baldur
     memcpy(mem, &signedVptr, sizeof(signedVptr));
 
     IOService *svc = reinterpret_cast<IOService *>(mem);
-    if (!svc->init() || !svc->attach(provider) || !svc->start(provider)) {
-        printf("BALDUR HidDevice: init/attach/start failed for %s\n",
+    if (!svc->init()) {
+        printf("BALDUR HidDevice: init failed for %s\n",
+               cfg->product ? cfg->product : "HID");
+        svc->release();
+        return nullptr;
+    }
+    if (cfg->digitizer) {
+        svc->setProperty("Built-In", true);
+        svc->setProperty("DisplayIntegrated", true);
+        svc->setProperty("DigitizerCollectionDispatch", true);
+        if (cfg->displayUuid && cfg->displayUuid[0]) {
+            svc->setProperty("displayUUID", cfg->displayUuid);
+        }
+    }
+    if (!svc->attach(provider) || !svc->start(provider)) {
+        printf("BALDUR HidDevice: attach/start failed for %s\n",
                cfg->product ? cfg->product : "HID");
         svc->detach(provider);
         svc->release();
