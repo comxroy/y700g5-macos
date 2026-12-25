@@ -240,6 +240,31 @@ static void post(unsigned code, const void *data, unsigned bytes)
     (void)kev_post_msg(&message);
 }
 
+/* Channels airportd is told about before the first scan has filled the real
+ * regulatory table (GET 27/254/207). OnePlus' WifiApple80211 answers these
+ * from a static regulatory table too (fillChannelList/fillChannelsInfo) and
+ * never with ENXIO: airportd asks at 29 s, long before our first passive scan
+ * ends at 37.8 s, and a failing channel query leaves it without any channel
+ * list to build a scan request from. */
+static unsigned apple_default_channels(PeachWmiScanChannel *out, unsigned capacity)
+{
+    static const uint16_t freq[] = {
+        2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+        5180, 5200, 5220, 5240,
+        5745, 5765, 5785, 5805, 5825
+    };
+    unsigned n = 0;
+    for (unsigned i = 0; i < sizeof(freq) / sizeof(freq[0]) && n < capacity; i++) {
+        memset(&out[n], 0, sizeof(out[n]));
+        out[n].frequency = freq[i];
+        out[n].flags = 1u;
+        out[n].power = 0x7fu;
+        out[n].antenna = 0x3u;
+        n++;
+    }
+    return n;
+}
+
 static void post_power_event(unsigned powered)
 {
     (void)powered;
@@ -341,7 +366,7 @@ static int get(AppleRequest *r, const AppleIo *io)
          * bits 1(TKIP), 2(AES), 3(AES-CCM), 6(PM), 9(short slot), 10(short preamble),
          * 13(WPA), 14(WPA2), 17(short GI 20), 19(TSN), 22(SCAN_REQ_MULTIPLE),
          * 29(dual-band), 46(SCAN_DONE event). */
-        static const uint8_t cap_bits[] = { 1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 29, 46 };
+        static const uint8_t cap_bits[] = { 1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 29, 46, 48, 75 };
         uint8_t capabilities[23] = {0};
         for (unsigned i = 0; i < sizeof(cap_bits) / sizeof(cap_bits[0]); ++i) {
             capabilities[cap_bits[i] / 8] |= (uint8_t)(1u << (cap_bits[i] % 8));
@@ -415,6 +440,7 @@ static int get(AppleRequest *r, const AppleIo *io)
     case 27: case 254: case 207: {
         PeachWmiScanChannel channels[PEACH_WMI_SCAN_CHANNELS];
         unsigned count = peach_net_channels(channels, PEACH_WMI_SCAN_CHANNELS);
+        if (!count) count = apple_default_channels(channels, PEACH_WMI_SCAN_CHANNELS);
         if (!count) return ENXIO;
         size_t bytes = r->type == 207 ? sizeof(AppleChannelsInfo) : sizeof(AppleChannels);
         void *out = kalloc_data(bytes, Z_WAITOK | Z_ZERO);
@@ -674,8 +700,12 @@ int peach_apple80211_ioctl_ex(u_long command, void *data, int privileged,
     lck_mtx_lock(&apple_lock);
     unsigned first = (t >= 0 && t < 640) ? !(apple_ioc_seen[t / 32] & (1u << (t % 32))) : 0u;
     if (t >= 0 && t < 640) apple_ioc_seen[t / 32] |= (1u << (t % 32));
-    unsigned key_req = (t == 19 || t == 10 || t == 86 || t == 20 || t == 21 || t == 22 || t == 29);
-    if (apple_ioc_shown < 120u || first || (key_req && apple_ioc_shown < 260u)) {
+    unsigned key_req = (t == 19 || t == 10 || t == 86 || t == 20 || t == 21 || t == 22 || t == 29 ||
+                        t == 11 || t == 27 || t == 254 || t == 207 || t == 12 || t == 13 || t == 96 || t == 28);
+    /* Every SET and the key GETs are logged without a cap so a later toggle /
+     * scan can always be followed on COM5; the old 260-entry cap ran out
+     * during boot and made airportd look silent. */
+    if (command == APPLE_SET || apple_ioc_shown < 120u || first || key_req) {
         seq = ++apple_ioc_shown;
         log_it = 1;
     }
