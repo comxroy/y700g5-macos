@@ -27,10 +27,12 @@ index 5666b8b..c2f712b 100644
  
  /*
   * The segment buffer size is a tradeoff.
-@@ -968,6 +969,51 @@ KMEM_RANGE_REGISTER_DYNAMIC(compressor, &compressor_range, ^() {
+@@ -968,6 +969,53 @@ KMEM_RANGE_REGISTER_DYNAMIC(compressor, &compressor_range, ^() {
  	return compressor_size;
  });
  
++extern vm_map_size_t vm_compressor_fit_kva(vm_map_size_t avail_va);
++
 +vm_map_size_t
 +vm_compressor_fit_kva(vm_map_size_t avail_va)
 +{
@@ -163,23 +165,11 @@ index 0000000..7db98c9
 +}
 +
 +#endif /* _VM_VM_COMPRESSOR_KVA_POLICY_H_ */
-diff --git a/osfmk/vm/vm_compressor_xnu.h b/osfmk/vm/vm_compressor_xnu.h
-index 7afe53d..ff15f45 100644
---- a/osfmk/vm/vm_compressor_xnu.h
-+++ b/osfmk/vm/vm_compressor_xnu.h
-@@ -586,6 +586,7 @@ extern bool vm_compressor_swapout_conditions_met(void);
- extern bool vm_compressor_low_on_space(void);
- extern bool vm_compressor_compressed_pages_nearing_limit(void);
- extern bool vm_compressor_out_of_space(void);
-+extern vm_map_size_t vm_compressor_fit_kva(vm_map_size_t avail_va);
- 
- #if HAS_MTE
- // number of tagged pages ever sent to the compressor
 diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
 index e71e45b..4cd0e24 100644
 --- a/osfmk/vm/vm_kern.c
 +++ b/osfmk/vm/vm_kern.c
-@@ -3075,6 +3075,33 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+@@ -3075,6 +3075,34 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
  		.kc_flags = KC_NO_ENTRY,
  	};
  
@@ -189,6 +179,7 @@ index e71e45b..4cd0e24 100644
 +	 * kmem_ptr and kmem_data always keep at least half of the remaining VA.
 +	 */
 +	{
++		extern vm_map_size_t vm_compressor_fit_kva(vm_map_size_t avail_va);
 +		uint32_t compressor_idx = UINT32_MAX;
 +		vm_map_size_t other_claims = 0;
 +
