@@ -1219,8 +1219,117 @@ extern "C" bool native_legacy_set_refresh_properties(void *display)
 
 extern "C" void native_legacy_vsync_observed(unsigned event, unsigned hz)
 {
-    (void)event;
-    (void)hz;
+    static uint32_t seenMask = 0u;
+    if (event < 16u && !(seenMask & (1u << event))) {
+        seenMask |= (1u << event);
+        printf("BALDUR GopDisplay: vsync event=%u hz=%u\n", event, hz);
+    }
+}
+
+namespace {
+volatile uint32_t gDynamicRotate = 0xffffffffu;
+}
+
+extern "C" unsigned baldur_gop_get_rotate(void)
+{
+    uint32_t r = __atomic_load_n(&gDynamicRotate, __ATOMIC_ACQUIRE);
+    if (r == 0xffffffffu) {
+        unsigned v = 0u;
+        PE_parse_boot_argn("baldur-rotate", &v, sizeof(v));
+        r = (v == 90u || v == 180u || v == 270u) ? v : 0u;
+        __atomic_store_n(&gDynamicRotate, r, __ATOMIC_RELEASE);
+    }
+    return r;
+}
+
+extern "C" void baldur_gop_set_rotate(unsigned rot)
+{
+    if (rot != 0u && rot != 90u && rot != 180u && rot != 270u) {
+        return;
+    }
+    __atomic_store_n(&gDynamicRotate, rot, __ATOMIC_RELEASE);
+    printf("BALDUR GopDisplay: dynamic rotate -> %u\n", rot);
+}
+
+/* Pure read-only MDSS DPU 13.0 probe at 0x09800000 (SM8850P / TB323FU).
+ * Discovers active splash SSPP pipes, CTL flush masks, and measures the physical
+ * panel refresh rate from INTF frame counters over 100 ms (zero MMIO writes). */
+extern "C" void baldur_dpu_probe_readonly(void)
+{
+    uint32_t probe = 1u;
+    (void)PE_parse_boot_argn("baldur-dpu-probe", &probe, sizeof(probe));
+    if (!probe) {
+        return;
+    }
+    constexpr uint64_t kMdssPa = 0x09800000ull;
+    constexpr uint32_t kMdssLen = 0x80000u;
+    constexpr uint32_t kMdpOff = 0x1000u;
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+        kMdssPa, kMdssLen, kIODirectionIn);
+    if (!desc) {
+        printf("BALDUR DPU-Probe: IOMemoryDescriptor failed\n");
+        return;
+    }
+    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
+    desc->release();
+    if (!map || !map->getVirtualAddress()) {
+        OSSafeReleaseNULL(map);
+        printf("BALDUR DPU-Probe: map failed\n");
+        return;
+    }
+    volatile const uint32_t *mdss = reinterpret_cast<volatile const uint32_t *>(map->getVirtualAddress());
+    auto rd = [mdss](uint32_t off) -> uint32_t {
+        uint32_t v = mdss[off / 4u];
+        __asm__ volatile("dsb ld" ::: "memory");
+        return v;
+    };
+
+    const uint32_t mdssVer = rd(0x0000u);
+    const uint32_t mdpVer  = rd(kMdpOff + 0x0000u);
+    printf("BALDUR DPU-Probe: MDSS_VER=%08x MDP_VER=%08x\n", mdssVer, mdpVer);
+
+    struct SsppDef { uint32_t off; const char *name; };
+    static constexpr SsppDef kSspps[] = {
+        {0x4000u, "VIG0"}, {0x6000u, "VIG1"}, {0x8000u, "VIG2"}, {0xa000u, "VIG3"},
+        {0x24000u, "DMA0"}, {0x26000u, "DMA1"}, {0x28000u, "DMA2"},
+        {0x2a000u, "DMA3"}, {0x2c000u, "DMA4"}, {0x2e000u, "DMA5"},
+    };
+    for (const auto &s : kSspps) {
+        const uint32_t a0 = rd(kMdpOff + s.off + 0x14u);
+        const uint32_t a1 = rd(kMdpOff + s.off + 0x1cu);
+        const uint32_t st0 = rd(kMdpOff + s.off + 0x24u) & 0xffffu;
+        const uint32_t fmt = rd(kMdpOff + s.off + 0x30u);
+        const uint32_t sz  = rd(kMdpOff + s.off + 0x00u);
+        if ((a0 >= 0xfc000000u && a0 < 0xff800000u) || (a1 >= 0xfc000000u && a1 < 0xff800000u)) {
+            printf("BALDUR DPU-Probe: active %s off=%x a0=%08x a1=%08x stride=%u sz=%08x fmt=%08x\n",
+                   s.name, s.off, a0, a1, st0, sz, fmt);
+        }
+    }
+    for (unsigned c = 0; c < 4u; ++c) {
+        const uint32_t base = kMdpOff + 0x15000u + c * 0x1000u;
+        const uint32_t intf = rd(base + 0xf4u);
+        const uint32_t flsh = rd(base + 0x18u);
+        if (intf) {
+            printf("BALDUR DPU-Probe: CTL%u intf_active=%08x flush=%08x\n", c, intf, flsh);
+        }
+    }
+    /* Sample INTF1/INTF2 frame counters (0x350ac / 0x360ac relative to MDP) over 100 ms. */
+    const uint32_t f0a = rd(kMdpOff + 0x340acu);
+    const uint32_t f1a = rd(kMdpOff + 0x350acu);
+    const uint32_t f2a = rd(kMdpOff + 0x360acu);
+    const uint32_t l1a = rd(kMdpOff + 0x350b0u);
+    const uint32_t l2a = rd(kMdpOff + 0x360b0u);
+    IOSleep(100);
+    const uint32_t f0b = rd(kMdpOff + 0x340acu);
+    const uint32_t f1b = rd(kMdpOff + 0x350acu);
+    const uint32_t f2b = rd(kMdpOff + 0x360acu);
+    const uint32_t l1b = rd(kMdpOff + 0x350b0u);
+    const uint32_t l2b = rd(kMdpOff + 0x360b0u);
+    printf("BALDUR DPU-Probe: INTF 100ms dF0=%u dF1=%u dF2=%u (est Hz=%u/%u/%u) lines=%u->%u/%u->%u\n",
+           f0b - f0a, f1b - f1a, f2b - f2a,
+           (f0b - f0a) * 10u, (f1b - f1a) * 10u, (f2b - f2a) * 10u,
+           l1a, l1b, l2a, l2b);
+    map->release();
 }
 
 extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)

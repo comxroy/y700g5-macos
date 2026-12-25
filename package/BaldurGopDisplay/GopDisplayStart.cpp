@@ -731,6 +731,8 @@ extern "C" void native_baldur_gop_display_start(void)
     }
 
     printf("BALDUR GopDisplay: start\n");
+    extern "C" void baldur_dpu_probe_readonly(void);
+    baldur_dpu_probe_readonly();
     bool started = display->start(provider);
     printf("BALDUR GopDisplay: start -> %d\n", started ? 1 : 0);
     if (started) {

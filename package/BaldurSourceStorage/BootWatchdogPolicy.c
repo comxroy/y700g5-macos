@@ -20,37 +20,111 @@
 extern errno_t VNOP_READDIR(vnode_t, struct uio *, int, int *, int *,
                             vfs_context_t);
 
-static const char policy_head[] =
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-    "<plist version=\"1.0\"><dict>";
-static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
-static const char policy_spotlight[] =
-    "<key>com.apple.metadata.mds</key><true/>"
-    "<key>com.apple.metadata.mds.index</key><true/>"
-    "<key>com.apple.metadata.mds.scan</key><true/>"
-    "<key>com.apple.corespotlightd</key><true/>"
-    "<key>com.apple.spotlightknowledged</key><true/>"
-    "<key>com.apple.mediaanalysisd</key><true/>"
-    "<key>com.apple.photoanalysisd</key><true/>";
-static const char policy_noisy[] =
-    "<key>com.apple.mobileactivationd</key><true/>"
-    "<key>com.apple.prngseedd</key><true/>"
-    "<key>com.apple.security.xprotectd</key><true/>"
-    "<key>com.apple.endpointsecurity.endpointsecurityd</key><true/>"
-    "<key>com.apple.modelcatalogd</key><true/>";
-static const char policy_user_501[] =
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-    "<plist version=\"1.0\"><dict>"
-    "<key>com.apple.ModelCatalogAgent</key><true/>"
-    "</dict></plist>\n";
-static const char policy_tail[] = "</dict></plist>\n";
+static const char *const kSpotlightJobs[] = {
+    "com.apple.metadata.mds",
+    "com.apple.metadata.mds.index",
+    "com.apple.metadata.mds.scan",
+    "com.apple.corespotlightd",
+    "com.apple.spotlightknowledged",
+    "com.apple.mediaanalysisd",
+    "com.apple.photoanalysisd",
+};
+static const char *const kNoisyJobs[] = {
+    "com.apple.mobileactivationd",
+    "com.apple.prngseedd",
+    "com.apple.security.xprotectd",
+    "com.apple.endpointsecurity.endpointsecurityd",
+    "com.apple.modelcatalogd",
+    "com.apple.ReportCrash.Root",
+};
+static const char *const kUser501Jobs[] = {
+    "com.apple.ModelCatalogAgent",
+    "com.apple.ReportCrash",
+    "com.apple.ProblemReporter",
+};
 
 volatile int baldur_watchdog_policy_status = -1;
 
+/* Build an Apple binary plist (bplist00) dictionary mapping keys[0..count-1] -> true.
+ * macOS 27.3 launchd expects bplist00 for /private/var/db/com.apple.xpc.launchd/disabled*.plist. */
+static size_t
+build_bplist_bool_dict(const char *const *keys, unsigned count, uint8_t *out, size_t cap)
+{
+    if (!keys || count == 0u || count > 64u || !out || cap < 64u) {
+        return 0;
+    }
+    uint16_t offs[66];
+    size_t pos = 0;
+
+    if (pos + 8u > cap) return 0;
+    memcpy(out + pos, "bplist00", 8u);
+    pos += 8u;
+
+    /* Object 0: root dict */
+    offs[0] = (uint16_t)pos;
+    if (count < 15u) {
+        if (pos + 1u + 2u * count > cap) return 0;
+        out[pos++] = (uint8_t)(0xD0u | count);
+    } else {
+        if (pos + 3u + 2u * count > cap) return 0;
+        out[pos++] = 0xDFu;
+        out[pos++] = 0x10u;
+        out[pos++] = (uint8_t)count;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        out[pos++] = (uint8_t)(2u + i); /* key ref */
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        out[pos++] = 1u; /* value ref -> object 1 (true) */
+    }
+
+    /* Object 1: boolean true */
+    if (pos + 1u > cap) return 0;
+    offs[1] = (uint16_t)pos;
+    out[pos++] = 0x09u;
+
+    /* Objects 2..count+1: ASCII string keys */
+    for (unsigned i = 0; i < count; ++i) {
+        size_t len = strlen(keys[i]);
+        if (len == 0u || len > 200u) return 0;
+        if (pos > 0xFF00u) return 0;
+        offs[2u + i] = (uint16_t)pos;
+        if (len < 15u) {
+            if (pos + 1u + len > cap) return 0;
+            out[pos++] = (uint8_t)(0x50u | len);
+        } else {
+            if (pos + 3u + len > cap) return 0;
+            out[pos++] = 0x5Fu;
+            out[pos++] = 0x10u;
+            out[pos++] = (uint8_t)len;
+        }
+        memcpy(out + pos, keys[i], len);
+        pos += len;
+    }
+
+    const unsigned num_objs = count + 2u;
+    const size_t off_table = pos;
+    if (pos + num_objs * 2u + 32u > cap || off_table > 0xFFFFu) {
+        return 0;
+    }
+    for (unsigned i = 0; i < num_objs; ++i) {
+        out[pos++] = (uint8_t)(offs[i] >> 8);
+        out[pos++] = (uint8_t)(offs[i] & 0xFFu);
+    }
+
+    /* 32-byte bplist00 trailer */
+    memset(out + pos, 0, 32u);
+    out[pos + 6u] = 2u; /* offsetIntSize */
+    out[pos + 7u] = 1u; /* objectRefSize */
+    out[pos + 15u] = (uint8_t)num_objs;
+    out[pos + 30u] = (uint8_t)((off_table >> 8) & 0xFFu);
+    out[pos + 31u] = (uint8_t)(off_table & 0xFFu);
+    pos += 32u;
+    return pos;
+}
+
 static int
-append_job(char *policy, size_t cap, const char **cursor)
+parse_job_label(const char **cursor, char *out, size_t cap)
 {
     const char *p = *cursor;
     while (*p == ',') {
@@ -70,19 +144,13 @@ append_job(char *policy, size_t cap, const char **cursor)
         ++p;
     }
     size_t len = (size_t)(p - start);
-    if (!len || len > 120) {
+    if (!len || len >= cap) {
         return EINVAL;
     }
-    char label[128];
-    memcpy(label, start, len);
-    label[len] = '\0';
-    if (strlcat(policy, "<key>", cap) >= cap ||
-        strlcat(policy, label, cap) >= cap ||
-        strlcat(policy, "</key><true/>", cap) >= cap) {
-        return ENAMETOOLONG;
-    }
+    memcpy(out, start, len);
+    out[len] = '\0';
     *cursor = p;
-    return 0;
+    return 1;
 }
 
 static void
@@ -102,8 +170,8 @@ probe_path(proc_t p, user_addr_t scratch, const char *path)
 }
 
 static int
-write_plist_file(proc_t p, user_addr_t scratch, const char *path,
-                 const char *body, uid_t uid, gid_t gid)
+write_raw_file(proc_t p, user_addr_t scratch, const char *path,
+               const void *body, size_t blen, uid_t uid, gid_t gid)
 {
     int32_t result = 0;
     int fd = -1;
@@ -120,9 +188,10 @@ write_plist_file(proc_t p, user_addr_t scratch, const char *path,
         return error;
     }
     fd = result;
-    for (size_t sent = 0, blen = strlen(body); sent < blen;) {
+    const uint8_t *bytes = (const uint8_t *)body;
+    for (size_t sent = 0; sent < blen;) {
         size_t piece = blen - sent < 0x1f0 ? blen - sent : 0x1f0;
-        if ((error = copyout(body + sent, scratch + 0x200, piece)) != 0) {
+        if ((error = copyout(bytes + sent, scratch + 0x200, piece)) != 0) {
             break;
         }
         struct write_args wr = { .fd = fd, .cbuf = scratch + 0x200, .nbyte = piece };
@@ -149,6 +218,74 @@ write_plist_file(proc_t p, user_addr_t scratch, const char *path,
     return error;
 }
 
+static int
+write_plist_file(proc_t p, user_addr_t scratch, const char *path,
+                 const char *body, uid_t uid, gid_t gid)
+{
+    return write_raw_file(p, scratch, path, body, strlen(body), uid, gid);
+}
+
+static unsigned
+cleanup_stale_crash_reports(proc_t p, user_addr_t scratch, const char *dir_path)
+{
+    static uint8_t dir_buf[4096];
+    vnode_t vp = NULL;
+    vfs_context_t ctx = vfs_context_kernel();
+    if (vnode_lookup(dir_path, 0, &vp, ctx) != 0 || !vp) {
+        return 0;
+    }
+    if (!vnode_isdir(vp)) {
+        vnode_put(vp);
+        return 0;
+    }
+    uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
+    if (!uio) {
+        vnode_put(vp);
+        return 0;
+    }
+    (void)uio_addiov(uio, (user_addr_t)(uintptr_t)dir_buf, sizeof(dir_buf));
+    int eofflag = 0, numdirent = 0;
+    int err = (int)VNOP_READDIR(vp, uio, 0, &eofflag, &numdirent, ctx);
+    user_ssize_t resid = uio_resid(uio);
+    uio_free(uio);
+    vnode_put(vp);
+    if (err != 0 || resid < 0) {
+        return 0;
+    }
+    const unsigned header = (unsigned)(sizeof(struct dirent) -
+                                       sizeof(((struct dirent *)0)->d_name));
+    const unsigned used = (unsigned)(sizeof(dir_buf) - (size_t)resid);
+    unsigned offset = 0, removed = 0;
+    while (offset + header + 1u <= used) {
+        struct dirent *entry = (struct dirent *)(void *)(dir_buf + offset);
+        if (entry->d_reclen < header + 1u || entry->d_reclen > used - offset ||
+            entry->d_namlen + 1u > entry->d_reclen - header) {
+            break;
+        }
+        char name[128];
+        if (entry->d_namlen < sizeof(name) && entry->d_type != DT_DIR) {
+            memcpy(name, entry->d_name, entry->d_namlen);
+            name[entry->d_namlen] = '\0';
+            if (strncmp(name, "WindowServer", 12) == 0 ||
+                strncmp(name, "bluetoothd", 10) == 0 ||
+                strncmp(name, "watchdogd", 9) == 0) {
+                char full[256];
+                int n = snprintf(full, sizeof(full), "%s/%s", dir_path, name);
+                if (n > 0 && (size_t)n < sizeof(full) &&
+                    copyout(full, scratch, (size_t)n + 1u) == 0) {
+                    struct unlink_args ua = { .path = scratch };
+                    int32_t res = 0;
+                    if (unlink(p, &ua, &res) == 0) {
+                        ++removed;
+                    }
+                }
+            }
+        }
+        offset += entry->d_reclen;
+    }
+    return removed;
+}
+
 static void
 apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
 {
@@ -156,7 +293,7 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
         return;
     }
     int32_t result = 0;
-    const char *marker = "/private/var/db/.baldur_tablet_ui_v2";
+    const char *marker = "/private/var/db/.baldur_tablet_ui_v3";
     if (mode == 1u && copyout(marker, scratch, strlen(marker) + 1) == 0) {
         struct open_args chk = { .path = scratch, .flags = O_RDONLY, .mode = 0 };
         if (open(p, &chk, &result) == 0 && result >= 0) {
@@ -203,6 +340,7 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
         "<plist version=\"1.0\"><dict>"
         "<key>DialogType</key><string>none</string>"
+        "<key>UseUNC</key><integer>0</integer>"
         "</dict></plist>\n";
 
     /* Pre-register virtual HID keyboard (VID 0x1af4=6900, PID 0x5055=20565) as ANSI (40)
@@ -278,7 +416,7 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
     int e_su = write_plist_file(p, scratch,
                                 "/Library/Preferences/com.apple.SoftwareUpdate.plist",
                                 kSoftwareUpdatePlist, 0, 0);
-    printf("BALDUR tablet-ui v2: mode=%u ss=%d ua=%d lw=%d pm=%d cr=%d/%d kb=%d su=%d\n",
+    printf("BALDUR tablet-ui v3: mode=%u ss=%d ua=%d lw=%d pm=%d cr=%d/%d kb=%d su=%d\n",
            mode, e_ss, e_ua, e_lw, e_pm, e_cr1, e_cr2, e_kb, e_su);
 
     if (e_ss == 0 && e_ua == 0 && copyout(marker, scratch, strlen(marker) + 1) == 0) {
@@ -301,10 +439,12 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     unsigned no_spotlight = 0;
     unsigned no_noisy = 0;
     unsigned tablet_ui = 0;
+    unsigned bt_enabled = 0;
     char jobs[256] = { 0 };
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
     PE_parse_boot_argn("disable-spotlight", &no_spotlight, sizeof(no_spotlight));
     PE_parse_boot_argn("disable-noisy", &no_noisy, sizeof(no_noisy));
+    PE_parse_boot_argn("baldur-bt", &bt_enabled, sizeof(bt_enabled));
     tablet_ui = no_noisy ? 1u : 0u;
     (void)PE_parse_boot_argn("tablet-ui", &tablet_ui, sizeof(tablet_ui));
     PE_parse_boot_arg_str("disable-jobs", jobs, sizeof(jobs));
@@ -315,108 +455,81 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 
     apply_tablet_ui_defaults(p, scratch, tablet_ui);
 
+    if (no_noisy) {
+        unsigned r1 = cleanup_stale_crash_reports(p, scratch, "/Library/Logs/DiagnosticReports");
+        unsigned r2 = cleanup_stale_crash_reports(p, scratch, "/Users/admin/Library/Logs/DiagnosticReports");
+        if (r1 || r2) {
+            printf("BALDUR boot-policy: cleaned stale crash reports sys=%u user=%u\n", r1, r2);
+        }
+    }
+
     if (!enabled && !no_spotlight && !no_noisy && !jobs[0]) {
         baldur_watchdog_policy_status = 0;
         return 0;
     }
 
-    char policy[2048];
-    policy[0] = '\0';
-    strlcat(policy, policy_head, sizeof(policy));
-    if (enabled) {
-        strlcat(policy, policy_watchdogd, sizeof(policy));
+    const char *key_list[48];
+    char custom_buf[8][128];
+    unsigned key_count = 0, custom_count = 0;
+
+    if (enabled && key_count < 48u) {
+        key_list[key_count++] = "com.apple.watchdogd";
     }
     if (no_spotlight) {
-        strlcat(policy, policy_spotlight, sizeof(policy));
+        for (unsigned i = 0; i < sizeof(kSpotlightJobs) / sizeof(kSpotlightJobs[0]) && key_count < 48u; ++i) {
+            key_list[key_count++] = kSpotlightJobs[i];
+        }
     }
     if (no_noisy) {
-        strlcat(policy, policy_noisy, sizeof(policy));
+        for (unsigned i = 0; i < sizeof(kNoisyJobs) / sizeof(kNoisyJobs[0]) && key_count < 48u; ++i) {
+            key_list[key_count++] = kNoisyJobs[i];
+        }
+        /* Disable bluetoothd until WCN7860 BT UART HCI is ported (baldur-bt=1 re-enables). */
+        if (!bt_enabled && key_count < 48u) {
+            key_list[key_count++] = "com.apple.bluetoothd";
+        }
     }
     int error = 0;
     for (const char *c = jobs; *c;) {
-        if ((error = append_job(policy, sizeof(policy), &c)) != 0) {
-            if (!error && no_noisy) {
-        int e_u501 = write_plist_file(p, scratch,
-                                      "/private/var/db/com.apple.xpc.launchd/disabled.501.plist",
-                                      policy_user_501, 0, 0);
-        printf("BALDUR boot-policy: disabled.501.plist -> %d\n", e_u501);
-    }
-    baldur_watchdog_policy_status = error;
-            printf("BALDUR boot-policy: invalid disable-jobs (%d)\n", error);
-            return error;
+        if (custom_count >= 8u || key_count >= 48u) {
+            error = ENAMETOOLONG;
+            break;
+        }
+        int parsed = parse_job_label(&c, custom_buf[custom_count], sizeof(custom_buf[0]));
+        if (parsed < 0) {
+            error = parsed;
+            break;
+        }
+        if (parsed > 0) {
+            key_list[key_count++] = custom_buf[custom_count++];
         }
     }
-    strlcat(policy, policy_tail, sizeof(policy));
+    if (error != 0) {
+        baldur_watchdog_policy_status = error;
+        printf("BALDUR boot-policy: invalid disable-jobs (%d)\n", error);
+        return error;
+    }
+
+    uint8_t bplist[2048];
+    size_t bplist_len = build_bplist_bool_dict(key_list, key_count, bplist, sizeof(bplist));
+    if (bplist_len == 0u) {
+        baldur_watchdog_policy_status = ENAMETOOLONG;
+        printf("BALDUR boot-policy: bplist00 encode failed (keys=%u)\n", key_count);
+        return ENAMETOOLONG;
+    }
 
     int32_t result = 0;
-    int fd = -1;
     const char *directory = "/private/var/db/com.apple.xpc.launchd";
     const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
-    if ((error = copyout(directory, scratch, strlen(directory) + 1)) != 0) {
-        goto done;
-    }
-    struct mkdir_args md = { .path = scratch, .mode = 0755 };
-    error = mkdir(p, &md, &result);
-    if (error && error != EEXIST) {
-        goto done;
-    }
-    if ((error = copyout(path, scratch, strlen(path) + 1)) != 0) {
-        goto done;
-    }
-    struct open_args op = {
-        .path = scratch,
-        .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
-        .mode = 0644,
-    };
-    if ((error = open(p, &op, &result)) != 0) {
-        goto done;
-    }
-    fd = result;
-    for (size_t sent = 0, policy_len = strlen(policy); sent < policy_len;) {
-        size_t piece = policy_len - sent < 0x1f0 ? policy_len - sent : 0x1f0;
-        if ((error = copyout(policy + sent, scratch + 0x200, piece)) != 0) {
-            goto done;
+    if ((error = copyout(directory, scratch, strlen(directory) + 1)) == 0) {
+        struct mkdir_args md = { .path = scratch, .mode = 0755 };
+        error = mkdir(p, &md, &result);
+        if (error == EEXIST) {
+            error = 0;
         }
-        struct write_args wr = { .fd = fd, .cbuf = scratch + 0x200, .nbyte = piece };
-        user_ssize_t written = 0;
-        if ((error = write(p, &wr, &written)) != 0) {
-            goto done;
-        }
-        if (written != (user_ssize_t)piece) {
-            error = EIO;
-            goto done;
-        }
-        sent += piece;
     }
-    struct fchown_args owner = { .fd = fd, .uid = 0, .gid = 0 };
-    if ((error = fchown(p, &owner, &result)) != 0) {
-        goto done;
-    }
-    struct fchmod_args mode = { .fd = fd, .mode = 0644 };
-    if ((error = fchmod(p, &mode, &result)) != 0) {
-        goto done;
-    }
-    struct fsync_args sync = { .fd = fd };
-    if ((error = fsync(p, &sync, &result)) != 0) {
-        goto done;
-    }
-    struct fstat64_args sa = { .fd = fd, .ub = scratch + 0x800 };
-    struct stat64 st = { 0 };
-    if ((error = sys_fstat64(p, &sa, &result)) != 0 ||
-        (error = copyin(sa.ub, &st, sizeof(st))) != 0) {
-        goto done;
-    }
-    if (st.st_uid != 0 || st.st_gid != 0 || !S_ISREG(st.st_mode) ||
-        (st.st_mode & 0777) != 0644 || st.st_size != (off_t)strlen(policy)) {
-        error = EINVAL;
-    }
-done:
-    if (fd >= 0) {
-        struct close_args cl = { .fd = fd };
-        int e = sys_close(p, &cl, &result);
-        if (!error) {
-            error = e;
-        }
+    if (!error) {
+        error = write_raw_file(p, scratch, path, bplist, bplist_len, 0, 0);
     }
     if (!error) {
         const char *marker = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
@@ -437,20 +550,23 @@ done:
         }
     }
     if (!error && no_noisy) {
-        int e_u501 = write_plist_file(p, scratch,
-                                      "/private/var/db/com.apple.xpc.launchd/disabled.501.plist",
-                                      policy_user_501, 0, 0);
-        printf("BALDUR boot-policy: disabled.501.plist -> %d\n", e_u501);
+        uint8_t u501_buf[512];
+        size_t u501_len = build_bplist_bool_dict(
+            kUser501Jobs, (unsigned)(sizeof(kUser501Jobs) / sizeof(kUser501Jobs[0])),
+            u501_buf, sizeof(u501_buf));
+        int e_u501 = u501_len
+            ? write_raw_file(p, scratch,
+                             "/private/var/db/com.apple.xpc.launchd/disabled.501.plist",
+                             u501_buf, u501_len, 0, 0)
+            : ENAMETOOLONG;
+        printf("BALDUR boot-policy: disabled.501.plist (bplist00 %uB) -> %d\n",
+               (unsigned)u501_len, e_u501);
     }
     baldur_watchdog_policy_status = error;
-    printf("BALDUR boot-policy: disable-watchdogd=%u disable-spotlight=%u disable-noisy=%u status=%d\n",
-           enabled, no_spotlight, no_noisy, error);
+    printf("BALDUR boot-policy: bplist00 keys=%u bytes=%u wd=%u spot=%u noisy=%u bt=%u status=%d\n",
+           key_count, (unsigned)bplist_len, enabled, no_spotlight, no_noisy, bt_enabled, error);
     if (!error && enabled == 1u) {
-        /* The plist only gates launchd's job import; pl45b showed the job still ran
-         * (exec pid 84/239 watchdogd) and its brk #1 exit panicked the kernel. The
-         * kernel side of the same boot argument (patch 0050) is what keeps that exit
-         * from becoming a panic, so report both halves in one place. */
-        printf("BALDUR boot-policy: launchd override written; kernel watchdogd exit guard armed\n");
+        printf("BALDUR boot-policy: launchd bplist00 override written; kernel watchdogd exit guard armed\n");
     }
     return error;
 }

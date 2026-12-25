@@ -130,13 +130,19 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         f'#define BALDUR_ETH_METACLASS_VA {int(eth_bindings["__ZN20IOEthernetController10gMetaClassE"], 16):#x}ULL\n'
         f'#define BALDUR_ETH_VTABLE_VA {int(eth_abi["vtable"], 16):#x}ULL\n'
         f'#define BALDUR_ETH_C2_VA {int(eth_bindings["__ZN20IOEthernetControllerC2EPK11OSMetaClass"], 16):#x}ULL\n'
+        f'#define BALDUR_NETIF_SET_SUBTYPE_VA {int(eth_bindings["__ZN18IONetworkInterface19setInterfaceSubTypeEj"], 16):#x}ULL\n'
+        f'#define BALDUR_NETIF_SET_FLAGS_VA {int(eth_bindings["__ZN18IONetworkInterface8setFlagsEtt"], 16):#x}ULL\n'
+        f'#define BALDUR_NETIF_GET_IFNET_VA {int(eth_bindings["__ZNK18IONetworkInterface8getIfnetEv"], 16):#x}ULL\n'
+        f'#define BALDUR_MEDIUM_FACTORY_VA {int(eth_bindings["__ZN15IONetworkMedium6mediumEjyjjPKc"], 16):#x}ULL\n'
+        f'#define BALDUR_MEDIUM_ADD_VA {int(eth_bindings["__ZN15IONetworkMedium9addMediumEP12OSDictionaryPKS_"], 16):#x}ULL\n'
+        f'#define BALDUR_MEDIUM_GET_TYPE_VA {int(eth_bindings["__ZN15IONetworkMedium17getMediumWithTypeEPK12OSDictionaryjj"], 16):#x}ULL\n'
         f'#define BALDUR_ETH_INSTANCE_SIZE {int(eth_abi["instance_size"], 16):#x}U\n'
         f"#define BALDUR_ETH_SLOT_COUNT {len(eth_slots)}U\n"
         f"static const uint16_t baldur_eth_slot_diversity[{len(eth_slots)}] = {{ {eth_divs} }};\n"
     )
 
     svc_dir = device / "package/BaldurMacos27Services"
-    includes = [output, svc_dir, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
+    includes = [output, svc_dir, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern", tree / ".cache/xnu-work/bsd"]
     sources = [
         (aks_dir / "NativeKeyStoreEvents.cpp", []),
         (gen_aes, ["-DNATIVE_AES_DARWIN26=1"]),

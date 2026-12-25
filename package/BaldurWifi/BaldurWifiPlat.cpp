@@ -150,6 +150,10 @@ class BaldurWifi80211Uc : public IOUserClient {
     OSDeclareDefaultStructors(BaldurWifi80211Uc)
     uint64_t fCalls = 0;
     uint32_t fSeenSel = 0;
+    bool fAdmin = false;
+    bool fWlanEntitled = false;
+    int fPid = 0;
+    char fProc[24] = {};
 public:
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
     IOReturn clientClose() override;
@@ -162,16 +166,18 @@ OSDefineMetaClassAndStructors(BaldurWifi80211Uc, IOUserClient)
 
 bool BaldurWifi80211Uc::initWithTask(task_t owningTask, void *securityID, UInt32 type)
 {
-    char pname[32] = "?";
-    proc_selfname(pname, sizeof(pname));
-    if (!callerCanOpenWifiUc(owningTask)) {
-        printf("[BALDUR-WIFI-UC] open refused for %s[%d] type=%u\n", pname, proc_selfpid(), (unsigned)type);
-        return false;
-    }
     if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
         return false;
     }
-    printf("[BALDUR-WIFI-UC] opened by %s[%d] type=%u\n", pname, proc_selfpid(), (unsigned)type);
+    fAdmin = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+    OSObject *ent = owningTask ? IOUserClient::copyClientEntitlement(owningTask, "com.apple.wlan.authentication") : nullptr;
+    fWlanEntitled = (ent == kOSBooleanTrue);
+    OSSafeReleaseNULL(ent);
+    fPid = proc_selfpid();
+    bzero(fProc, sizeof(fProc));
+    proc_selfname(fProc, sizeof(fProc));
+    printf("[BALDUR-WIFI-UC] opened by %s[%d] type=%u admin=%u ent=%u\n",
+           fProc, fPid, (unsigned)type, fAdmin ? 1u : 0u, fWlanEntitled ? 1u : 0u);
     return true;
 }
 
@@ -289,12 +295,27 @@ IOReturn BaldurWifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
             rq.data = reinterpret_cast<user_addr_t>(in + kUcDataAt);
         }
 
+        if (cmd == kUcSetCmd && !fAdmin && !fWlanEntitled) {
+            printf("[BALDUR-WIFI-UC] SET t=%u refused for %s[%d]\n", (unsigned)type, fProc, fPid);
+            ret = kIOReturnNotPrivileged;
+            goto cleanup;
+        }
+
         const int err = peach_apple80211_ioctl_ex(
-            static_cast<u_long>(cmd), &rq, 1 /* privileged/entitled */,
+            static_cast<u_long>(cmd), &rq, (fAdmin || fWlanEntitled) ? 1 : 0,
             &ucCopyIn, &ucCopyOut, &ucio);
 
         if (cmd == kUcGetCmd && (ucio.directOut || ucio.directOutDesc)) {
-            const uint32_t answered = rq.length < ucio.directOutBytes ? rq.length : ucio.directOutBytes;
+            uint32_t answered = rq.length < ucio.directOutBytes ? rq.length : ucio.directOutBytes;
+            if (!err && answered == 0u && ucio.directOutBytes >= 4u) {
+                uint32_t v = static_cast<uint32_t>(rq.value);
+                if (ucio.directOutDesc) {
+                    (void)ucio.directOutDesc->writeBytes(0, &v, sizeof(v));
+                } else {
+                    memcpy(ucio.directOut, &v, sizeof(v));
+                }
+                answered = sizeof(v);
+            }
             if (ucio.directOutDesc) args->structureOutputDescriptorSize = answered;
             else args->structureOutputSize = answered;
         } else if (cmd == kUcSetCmd) {
@@ -372,6 +393,27 @@ IOReturn BaldurWifiInterface::newUserClient(task_t owningTask, void *securityID,
     }
     if (!uc->attach(this) || !uc->start(this)) {
         uc->detach(this);
+        uc->release();
+        return kIOReturnError;
+    }
+    *handler = uc;
+    return kIOReturnSuccess;
+}
+
+extern "C" IOReturn baldur_wifi_open_user_client(IOService *provider, task_t owningTask,
+                                                 void *securityID, UInt32 type,
+                                                 IOUserClient **handler)
+{
+    if (!provider || !handler) return kIOReturnBadArgument;
+    *handler = nullptr;
+    if (type != 0u) return kIOReturnUnsupported;
+    BaldurWifi80211Uc *uc = OSTypeAlloc(BaldurWifi80211Uc);
+    if (!uc || !uc->initWithTask(owningTask, securityID, type)) {
+        OSSafeReleaseNULL(uc);
+        return kIOReturnNoMemory;
+    }
+    if (!uc->attach(provider) || !uc->start(provider)) {
+        uc->detach(provider);
         uc->release();
         return kIOReturnError;
     }

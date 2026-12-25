@@ -261,9 +261,61 @@ static void link_event(unsigned up)
 }
 static const u_char peach_etherbroadcastaddr[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
+extern int baldur_eth_wifi_attach(int (*tx_cb)(void *), void **out_ifnet, unsigned char out_mac[6])
+    __attribute__((weak_import));
+extern void baldur_eth_wifi_link(unsigned up) __attribute__((weak_import));
+
+static unsigned net_shared_en0;
+
+static int peach_net_tx_mbuf(void *raw_mbuf)
+{
+    mbuf_t m = (mbuf_t)raw_mbuf;
+    if (!m) return EINVAL;
+    ifnet_t interface = net_interface;
+    int err = 0;
+    if (!interface) err = ENETDOWN;
+    else if (mbuf_pkthdr_len(m) < 14 || mbuf_pkthdr_len(m) > sizeof(net_frame)) err = EMSGSIZE;
+    if (!err) bpf_tap_out(interface, DLT_EN10MB, m, NULL, 0);
+    lck_mtx_lock(&net_lock);
+    if (!err) err = !net_online || !(ifnet_flags(interface) & IFF_UP) ? ENETDOWN :
+        net_count == TX_QUEUE ? ENOBUFS : 0;
+    if (!err) { net_queue[(net_head + net_count) % TX_QUEUE] = m; net_count++; }
+    lck_mtx_unlock(&net_lock);
+    if (err) mbuf_freem(m);
+    return err;
+}
+
 int peach_net_attach(const unsigned char mac[6])
 {
     if (!mac || net_interface) return EINVAL;
+
+    /* Preferred path: bind directly to BaldurEthernet's primary built-in en0
+     * (IOEthernetController + IOEthernetInterface with IFNET_SUBFAMILY_WIFI). */
+    if (&baldur_eth_wifi_attach != NULL) {
+        void *eth_ifp = NULL;
+        unsigned char eth_mac[6] = {0};
+        int bind_err = baldur_eth_wifi_attach(&peach_net_tx_mbuf, &eth_ifp, eth_mac);
+        if (bind_err == 0 && eth_ifp != NULL) {
+            ifnet_t p = (ifnet_t)eth_ifp;
+            net_interface = p;
+            net_shared_en0 = 1u;
+            if (memcmp(eth_mac, mac, 6) != 0) {
+                (void)ifnet_set_lladdr(p, mac, 6);
+            }
+            ifnet_set_flags(p, IFF_UP, IFF_UP | IFF_RUNNING);
+            lck_mtx_lock(&net_lock);
+            snprintf(net_snapshot.interface_name, sizeof(net_snapshot.interface_name),
+                     "%s%u", ifnet_name(p), ifnet_unit(p));
+            lck_mtx_unlock(&net_lock);
+            peach_apple80211_publish_initial();
+            printf("[BALDUR-WIFI] bound PeachNet directly to unified %s (mac %02x:%02x:%02x:%02x:%02x:%02x)\n",
+                   net_snapshot.interface_name, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            return 0;
+        }
+        printf("[BALDUR-WIFI] en0 unified bind unavailable (err=%d), falling back to standalone ifnet\n",
+               bind_err);
+    }
+
     struct ifnet_init_eparams init = {0};
     init.ver = IFNET_INIT_CURRENT_VERSION; init.len = sizeof(init);
     init.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
@@ -331,6 +383,9 @@ static void set_link(unsigned up, unsigned voluntary)
     }
     if (!net_interface || !changed) return;
     ifnet_set_flags(net_interface, up ? IFF_RUNNING : 0, IFF_RUNNING);
+    if (net_shared_en0 && &baldur_eth_wifi_link != NULL) {
+        baldur_eth_wifi_link(up ? 1u : 0u);
+    }
     peach_net_set_link_quality(up ? 100 : -2);
     link_event(up); peach_apple80211_link(up ? 1 : voluntary ? 0 : 2, rssi);
 }
@@ -437,7 +492,7 @@ void peach_net_ifname(char *out, size_t cap)
 {
     if (!out || !cap) return;
     lck_mtx_lock(&net_lock);
-    const char *src = net_snapshot.interface_name[0] ? net_snapshot.interface_name : "en1";
+    const char *src = net_snapshot.interface_name[0] ? net_snapshot.interface_name : "en0";
     strlcpy(out, src, cap);
     lck_mtx_unlock(&net_lock);
 }

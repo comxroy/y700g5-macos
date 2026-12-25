@@ -1554,6 +1554,24 @@ handle_cmd_line (const char *line)
     /* SM8850P (kaanapali) psci reboot-mode: mode-bootloader = <0x80010001 0x2>. */
     psci_reset2 (0x80010001ULL, 0x2ULL);
   }
+  if (cmd_eq (line, "disp")) {
+    extern void baldur_gop_display_report (void) __attribute__((weak_import));
+    if (&baldur_gop_display_report != NULL) {
+      baldur_gop_display_report ();
+    } else {
+      ring_puts ("BALDUR_USB: disp report unavailable\r\n");
+    }
+    return;
+  }
+  if (cmd_eq (line, "dpu")) {
+    extern void baldur_dpu_probe_readonly (void) __attribute__((weak_import));
+    if (&baldur_dpu_probe_readonly != NULL) {
+      baldur_dpu_probe_readonly ();
+    } else {
+      ring_puts ("BALDUR_USB: dpu probe unavailable\r\n");
+    }
+    return;
+  }
   if (cmd_eq (line, "reboot")) {
     ring_puts ("BALDUR_USB: cold reboot (PSCI_SYSTEM_RESET)\r\n");
     drain (500000u);
@@ -1563,7 +1581,7 @@ handle_cmd_line (const char *line)
     spin_us (30000u);
     psci_reset_cold ();
   }
-  ring_puts ("BALDUR_USB: unknown command (try: help ping diag dmesg touch edlprobe edl fastboot reboot host)\r\n");
+  ring_puts ("BALDUR_USB: unknown command (try: help ping diag dmesg disp dpu touch wifi temp edlprobe edl fastboot reboot host)\r\n");
 }
 
 /* Live-tail XNU's kernel msgbufp into the USB CDC ring so post-boot printf()/IOLog()

@@ -182,6 +182,11 @@ static int give_trunc(AppleRequest *r, const AppleIo *io, const void *data, size
 static int give_val(AppleRequest *r, const AppleIo *io, uint32_t v)
 {
     if (!r->length || !r->data) { r->value = (int32_t)v; return 0; }
+    if (r->length == sizeof(uint32_t)) {
+        int err = io_copyout(io, &v, r->data, sizeof(v));
+        if (!err) r->length = (uint32_t)sizeof(v);
+        return err;
+    }
     uint32_t w[2] = {1u, v};
     size_t n = r->length < sizeof(w) ? r->length : sizeof(w);
     int err = io_copyout(io, w, r->data, n);
@@ -219,15 +224,18 @@ static void post(unsigned code, const void *data, unsigned bytes)
 
 static void post_power_event(unsigned powered)
 {
-    ApplePower p = { .version = 1u, .radios = 1u, .state = { powered ? 1u : 0u, 0u, 0u, 0u } };
-    post(PeachApplePowerChanged, &p, sizeof(p));
+    (void)powered;
+    /* macOS 27.3 airportd/CoreWiFi expects 0-byte payload on POWER_CHANGED (event 1)
+     * and re-reads GET 19 immediately (verified in Opd2515WifiNet.cpp:659). */
+    post(PeachApplePowerChanged, NULL, 0);
 }
 
 static void post_driver_available(unsigned available)
 {
+    /* macOS 27.3 DRIVER_AVAILABLE (event 55, 248B): offset +0 MUST stay 0;
+     * only offset +8 carries the available flag (verified in Opd2515WifiNet.cpp:141). */
     AppleDriverAvailability avail;
     memset(&avail, 0, sizeof(avail));
-    avail.version = 1u;
     avail.available = available ? 1u : 0u;
     post(PeachAppleDriverAvailable, &avail, sizeof(avail));
 }
@@ -420,34 +428,46 @@ static int get(AppleRequest *r, const AppleIo *io)
         lck_mtx_unlock(&apple_lock);
         return err;
     }
-    default: break;
-    }
-    if (!powered || info.state != PeachNetOnline) return ENOENT;
-    switch (r->type) {
-    case 1: {
-        int err = give(r, io, info.current.ssid, info.current.ssid_bytes);
-        if (!err) r->length = info.current.ssid_bytes;
-        return err;
-    }
-    case 9: return give(r, io, info.current.bssid, 6);
-    case 4: {
-        struct { uint32_t version; AppleChannel channel; } a = {1, bss_channel(info.current.frequency)};
-        return give_trunc(r, io, &a, sizeof(a));
-    }
-    case 16: {
-        struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; }
-            a = { .version = 1, .radios = 1, .each = {info.current.rssi, info.current.rssi, info.current.rssi, info.current.rssi},
-                  .all = info.current.rssi,
-                  .each_ext = {info.current.rssi, info.current.rssi, info.current.rssi, info.current.rssi},
-                  .all_ext = info.current.rssi };
-        return give_trunc(r, io, &a, sizeof(a));
-    }
-    case 2: {
-        uint32_t auth[4] = {1, 1, info.security == PeachStationWpa2Psk ? 8u : 0, 0};
-        return give_trunc(r, io, auth, sizeof(auth));
-    }
-    case 103: return network(r, io, &info.current);
-    default: return EOPNOTSUPP;
+    /* Association-dependent queries: return ENOENT only for these when not associated;
+     * unsupported queries (e.g. 96 VIRTUAL_IF_ROLE, 97, 115, 387, 423, 574) must return
+     * EOPNOTSUPP (102) so airportd does not misclassify en0 as a virtual/broken interface. */
+    case 1:
+        if (!powered || info.state != PeachNetOnline) return ENOENT;
+        {
+            int err = give(r, io, info.current.ssid, info.current.ssid_bytes);
+            if (!err) r->length = info.current.ssid_bytes;
+            return err;
+        }
+    case 9:
+        if (!powered || info.state != PeachNetOnline) return ENOENT;
+        return give(r, io, info.current.bssid, 6);
+    case 4:
+        if (!powered || info.state != PeachNetOnline) return ENOENT;
+        {
+            struct { uint32_t version; AppleChannel channel; } a = {1, bss_channel(info.current.frequency)};
+            return give_trunc(r, io, &a, sizeof(a));
+        }
+    case 16:
+        if (!powered || info.state != PeachNetOnline) return ENOENT;
+        {
+            struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; }
+                a = { .version = 1, .radios = 1, .each = {info.current.rssi, info.current.rssi, info.current.rssi, info.current.rssi},
+                      .all = info.current.rssi,
+                      .each_ext = {info.current.rssi, info.current.rssi, info.current.rssi, info.current.rssi},
+                      .all_ext = info.current.rssi };
+            return give_trunc(r, io, &a, sizeof(a));
+        }
+    case 2:
+        if (!powered || info.state != PeachNetOnline) return ENOENT;
+        {
+            uint32_t auth[4] = {1, 1, info.security == PeachStationWpa2Psk ? 8u : 0, 0};
+            return give_trunc(r, io, auth, sizeof(auth));
+        }
+    case 103:
+        if (!powered || info.state != PeachNetOnline) return ENOENT;
+        return network(r, io, &info.current);
+    default:
+        return EOPNOTSUPP;
     }
 }
 
@@ -560,15 +580,21 @@ static int set(const AppleRequest *r, const AppleIo *io)
         return err;
     }
     if (r->type == 19) {
-        ApplePower power = {0};
-        if (r->length < 12 || !r->data) return EINVAL;
-        size_t n = r->length < sizeof(power) ? r->length : sizeof(power);
-        int err = io_copyin(io, r->data, &power, n);
-        if (err) return err;
         PeachNetInfo info; peach_net_info(&info);
         if (info.state == PeachNetFailed || !info.powered) return ENXIO;
-        if (power.version != 1u || power.radios < 1u) return EINVAL;
-        unsigned want_on = power.state[0] != 0u ? 1u : 0u;
+        unsigned want_on = 0u;
+        if (r->length == 0u || !r->data) {
+            want_on = r->value != 0 ? 1u : 0u;
+        } else if (r->length >= 12u) {
+            ApplePower power = {0};
+            size_t n = r->length < sizeof(power) ? r->length : sizeof(power);
+            int err = io_copyin(io, r->data, &power, n);
+            if (err) return err;
+            if (power.version != 1u || power.radios < 1u) return EINVAL;
+            want_on = power.state[0] != 0u ? 1u : 0u;
+        } else {
+            return EINVAL;
+        }
         lck_mtx_lock(&apple_lock);
         apple_soft_power = want_on;
         if (!want_on) { result_next = 0; result_generation++; }
@@ -582,12 +608,16 @@ static int set(const AppleRequest *r, const AppleIo *io)
         if (want_on) post_driver_available(1u);
         return 0;
     }
-    if (r->type == 90 || r->type == 28 || r->type == 51 || r->type == 5 ||
-        r->type == 2 || r->type == 3 || r->type == 46 || r->type == 360 ||
-        r->type == 512 || r->type == 606 || r->type == 607) {
+    /* macOS 27.3 airportd/CoreWiFi benign SET requests (verified in Opd2515WifiNet.cpp:923-940). */
+    switch (r->type) {
+    case 2: case 3: case 5: case 28: case 46: case 51: case 85: case 90:
+    case 360: case 383: case 469: case 470: case 473: case 481: case 483:
+    case 485: case 512: case 562: case 564: case 571: case 572: case 575:
+    case 582: case 606: case 607:
         return 0;
+    default:
+        return EOPNOTSUPP;
     }
-    return EOPNOTSUPP;
 }
 
 int peach_apple80211_ioctl_ex(u_long command, void *data, int privileged,
