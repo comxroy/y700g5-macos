@@ -55,13 +55,15 @@ constexpr uint32_t kOppDom1[] = {
 constexpr uint32_t kDom0Top = static_cast<uint32_t>(sizeof(kOppDom0) / sizeof(kOppDom0[0]) - 1u);
 constexpr uint32_t kDom1Top = static_cast<uint32_t>(sizeof(kOppDom1) / sizeof(kOppDom1[0]) - 1u);
 
-// Thermal trip points in deci-Celsius (0.1 C) with hysteresis.
-constexpr int32_t kTrip1On  = 820;   // 82.0 C: gentle comfort cap
-constexpr int32_t kTrip1Off = 770;
-constexpr int32_t kTrip2On  = 900;   // 90.0 C: strong throttle
-constexpr int32_t kTrip2Off = 850;
-constexpr int32_t kTrip3On  = 980;   // 98.0 C: emergency minimum OPP
-constexpr int32_t kTrip3Off = 920;
+// Thermal trip points in deci-Celsius (0.1 C) with generous hysteresis so the
+// governor glides smoothly instead of oscillating under burst loads.
+constexpr int32_t kTrip1On  = 780;   // 78.0 C: gentle comfort cap
+constexpr int32_t kTrip1Off = 680;
+constexpr int32_t kTrip2On  = 860;   // 86.0 C: strong throttle
+constexpr int32_t kTrip2Off = 760;
+constexpr int32_t kTrip3On  = 940;   // 94.0 C: emergency minimum OPP
+constexpr int32_t kTrip3Off = 840;
+constexpr uint64_t kThermStepDownDwellNs = 2500000000ull;  // 2.5 s per step-down
 
 struct CpuDomain {
     const uint32_t *khz;
@@ -345,12 +347,14 @@ void cpuThermalWorker(void *, wait_result_t)
            gDom[0].method, gDom[1].method);
     __atomic_store_n(&gReady, 1u, __ATOMIC_RELEASE);
 
-    // Hold boot boost for first 35s so loginwindow/WindowServer/Finder launch at full speed.
-    const uint64_t bootBoostUntil = nowNs() + 35000000000ull;
-    __atomic_store_n(&gBoostUntilNs, bootBoostUntil, __ATOMIC_RELEASE);
+    // Hold balanced boot boost for first 15s (2.50 / 2.88 GHz) so launchd/WindowServer
+    // come up briskly without thermal-spiking the SM8850P prime cores.
+    const uint64_t bootUntil = nowNs() + 15000000000ull;
     __atomic_store_n(&gLastInputNs, nowNs(), __ATOMIC_RELEASE);
 
     uint32_t thermLvl = 0u;
+    uint64_t lastThermUpNs = 0u;
+    uint64_t lastThermDownNs = 0u;
     unsigned tick = 0u;
 
     for (;;) {
@@ -370,18 +374,33 @@ void cpuThermalWorker(void *, wait_result_t)
             if (t2 > maxT) maxT = t2;
 
             uint32_t nextTherm = thermLvl;
+            // Step UP immediately when a higher trip threshold is crossed.
             if (maxT >= kTrip3On) {
                 nextTherm = 3u;
-            } else if (maxT >= kTrip2On) {
-                if (nextTherm < 2u || maxT < kTrip3Off) nextTherm = 2u;
-            } else if (maxT >= kTrip1On) {
-                if (nextTherm < 1u || maxT < kTrip2Off) nextTherm = 1u;
-            } else if (maxT > -9000) {
-                if (nextTherm == 3u && maxT < kTrip3Off) nextTherm = 2u;
-                if (nextTherm == 2u && maxT < kTrip2Off) nextTherm = 1u;
-                if (nextTherm == 1u && maxT < kTrip1Off) nextTherm = 0u;
+            } else if (maxT >= kTrip2On && nextTherm < 2u) {
+                nextTherm = 2u;
+            } else if (maxT >= kTrip1On && nextTherm < 1u) {
+                nextTherm = 1u;
+            } else if (maxT > -9000 && nextTherm > 0u) {
+                // Step DOWN at most ONE level per dwell interval to prevent 64<->105C oscillation.
+                const uint64_t sinceUp = (now > lastThermUpNs) ? (now - lastThermUpNs) : 0u;
+                const uint64_t sinceDn = (now > lastThermDownNs) ? (now - lastThermDownNs) : 0u;
+                if (sinceUp >= kThermStepDownDwellNs && sinceDn >= kThermStepDownDwellNs) {
+                    if (nextTherm == 3u && maxT < kTrip3Off) {
+                        nextTherm = 2u;
+                    } else if (nextTherm == 2u && maxT < kTrip2Off) {
+                        nextTherm = 1u;
+                    } else if (nextTherm == 1u && maxT < kTrip1Off) {
+                        nextTherm = 0u;
+                    }
+                }
             }
             if (nextTherm != thermLvl) {
+                if (nextTherm > thermLvl) {
+                    lastThermUpNs = now;
+                } else {
+                    lastThermDownNs = now;
+                }
                 thermLvl = nextTherm;
                 __atomic_store_n(&gThermLevel, thermLvl, __ATOMIC_RELEASE);
                 printf("BALDUR CpuThermal: thermal level -> %u (cpuE=%d.%dC cpuP=%d.%dC gpu=%d.%dC)\n",
@@ -402,8 +421,11 @@ void cpuThermalWorker(void *, wait_result_t)
             want0 = 2u;   // 691 MHz deep idle
             want1 = 1u;   // 883 MHz deep idle
         } else if (now < boostUntil) {
-            want0 = 26u;  // 3.51 GHz responsive burst
-            want1 = 24u;  // 4.26 GHz responsive burst
+            want0 = 21u;  // 2.90 GHz snappy interactive burst
+            want1 = 17u;  // 3.40 GHz snappy interactive burst
+        } else if (now < bootUntil) {
+            want0 = 18u;  // 2.50 GHz cool boot burst
+            want1 = 15u;  // 2.88 GHz cool boot burst
         } else if (now > lastInput && (now - lastInput) > 6000000000ull) {
             want0 = 4u;   // 883 MHz idle power-save
             want1 = 2u;   // 1.02 GHz idle power-save
@@ -416,11 +438,11 @@ void cpuThermalWorker(void *, wait_result_t)
         uint32_t cap0 = kDom0Top;
         uint32_t cap1 = kDom1Top;
         if (thermLvl == 1u) {
-            cap0 = 18u;  // 2.50 GHz
-            cap1 = 15u;  // 2.88 GHz
+            cap0 = 15u;  // 2.11 GHz
+            cap1 = 12u;  // 2.23 GHz
         } else if (thermLvl == 2u) {
-            cap0 = 12u;  // 1.79 GHz
-            cap1 = 10u;  // 1.98 GHz
+            cap0 = 10u;  // 1.56 GHz
+            cap1 = 8u;   // 1.75 GHz
         } else if (thermLvl >= 3u) {
             cap0 = 2u;   // 691 MHz
             cap1 = 1u;   // 883 MHz

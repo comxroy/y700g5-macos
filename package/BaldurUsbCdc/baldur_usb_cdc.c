@@ -1708,6 +1708,40 @@ baldur_usb_cdc_panic (void)
   (void)dwc3_queue (dev (), begin, sizeof (begin) - 1);
   drain (500000u);
 
+  /* Dump XNU's paniclog (debug_buf_base..debug_buf_ptr) first so the exact panic
+   * string, exception registers, and backtrace always reach COM5. */
+  {
+    extern char *debug_buf_base;
+    extern char *debug_buf_ptr;
+    extern unsigned int debug_buf_size;
+    if (debug_buf_base != NULL && debug_buf_ptr > debug_buf_base) {
+      uintptr_t diff = (uintptr_t)(debug_buf_ptr - debug_buf_base);
+      uint32_t max_sz = (debug_buf_size > 0u) ? debug_buf_size : 65536u;
+      if (diff > max_sz) {
+        diff = max_sz;
+      }
+      uint32_t want = diff < 16384u ? (uint32_t)diff : 16384u;
+      const uint8_t *src = (const uint8_t *)(debug_buf_base + (diff - want));
+      uint8_t prev = 0;
+      for (uint32_t k = 0; k < want; k++) {
+        uint8_t ch = src[k];
+        if (ch == 0) {
+          continue;
+        }
+        if (ch == '\n' && prev != '\r') {
+          ring_put ('\r');
+        }
+        ring_put (ch);
+        prev = ch;
+        if ((k & 511u) == 511u) {
+          pump (32);
+        }
+      }
+      ring_puts ("\r\n--- MSGBUF ---\r\n");
+      drain (2000000u);
+    }
+  }
+
   /* Dump the tail of XNU's kernel msgbufp (which captures panic strings, registers,
    * and backtraces even when disableConsoleOutput=TRUE or gPanicBase is absent). */
   if (msgbufp != NULL && msgbufp->msg_size > 0 && msgbufp->msg_bufc != NULL) {
