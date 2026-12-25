@@ -104,13 +104,17 @@ jobs:
           set -euo pipefail
           WIFI="$CI_SRC/xnu-kit/drivers/soc/wifi/Sm8750Wifi"
           WIFI_INC="$CI_SRC/xnu-kit/drivers/soc/wifi/include"
+          GEN=/tmp/baldur-wifi-gen
+          mkdir -p "$GEN"
+          python3 "$CI_SRC/xnu-kit/drivers/soc/wifi/board-header.py" \
+            "$CI_SRC/xnu-kit/boards/baldur/board.toml" "$GEN/BaldurWifiBoard.h"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -I"$WIFI" -I"$WIFI_INC" "$WIFI/tests/awdl_bridge_host.cpp" -o /tmp/awdl_bridge_host
+            -I"$GEN" -I"$WIFI" -I"$WIFI_INC" "$WIFI/tests/awdl_bridge_host.cpp" -o /tmp/awdl_bridge_host
           /tmp/awdl_bridge_host
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -I"$WIFI" -I"$WIFI_INC" "$WIFI/tests/awdl_radio_host.cpp" -o /tmp/awdl_radio_host
+            -I"$GEN" -I"$WIFI" -I"$WIFI_INC" "$WIFI/tests/awdl_radio_host.cpp" -o /tmp/awdl_radio_host
           /tmp/awdl_radio_host
-          rm -f /tmp/awdl_bridge_host /tmp/awdl_radio_host
+          rm -rf "$GEN" /tmp/awdl_bridge_host /tmp/awdl_radio_host
 
       - name: Restore MiaM1ku product cache
         uses: actions/cache@v4
