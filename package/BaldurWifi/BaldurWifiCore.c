@@ -55,6 +55,35 @@ extern kern_return_t thread_terminate(thread_t);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern vnode_t rootvnode;
 
+uintptr_t
+baldur_wifi_map_io(uint64_t pa, size_t bytes)
+{
+	if (!bytes) {
+		return 0;
+	}
+	uint64_t base_pa = pa & ~UINT64_C(4095);
+	uint64_t lead = pa - base_pa;
+	size_t map_bytes = (size_t)((bytes + lead + 4095ull) & ~UINT64_C(4095));
+	vm_offset_t va = ml_io_map_unmappable((vm_offset_t)base_pa, (vm_size_t)map_bytes, VM_WIMG_IO);
+	return va ? (uintptr_t)(va + lead) : 0;
+}
+
+uintptr_t
+baldur_wifi_alloc_dma(size_t bytes, uint64_t *pa_out, int write_combine)
+{
+	uintptr_t virt = baldur_wifi_alloc_dma_raw(bytes, pa_out);
+	if (!virt || !write_combine) {
+		return virt;
+	}
+	size_t alloc_bytes = (bytes + 4095u) & ~((size_t)4095u);
+	vm_offset_t wc_va = ml_io_map_unmappable((vm_offset_t)(*pa_out), (vm_size_t)alloc_bytes, VM_WIMG_WCOMB);
+	if (!wc_va) {
+		*pa_out = 0;
+		return 0;
+	}
+	return (uintptr_t)wc_va;
+}
+
 static int wifi_boot_mode;
 static volatile int wifi_last_err;
 static uint32_t wifi_started_once;

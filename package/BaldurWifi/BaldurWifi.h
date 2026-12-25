@@ -27,8 +27,9 @@ int baldur_wifi_cmd_bss(unsigned index, char *ssid_out, size_t ssid_cap,
 int baldur_wifi_cmd_join(const char *ssid, const char *passphrase);
 int baldur_wifi_cmd_leave(void);
 
-/* Internal macOS 27.3 platform memory/MMIO helpers (implemented in BaldurWifiPlat.cpp). */
+/* Internal macOS 27.3 platform memory/MMIO helpers (BaldurWifiCore.c + BaldurWifiPlat.cpp). */
 uintptr_t baldur_wifi_map_io(uint64_t pa, size_t bytes);
+uintptr_t baldur_wifi_alloc_dma_raw(size_t bytes, uint64_t *pa_out);
 uintptr_t baldur_wifi_alloc_dma(size_t bytes, uint64_t *pa_out, int write_combine);
 void baldur_wifi_clean_dcache(uintptr_t va, size_t bytes);
 void baldur_wifi_get_board_mac(unsigned char out[6]);

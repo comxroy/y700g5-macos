@@ -9,13 +9,10 @@
 #include <libkern/libkern.h>
 #include <mach/vm_types.h>
 #include <pexpert/pexpert.h>
-#include <vm/pmap.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "BaldurWifi.h"
-
-extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 
 namespace {
 
@@ -31,21 +28,7 @@ inline void cacheCleanInvalidate(uintptr_t va, size_t bytes)
 
 }  // namespace
 
-extern "C" uintptr_t baldur_wifi_map_io(uint64_t pa, size_t bytes)
-{
-    if (!bytes) {
-        return 0;
-    }
-    const uint64_t basePa = pa & ~UINT64_C(4095);
-    const uint64_t lead = pa - basePa;
-    const size_t mapBytes = (size_t)((bytes + lead + 4095ull) & ~UINT64_C(4095));
-    const vm_offset_t va = ml_io_map_unmappable(static_cast<vm_offset_t>(basePa),
-                                                static_cast<vm_size_t>(mapBytes),
-                                                VM_WIMG_IO);
-    return va ? static_cast<uintptr_t>(va + lead) : 0;
-}
-
-extern "C" uintptr_t baldur_wifi_alloc_dma(size_t bytes, uint64_t *pa_out, int write_combine)
+extern "C" uintptr_t baldur_wifi_alloc_dma_raw(size_t bytes, uint64_t *pa_out)
 {
     if (!bytes || !pa_out) {
         return 0;
@@ -85,21 +68,7 @@ extern "C" uintptr_t baldur_wifi_alloc_dma(size_t bytes, uint64_t *pa_out, int w
     bzero(virt, static_cast<size_t>(allocBytes));
     cacheCleanInvalidate(reinterpret_cast<uintptr_t>(virt), static_cast<size_t>(allocBytes));
     *pa_out = static_cast<uint64_t>(first);
-
-    if (write_combine) {
-        const vm_offset_t wcVa = ml_io_map_unmappable(static_cast<vm_offset_t>(first),
-                                                      static_cast<vm_size_t>(allocBytes),
-                                                      VM_WIMG_WCOMB);
-        if (!wcVa) {
-            (void)desc->complete();
-            desc->release();
-            *pa_out = 0;
-            return 0;
-        }
-        /* Descriptor stays permanently retained for the lifetime of the Wi-Fi driver. */
-        return static_cast<uintptr_t>(wcVa);
-    }
-
+    /* Descriptor stays permanently retained for the lifetime of the Wi-Fi driver. */
     return reinterpret_cast<uintptr_t>(virt);
 }
 
