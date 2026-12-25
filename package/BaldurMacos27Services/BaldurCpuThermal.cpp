@@ -68,7 +68,7 @@ constexpr uint64_t kThermStepDownDwellNs = 2500000000ull;  // 2.5 s per step-dow
 struct CpuDomain {
     const uint32_t *khz;
     uint32_t top;
-    uint32_t level;
+    volatile uint32_t level;
     int method;  // -1 unavailable, 0 mailbox, 1 mailbox+pdp1db, 2 fastchannel
     vm_offset_t fast;
     vm_offset_t fastDb;
@@ -415,23 +415,23 @@ void cpuThermalWorker(void *, wait_result_t)
         const uint64_t boostUntil = __atomic_load_n(&gBoostUntilNs, __ATOMIC_ACQUIRE);
         const uint64_t lastInput = __atomic_load_n(&gLastInputNs, __ATOMIC_ACQUIRE);
 
-        uint32_t want0 = 10u;  // 1.56 GHz balanced cruise
-        uint32_t want1 = 8u;   // 1.75 GHz balanced cruise
+        uint32_t want0 = 12u;  // 1.79 GHz balanced cruise
+        uint32_t want1 = 10u;  // 1.98 GHz balanced cruise
         if (softBlank) {
             want0 = 2u;   // 691 MHz deep idle
             want1 = 1u;   // 883 MHz deep idle
         } else if (now < boostUntil) {
-            want0 = 21u;  // 2.90 GHz snappy interactive burst
-            want1 = 17u;  // 3.40 GHz snappy interactive burst
+            want0 = 22u;  // 3.03 GHz snappy interactive burst
+            want1 = 19u;  // 3.76 GHz snappy interactive burst
         } else if (now < bootUntil) {
             want0 = 18u;  // 2.50 GHz cool boot burst
             want1 = 15u;  // 2.88 GHz cool boot burst
-        } else if (now > lastInput && (now - lastInput) > 6000000000ull) {
-            want0 = 4u;   // 883 MHz idle power-save
-            want1 = 2u;   // 1.02 GHz idle power-save
-        } else if (now > lastInput && (now - lastInput) > 2000000000ull) {
-            want0 = 10u;  // 1.56 GHz light cruise
-            want1 = 8u;   // 1.75 GHz light cruise
+        } else if (now > lastInput && (now - lastInput) > 8000000000ull) {
+            want0 = 6u;   // 1.11 GHz cool idle
+            want1 = 4u;   // 1.27 GHz cool idle
+        } else if (now > lastInput && (now - lastInput) > 3000000000ull) {
+            want0 = 12u;  // 1.79 GHz light cruise
+            want1 = 10u;  // 1.98 GHz light cruise
         }
 
         // Apply TSENS hardware thermal ceiling (always takes priority).
@@ -466,13 +466,29 @@ extern "C" void baldur_cpu_input_boost(void)
         return;
     }
     const uint64_t now = nowNs();
-    const uint64_t until = now + 800000000ull;  // 800 ms touch/key boost
+    const uint64_t until = now + 2500000000ull;  // 2.5 s touch/key interactive boost
     __atomic_store_n(&gLastInputNs, now, __ATOMIC_RELEASE);
     const uint64_t cur = __atomic_load_n(&gBoostUntilNs, __ATOMIC_RELAXED);
     if (until > cur) {
         __atomic_store_n(&gBoostUntilNs, until, __ATOMIC_RELEASE);
     }
     __atomic_add_fetch(&gBoostCount, 1ull, __ATOMIC_RELAXED);
+
+    /* Zero-latency hardware SCMI fastchannel boost (< 1 us) so touch/gesture
+     * starts never wait up to 100 ms at idle frequency for the next governor tick. */
+    const uint32_t thermLvl = __atomic_load_n(&gThermLevel, __ATOMIC_ACQUIRE);
+    const uint32_t want[2] = {
+        thermLvl == 0u ? 22u : (thermLvl == 1u ? 15u : (thermLvl == 2u ? 10u : 2u)),
+        thermLvl == 0u ? 19u : (thermLvl == 1u ? 12u : (thermLvl == 2u ? 8u : 1u)),
+    };
+    for (uint32_t d = 0; d < 2u; ++d) {
+        if (gDom[d].method == 2 && gDom[d].fast && gDom[d].level < want[d]) {
+            if (scmiSetLevelVia(d, want[d], 2) == 0) {
+                gDom[d].level = want[d];
+                ++gDom[d].changes;
+            }
+        }
+    }
 }
 
 extern "C" void baldur_cpu_diag(uint32_t *out_mode, uint32_t *out_ready,

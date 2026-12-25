@@ -34,8 +34,17 @@ static const char policy_spotlight[] =
     "<key>com.apple.mediaanalysisd</key><true/>"
     "<key>com.apple.photoanalysisd</key><true/>";
 static const char policy_noisy[] =
-    "<key>com.apple.bluetoothd</key><true/>"
-    "<key>com.apple.seputil</key><true/>";
+    "<key>com.apple.mobileactivationd</key><true/>"
+    "<key>com.apple.prngseedd</key><true/>"
+    "<key>com.apple.security.xprotectd</key><true/>"
+    "<key>com.apple.endpointsecurity.endpointsecurityd</key><true/>"
+    "<key>com.apple.modelcatalogd</key><true/>";
+static const char policy_user_501[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    "<plist version=\"1.0\"><dict>"
+    "<key>com.apple.ModelCatalogAgent</key><true/>"
+    "</dict></plist>\n";
 static const char policy_tail[] = "</dict></plist>\n";
 
 volatile int baldur_watchdog_policy_status = -1;
@@ -147,7 +156,7 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
         return;
     }
     int32_t result = 0;
-    const char *marker = "/private/var/db/.baldur_tablet_ui_v1";
+    const char *marker = "/private/var/db/.baldur_tablet_ui_v2";
     if (mode == 1u && copyout(marker, scratch, strlen(marker) + 1) == 0) {
         struct open_args chk = { .path = scratch, .flags = O_RDONLY, .mode = 0 };
         if (open(p, &chk, &result) == 0 && result >= 0) {
@@ -171,7 +180,9 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
         "<plist version=\"1.0\"><dict>"
+        "<key>AssistiveControlType</key><integer>2</integer>"
         "<key>virtualKeyboardOnOff</key><true/>"
+        "<key>virtualKeyboardEnabledByAccessibility</key><true/>"
         "<key>virtualKeyboardAutoCapitalizationEnabled</key><true/>"
         "</dict></plist>\n";
 
@@ -181,6 +192,36 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
         "<plist version=\"1.0\"><dict>"
         "<key>autoLoginUser</key><string>admin</string>"
         "<key>AccessibilityKeyboardEnabled</key><true/>"
+        "<key>accessibilitySettings</key><dict>"
+        "<key>AssistiveControlType</key><integer>2</integer>"
+        "<key>virtualKeyboardOnOff</key><true/>"
+        "</dict>"
+        "</dict></plist>\n";
+
+    static const char kCrashReporterPlist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>DialogType</key><string>none</string>"
+        "</dict></plist>\n";
+
+    /* Pre-register virtual HID keyboard (VID 0x1af4=6900, PID 0x5055=20565) as ANSI (40)
+     * so KeyboardSetupAssistant does not pop up on desktop login. */
+    static const char kKeyboardTypePlist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>keyboardtype</key><dict>"
+        "<key>20565-6900-0</key><integer>40</integer>"
+        "</dict></dict></plist>\n";
+
+    static const char kSoftwareUpdatePlist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>AutomaticCheckEnabled</key><false/>"
+        "<key>AutomaticDownload</key><false/>"
+        "<key>AutomaticallyInstallMacOSUpdates</key><false/>"
         "</dict></plist>\n";
 
     static const char kPowerMgmtPlist[] =
@@ -225,8 +266,20 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
     int e_pm = write_plist_file(p, scratch,
                                 "/Library/Preferences/com.apple.PowerManagement.plist",
                                 kPowerMgmtPlist, 0, 0);
-    printf("BALDUR tablet-ui: mode=%u ss=%d ua=%d lw=%d pm=%d\n",
-           mode, e_ss, e_ua, e_lw, e_pm);
+    int e_cr1 = write_plist_file(p, scratch,
+                                 "/Library/Preferences/com.apple.CrashReporter.plist",
+                                 kCrashReporterPlist, 0, 0);
+    int e_cr2 = write_plist_file(p, scratch,
+                                 "/Users/admin/Library/Preferences/com.apple.CrashReporter.plist",
+                                 kCrashReporterPlist, 501, 20);
+    int e_kb = write_plist_file(p, scratch,
+                                "/Library/Preferences/com.apple.keyboardtype.plist",
+                                kKeyboardTypePlist, 0, 0);
+    int e_su = write_plist_file(p, scratch,
+                                "/Library/Preferences/com.apple.SoftwareUpdate.plist",
+                                kSoftwareUpdatePlist, 0, 0);
+    printf("BALDUR tablet-ui v2: mode=%u ss=%d ua=%d lw=%d pm=%d cr=%d/%d kb=%d su=%d\n",
+           mode, e_ss, e_ua, e_lw, e_pm, e_cr1, e_cr2, e_kb, e_su);
 
     if (e_ss == 0 && e_ua == 0 && copyout(marker, scratch, strlen(marker) + 1) == 0) {
         struct open_args mk = {
@@ -282,7 +335,13 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     int error = 0;
     for (const char *c = jobs; *c;) {
         if ((error = append_job(policy, sizeof(policy), &c)) != 0) {
-            baldur_watchdog_policy_status = error;
+            if (!error && no_noisy) {
+        int e_u501 = write_plist_file(p, scratch,
+                                      "/private/var/db/com.apple.xpc.launchd/disabled.501.plist",
+                                      policy_user_501, 0, 0);
+        printf("BALDUR boot-policy: disabled.501.plist -> %d\n", e_u501);
+    }
+    baldur_watchdog_policy_status = error;
             printf("BALDUR boot-policy: invalid disable-jobs (%d)\n", error);
             return error;
         }
@@ -376,6 +435,12 @@ done:
                 error = 0;
             }
         }
+    }
+    if (!error && no_noisy) {
+        int e_u501 = write_plist_file(p, scratch,
+                                      "/private/var/db/com.apple.xpc.launchd/disabled.501.plist",
+                                      policy_user_501, 0, 0);
+        printf("BALDUR boot-policy: disabled.501.plist -> %d\n", e_u501);
     }
     baldur_watchdog_policy_status = error;
     printf("BALDUR boot-policy: disable-watchdogd=%u disable-spotlight=%u disable-noisy=%u status=%d\n",

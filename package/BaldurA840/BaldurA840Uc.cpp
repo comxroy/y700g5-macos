@@ -28,7 +28,7 @@ extern "C" void proc_selfname(char *, int);
 #define BALDUR_GPU_TUNNEL         0x4e544e4cu  /* 'NTNL' */
 #define BALDUR_GPU_PROBE          0xffffffffu
 #define BALDUR_GPU_SUBMIT16_BYTES (offsetof(NativeAdrenoAbiSubmit, buffers) + 16u * sizeof(NativeAdrenoAbiSubmitBuffer))
-#define BALDUR_GPU_TOKENS         4096u
+#define BALDUR_GPU_TOKENS         BALDUR_GPU_MAX_BOS
 #define BALDUR_MAX_BO_BYTES       (256ull << 20)
 
 static_assert(offsetof(NativeAdrenoAbiSubmit, buffers) == offsetof(NativeAdrenoAbiSubmitScoped, buffers),
@@ -329,7 +329,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 			return kIOReturnBadArgument;
 		}
 		int err = baldur_a840_bo_lease(client_, a.handle, -1, &token, &bytes, &leases);
-		if (!err && !leases && views_[token - 1] != nullptr) {
+		if (!err && !leases && token >= 1 && token <= BALDUR_GPU_TOKENS && views_[token - 1] != nullptr) {
 			views_[token - 1]->release();
 			views_[token - 1] = nullptr;
 		}

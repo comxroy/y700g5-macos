@@ -1684,27 +1684,13 @@ baldur_usb_cdc_thread_start (void)
 
 /* ---- panic drain --------------------------------------------------------- */
 
-/* Called from panic_spin_forever()/kdp_machine_reboot_type(); other CPUs halted. */
-void
-baldur_usb_cdc_panic (void)
+static void
+panic_dump_buffers (void)
 {
   static const char begin[] = "\r\nBALDUR PANIC BEGIN\r\n";
   static const char end[] = "\r\nBALDUR PANIC END\r\n";
 
-  if (__atomic_exchange_n (&panic_once, 1u, __ATOMIC_ACQ_REL) != 0u) {
-    return;
-  }
-  (void)ml_set_interrupts_enabled (FALSE);
-  if (!capture) {
-    return;
-  }
-  for (unsigned i = 0; i < 1000 && !trylock (&dev_lock); i++) {
-    spin_us (100);                /* a halted CPU may hold it; take over after 100 ms */
-  }
-  if (!active) {
-    return;
-  }
-  drain (1000000u);
+  drain (500000u);
   (void)dwc3_queue (dev (), begin, sizeof (begin) - 1);
   drain (500000u);
 
@@ -1769,11 +1755,52 @@ baldur_usb_cdc_panic (void)
 
   (void)dwc3_queue (dev (), end, sizeof (end) - 1);
   drain (1000000u);
+}
 
-  /* Give the host time to read the framed panic before the watchdog bites.
-   * We already own dev_lock (or took it over from a halted CPU), so pump directly. */
-  for (unsigned i = 0; i < 5000u; i++) {
+/* Called from panic_spin_forever()/kdp_machine_reboot_type(); other CPUs halted.
+ * Keep pumping USB CDC indefinitely so the host can ALWAYS attach later to pull
+ * the panic backtrace (`panic`/`dmesg`) or trigger hands-free `edl` / `reboot`. */
+void
+baldur_usb_cdc_panic (void)
+{
+  if (__atomic_exchange_n (&panic_once, 1u, __ATOMIC_ACQ_REL) != 0u) {
+    return;
+  }
+  (void)ml_set_interrupts_enabled (FALSE);
+  if (!capture) {
+    return;
+  }
+  for (unsigned i = 0; i < 1000 && !trylock (&dev_lock); i++) {
+    spin_us (100);                /* a halted CPU may hold it; take over after 100 ms */
+  }
+  if (!active) {
+    return;
+  }
+  panic_dump_buffers ();
+
+  char pcmd[64];
+  size_t plen = 0u;
+  for (;;) {
     pump (16);
+    if (dwc3_ready (dev ())) {
+      uint8_t rx[32];
+      size_t n = dwc3_read (dev (), rx, sizeof (rx));
+      for (size_t i = 0; i < n; i++) {
+        uint8_t c = rx[i];
+        if (c == '\r' || c == '\n') {
+          pcmd[plen] = '\0';
+          if (plen == 0u || cmd_eq (pcmd, "dmesg") || cmd_eq (pcmd, "panic") || cmd_eq (pcmd, "ping")) {
+            panic_dump_buffers ();
+          } else if (cmd_eq (pcmd, "edl") || cmd_eq (pcmd, "edl-legacy") || cmd_eq (pcmd, "reboot") ||
+                     cmd_eq (pcmd, "fastboot")) {
+            handle_cmd_line (pcmd);
+          }
+          plen = 0u;
+        } else if (c >= 0x20u && c < 0x7fu && plen + 1u < sizeof (pcmd)) {
+          pcmd[plen++] = (char)c;
+        }
+      }
+    }
     spin_us (1000u);
   }
 }

@@ -289,7 +289,8 @@ int peach_net_attach(const unsigned char mac[6])
     ifnet_set_addrlen(p, 6); ifnet_set_hdrlen(p, 14); ifnet_set_mtu(p, 1500);
     ifnet_set_baudrate(p, 54000000); /* legacy PHY's ceiling, not measured throughput */
     ifnet_set_capabilities_enabled(p, 0, -1); ifnet_set_offload(p, 0);
-    ifnet_set_flags(p, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
+    /* Publish IFF_UP before BSD attachment so airportd defaults power to ON. */
+    ifnet_set_flags(p, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX | IFF_UP, 0xffff);
     err = ifnet_attach(p, NULL);
     if (err) { ifnet_release(p); return err; }
     net_interface = p; /* retain until reboot, including a later link failure */
@@ -330,6 +331,7 @@ static void set_link(unsigned up, unsigned voluntary)
     }
     if (!net_interface || !changed) return;
     ifnet_set_flags(net_interface, up ? IFF_RUNNING : 0, IFF_RUNNING);
+    peach_net_set_link_quality(up ? 100 : -2);
     link_event(up); peach_apple80211_link(up ? 1 : voluntary ? 0 : 2, rssi);
 }
 void peach_net_link(unsigned up) { set_link(up, 0); }
@@ -430,4 +432,19 @@ void peach_net_snapshot_copy(PeachControlStatusData *out)
     lck_mtx_lock(&net_lock);
     *out = net_snapshot;
     lck_mtx_unlock(&net_lock);
+}
+void peach_net_ifname(char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    lck_mtx_lock(&net_lock);
+    const char *src = net_snapshot.interface_name[0] ? net_snapshot.interface_name : "en1";
+    strlcpy(out, src, cap);
+    lck_mtx_unlock(&net_lock);
+}
+extern errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
+void peach_net_set_link_quality(int quality)
+{
+    if (net_interface) {
+        (void)ifnet_set_link_quality(net_interface, quality);
+    }
 }

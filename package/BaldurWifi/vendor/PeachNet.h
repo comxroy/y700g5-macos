@@ -33,4 +33,6 @@ void peach_net_stop(int error);
  * real firmware restart. Link/data stay down until a fresh manual join. */
 void peach_net_recovering(int error);
 void peach_net_snapshot_copy(PeachControlStatusData *out);
+void peach_net_ifname(char *out, size_t cap);
+void peach_net_set_link_quality(int quality);
 #endif

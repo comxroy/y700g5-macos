@@ -14,6 +14,9 @@ class OSMetaClass;
 extern "C" {
 #endif
 
+/* Shared BO table & UserClient token capacity (must stay identical across Core + Uc). */
+#define BALDUR_GPU_MAX_BOS 16384u
+
 /* Public C contract (M4-CONTRACT.md section 2.2) */
 void native_baldur_a840_start(void);
 int baldur_a840_ready(void);

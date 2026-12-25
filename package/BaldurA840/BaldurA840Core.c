@@ -504,8 +504,8 @@ gpu_level3(void)
 #define GMU_ASID          1u
 #define GMU_SLOT          2u
 #define GMU_TABLE_PAGES   64u
-#define GPU_TABLE_PAGES   4096u        /* 16 MiB: level-9 tables + room for ~8 GiB of later 4K maps */
-#define GPU_INPUT_BITS    36u
+#define GPU_TABLE_PAGES   8192u        /* 32 MiB: level-9 tables + room for ~16 GiB of later 4K maps */
+#define GPU_INPUT_BITS    39u          /* 3-level 4K table (512 GiB IOVA), verified SMMU ID2 ubs=49 */
 
 struct gmu_buf {
 	const char *name;
@@ -2001,7 +2001,7 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
 static vm_offset_t gpu_pool_va;
 static uint64_t gpu_pool_pa, gpu_pool_bytes;
 static bool gpu_pool_carved;
-#define GPU_POOL_EXTENTS  8192u
+#define GPU_POOL_EXTENTS  16384u
 static uint64_t gpu_ext_off[GPU_POOL_EXTENTS], gpu_ext_len[GPU_POOL_EXTENTS];
 static unsigned gpu_next;
 
@@ -2355,8 +2355,8 @@ gpu_level13(void)
 LCK_GRP_DECLARE(gpu_lck_grp, "baldur_a840");
 LCK_MTX_DECLARE(gpu_lock, &gpu_lck_grp);
 
-#define GPU_MAX_BOS       8192u
-#define GPU_MAX_CLIENTS   30u
+#define GPU_MAX_BOS       BALDUR_GPU_MAX_BOS
+#define GPU_MAX_CLIENTS   48u
 #define GPU_MAX_IBS       160u
 struct gpu_bo {
 	bool used;
@@ -2405,7 +2405,11 @@ static const uint64_t gpu_window32[4][2] = {
 static void
 gpu_window_of(unsigned client, uint64_t *start, uint64_t *size)
 {
-	if (gpu_smmu.tcfg.input_bits >= 36) {
+	if (gpu_smmu.tcfg.input_bits >= 39) {
+		/* 48 x 8 GiB windows in [0x1_0000_0000, 0x61_0000_0000), fitting 39-bit (512 GiB) IOVA. */
+		*start = 0x100000000ull + (uint64_t)client * (8ull << 30);
+		*size = 8ull << 30;
+	} else if (gpu_smmu.tcfg.input_bits >= 36) {
 		/* 30 x 2 GiB windows in [0x1_0000_0000, 0x10_0000_0000), fitting 36-bit IOVA. */
 		*start = 0x100000000ull + (uint64_t)client * (2ull << 30);
 		*size = 2ull << 30;
@@ -2688,7 +2692,8 @@ baldur_a840_open(void)
 {
 	int c = -1;
 	lck_mtx_lock(&gpu_lock);
-	const unsigned clients = gpu_smmu.tcfg.input_bits >= 36 ? GPU_MAX_CLIENTS : 4;
+	const unsigned clients = gpu_smmu.tcfg.input_bits >= 39 ? GPU_MAX_CLIENTS :
+	    (gpu_smmu.tcfg.input_bits >= 36 ? 30u : 4u);
 	for (unsigned i = 0; gpu_ready && i < clients && c < 0; i++) {
 		if (!gpu_clients[i].used) {
 			gpu_clients[i].used = true;

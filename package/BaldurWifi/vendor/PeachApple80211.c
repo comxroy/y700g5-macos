@@ -1,20 +1,32 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* iOS 16 Apple80211 ioctl/event ABI, as recorded in HackiOS redwood's
- * redwood_apple80211.c. Only implemented Peach operations/capabilities are
- * exposed. All mutable protocol state stays on pandora_wifi's worker. */
+/* macOS 27.3 & iOS Apple80211 ioctl/UserClient/event ABI over PeachNet.
+ * Supports dynamic interface naming (en0/en1), 2280-byte macOS 27.3 scan
+ * results with mach_continuous_time timestamps at 0x8d0, Power (event 1)
+ * & DriverAvailable (event 55) payloads, and IOUserClient copy hooks. */
 #include "PeachApple80211.h"
 #include "PeachNet.h"
 #include <kern/kalloc.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <sys/errno.h>
 #include <sys/kern_event.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
 
+#ifndef EPWROFF
+#define EPWROFF 82
+#endif
+
+extern uint64_t mach_continuous_time(void);
+
 #define APPLE_SET 0x802869c8u
 #define APPLE_GET 0xc02869c9u
+#define APPLE_SCAN_RESULT_27_BYTES 2280u
+#define APPLE_SCAN_RESULT_27_TS_AT 0x8d0u
+#define APPLE_DRIVER_AVAIL_BYTES   0xf8u
+
 typedef struct {
     char interface[16];
     int32_t type, value;
@@ -91,6 +103,16 @@ typedef struct {
     uint32_t reason, subreason;
     uint8_t unused3[4];
 } AppleLink;
+typedef struct {
+    uint32_t version;
+    uint32_t radios;
+    uint32_t state[4];
+} ApplePower;
+typedef struct {
+    uint32_t version, flags, available, unused0, reason, subreason;
+    uint8_t unused1[APPLE_DRIVER_AVAIL_BYTES - 24];
+} AppleDriverAvailability;
+
 _Static_assert(sizeof(AppleRequest) == 40 && offsetof(AppleRequest, data) == 32,
                "Apple80211 ioctl envelope");
 _Static_assert(sizeof(AppleChannels) == 4824 && sizeof(AppleChannelsInfo) == 10016 &&
@@ -99,35 +121,74 @@ _Static_assert(sizeof(AppleScanRequest) == 5456 && sizeof(AppleScanResult) == 11
                offsetof(AppleScanResult, ies) == 0x8c, "Apple80211 scan ABI");
 _Static_assert(sizeof(AppleJoin) == 0x88 && offsetof(AppleJoin, key) == 0x48 &&
                sizeof(AppleJoin656) == 0x8c && offsetof(AppleJoin656, key) == 0x4c &&
-               sizeof(AppleLink) == 32, "Apple80211 join/link ABI");
-/* Log via kernel printf (captured by COM5 / dmesg). */
+               sizeof(AppleLink) == 32 && sizeof(ApplePower) == 24 &&
+               sizeof(AppleDriverAvailability) == APPLE_DRIVER_AVAIL_BYTES,
+               "Apple80211 join/link/power/avail ABI");
+
+typedef struct {
+    PeachAppleCopyInFn in_fn;
+    PeachAppleCopyOutFn out_fn;
+    void *ctx;
+} AppleIo;
+
+static int io_copyin(const AppleIo *io, user_addr_t from, void *to, size_t bytes)
+{
+    if (io && io->in_fn) return io->in_fn(io->ctx, from, to, bytes);
+    return copyin(from, to, bytes);
+}
+static int io_copyout(const AppleIo *io, const void *from, user_addr_t to, size_t bytes)
+{
+    if (io && io->out_fn) return io->out_fn(io->ctx, from, to, bytes);
+    return copyout(from, to, bytes);
+}
+
 static LCK_GRP_DECLARE(apple_group, "nezha-apple80211");
 static LCK_MTX_DECLARE(apple_lock, &apple_group);
 static unsigned result_next, result_generation;
 static unsigned apple_soft_power = 1;
 static unsigned apple_ioc_shown;
-static uint32_t apple_ioc_seen[320 / 32];
+static uint32_t apple_ioc_seen[640 / 32];
+static int apple_airportd_pid;
+static AppleLink apple_last_link = { .down = 1 };
+static int apple_wait_chan;
+
 static void erase(void *p, size_t n)
 { volatile unsigned char *v = p; while (n--) *v++ = 0; }
-static int give(AppleRequest *r, const void *data, size_t bytes)
+
+static void apple_sleep_ms(unsigned ms)
+{
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+    (void)assert_wait_deadline(&apple_wait_chan, THREAD_UNINT, deadline);
+    thread_block(THREAD_CONTINUE_NULL);
+}
+
+static int give(AppleRequest *r, const AppleIo *io, const void *data, size_t bytes)
 {
     if (r->length < bytes) { r->length = (uint32_t)bytes; return EMSGSIZE; }
     if (!r->data && bytes) return EFAULT;
-    return copyout(data, r->data, bytes);
+    int err = bytes ? io_copyout(io, data, r->data, bytes) : 0;
+    if (!err) r->length = (uint32_t)bytes;
+    return err;
 }
-static int give_trunc(AppleRequest *r, const void *data, size_t bytes)
+static int give_trunc(AppleRequest *r, const AppleIo *io, const void *data, size_t bytes)
 {
     if (!r->length || !r->data) return EINVAL;
     size_t n = r->length < bytes ? r->length : bytes;
-    return copyout(data, r->data, n);
+    int err = io_copyout(io, data, r->data, n);
+    if (!err) r->length = (uint32_t)n;
+    return err;
 }
-static int give_val(AppleRequest *r, uint32_t v)
+static int give_val(AppleRequest *r, const AppleIo *io, uint32_t v)
 {
     if (!r->length || !r->data) { r->value = (int32_t)v; return 0; }
     uint32_t w[2] = {1u, v};
     size_t n = r->length < sizeof(w) ? r->length : sizeof(w);
-    return copyout(w, r->data, n);
+    int err = io_copyout(io, w, r->data, n);
+    if (!err) r->length = (uint32_t)n;
+    return err;
 }
+
 static AppleChannel channel(unsigned frequency, unsigned flags)
 {
     AppleChannel c = {1, frequency == 2484 ? 14 : frequency < 2500 ?
@@ -144,25 +205,65 @@ static AppleChannel bss_channel(unsigned frequency)
         if (channels[i].frequency == frequency) return channel(frequency, channels[i].flags);
     return channel(frequency, 1); /* no active-channel claim without a rule */
 }
-static int network(AppleRequest *r, const PeachWmiBss *b)
+
+static void post(unsigned code, const void *data, unsigned bytes)
 {
-    AppleScanResult *out = kalloc_data(sizeof(*out), Z_WAITOK | Z_ZERO);
-    if (!out) return ENOMEM;
+    char name[16] = {0};
+    peach_net_ifname(name, sizeof(name));
+    struct kev_msg message = { .vendor_code = KEV_VENDOR_APPLE, .kev_class = KEV_IEEE80211_CLASS,
+        .kev_subclass = 1, .event_code = code };
+    message.dv[0].data_ptr = name; message.dv[0].data_length = sizeof(name);
+    message.dv[1].data_ptr = (void *)data; message.dv[1].data_length = bytes;
+    (void)kev_post_msg(&message);
+}
+
+static void post_power_event(unsigned powered)
+{
+    ApplePower p = { .version = 1u, .radios = 1u, .state = { powered ? 1u : 0u, 0u, 0u, 0u } };
+    post(PeachApplePowerChanged, &p, sizeof(p));
+}
+
+static void post_driver_available(unsigned available)
+{
+    AppleDriverAvailability avail;
+    memset(&avail, 0, sizeof(avail));
+    avail.version = 1u;
+    avail.available = available ? 1u : 0u;
+    post(PeachAppleDriverAvailable, &avail, sizeof(avail));
+}
+
+static int network(AppleRequest *r, const AppleIo *io, const PeachWmiBss *b)
+{
+    if (r->length < offsetof(AppleScanResult, ies) || !r->data) return EINVAL;
+    uint8_t *buf = kalloc_data(APPLE_SCAN_RESULT_27_BYTES, Z_WAITOK | Z_ZERO);
+    if (!buf) return ENOMEM;
+    AppleScanResult *out = (AppleScanResult *)buf;
     unsigned room = sizeof(out->ies);
-    int err = r->length < offsetof(AppleScanResult, ies) ? EINVAL :
-        copyin(r->data, out, offsetof(AppleScanResult, ies));
-    if (err) { kfree_data(out, sizeof(*out)); return err; }
-    if (out->ie_bytes < room) room = out->ie_bytes;
-    memset(out, 0, sizeof(*out));
-    out->version = 1; out->channel = bss_channel(b->frequency);
-    out->noise_known = 1; out->noise = -95; out->rssi = b->rssi; out->snr = (int16_t)(b->rssi + 95);
-    out->beacon_interval = b->beacon_interval; out->capability = b->capability;
-    memcpy(out->bssid, b->bssid, 6); out->ssid_bytes = b->ssid_bytes;
+    /* Caller may pre-populate ie_bytes with its buffer capacity (on BSD ioctl); on
+     * UserClient direct-out gets, structureOutput starts zeroed, so ignore 0. */
+    if (!io || !io->out_fn) {
+        if (io_copyin(io, r->data, out, offsetof(AppleScanResult, ies)) == 0 &&
+            out->ie_bytes > 0 && out->ie_bytes < room) {
+            room = out->ie_bytes;
+        }
+    }
+    memset(buf, 0, APPLE_SCAN_RESULT_27_BYTES);
+    out->version = 1;
+    out->channel = bss_channel(b->frequency);
+    out->noise_known = 1;
+    out->noise = -95;
+    out->rssi = b->rssi;
+    out->snr = (int16_t)(b->rssi + 95);
+    out->beacon_interval = b->beacon_interval ? b->beacon_interval : 100u;
+    out->capability = b->capability;
+    memcpy(out->bssid, b->bssid, 6);
+    out->ssid_bytes = b->ssid_bytes;
     memcpy(out->ssid, b->ssid, b->ssid_bytes);
     out->ie_bytes = b->ie_bytes <= room ? b->ie_bytes : 0;
-    memcpy(out->ies, b->ies, out->ie_bytes);
-    uint64_t ns;
+    if (out->ie_bytes) memcpy(out->ies, b->ies, out->ie_bytes);
+    uint64_t ns = 0, cont_ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    absolutetime_to_nanoseconds(mach_continuous_time(), &cont_ns);
     uint64_t age = ns / 1000 > b->seen_us ? (ns / 1000 - b->seen_us) / 1000 : 0;
     out->age_ms = age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
     for (unsigned off = 0; off + 2 <= b->ie_bytes && b->ies[off + 1] <= b->ie_bytes - off - 2;) {
@@ -174,54 +275,99 @@ static int network(AppleRequest *r, const PeachWmiBss *b)
             }
         off += n + 2;
     }
-    err = give(r, out, sizeof(*out)); kfree_data(out, sizeof(*out)); return err;
+    if (!out->rate_count) {
+        out->rates[out->rate_count++] = 54u;
+    }
+    /* macOS 27.3 CoreWiFi reads CLOCK_MONOTONIC_RAW timestamp at +0x8d0 to compute
+     * -[CWFScanResult age]; stamp current mach_continuous_time so results stay fresh. */
+    memcpy(buf + APPLE_SCAN_RESULT_27_TS_AT, &cont_ns, sizeof(cont_ns));
+    size_t out_bytes = r->length >= APPLE_SCAN_RESULT_27_BYTES ? APPLE_SCAN_RESULT_27_BYTES :
+        (r->length >= sizeof(AppleScanResult) ? sizeof(AppleScanResult) : r->length);
+    int err = io_copyout(io, buf, r->data, out_bytes);
+    if (!err) r->length = (uint32_t)out_bytes;
+    kfree_data(buf, APPLE_SCAN_RESULT_27_BYTES);
+    return err;
 }
-static int get(AppleRequest *r)
+
+static int get(AppleRequest *r, const AppleIo *io)
 {
     PeachNetInfo info; peach_net_info(&info);
     lck_mtx_lock(&apple_lock);
     unsigned soft_on = apple_soft_power;
+    AppleLink last_link = apple_last_link;
     lck_mtx_unlock(&apple_lock);
     unsigned powered = (info.powered && soft_on) ? 1u : 0u;
     switch (r->type) {
-    case 43: case 44: {
-        static const char name[256] = "UniXNU Pudding WCN7860 Peach v2";
-        return give_trunc(r, name, sizeof(name));
+    case 43: {
+        static const char name[256] = "BaldurWifi 1.0 (WCN7860 Peach v2)";
+        return give_trunc(r, io, name, sizeof(name));
+    }
+    case 44: {
+        static const char hw[256] = "Qualcomm WCN7860";
+        return give_trunc(r, io, hw, sizeof(hw));
+    }
+    case 23: {
+        static const char devname[256] = "BaldurWifi";
+        return give_trunc(r, io, devname, sizeof(devname));
     }
     case 12: {
-        /* AES, AES-CCM, power management, short preamble/slot, WPA2 and WME. */
-        const uint8_t capabilities[13] = {0x4c, 0x46, 0x02};
+        /* macOS 27.3 23-byte capability bitmap:
+         * bits 1(TKIP), 2(AES), 3(AES-CCM), 6(PM), 9(short slot), 10(short preamble),
+         * 13(WPA), 14(WPA2), 17(short GI 20), 19(TSN), 22(SCAN_REQ_MULTIPLE),
+         * 29(dual-band), 46(SCAN_DONE event). */
+        static const uint8_t cap_bits[] = { 1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 29, 46 };
+        uint8_t capabilities[23] = {0};
+        for (unsigned i = 0; i < sizeof(cap_bits) / sizeof(cap_bits[0]); ++i) {
+            capabilities[cap_bits[i] / 8] |= (uint8_t)(1u << (cap_bits[i] % 8));
+        }
         size_t want = r->length && r->length < sizeof(capabilities) ? r->length : sizeof(capabilities);
         if (!r->data) return EFAULT;
-        r->length = (uint32_t)want;
-        return copyout(capabilities, r->data, want);
+        int err = io_copyout(io, capabilities, r->data, want);
+        if (!err) r->length = (uint32_t)want;
+        return err;
     }
-    case 5: return give_val(r, 0u); /* power save */
-    case 7: return give_val(r, 15u); /* tx power */
-    case 8: return give_val(r, (powered && info.state == PeachNetOnline) ? 54u : 0u); /* rate */
+    case 5: return give_val(r, io, 0u); /* power save */
+    case 7: return give_val(r, io, 15u); /* tx power */
+    case 8: return give_val(r, io, (powered && info.state == PeachNetOnline) ? 54u : 0u); /* rate */
     case 14: {
-        uint32_t phy[3] = {1u, 0x7fu, (powered && info.state == PeachNetOnline) ? 0x8u : 0u};
-        return give_trunc(r, phy, sizeof(phy));
+        uint32_t phy[3] = {1u, 0x19fu, (powered && info.state == PeachNetOnline) ? 0x10u : 0u};
+        return give_trunc(r, io, phy, sizeof(phy));
     }
-    case 15: return give_val(r, 1u); /* station */
+    case 15: return give_val(r, io, 1u); /* station */
+    case 55: return give_val(r, io, (powered && info.state == PeachNetOnline) ? 800u : 0u); /* guard interval */
+    case 57: return give_val(r, io, (powered && info.state == PeachNetOnline) ? 7u : 0u); /* MCS */
+    case 353: return give_val(r, io, (powered && info.state == PeachNetOnline) ? 2u : 0u); /* NSS */
+    case 156: return give_trunc(r, io, &last_link, sizeof(last_link)); /* LINK_CHANGED_EVENT_DATA */
     case 17: {
         struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; }
             a = { .version = 1, .radios = 1, .each = {-95, -95, -95, -95}, .all = -95,
                   .each_ext = {-95, -95, -95, -95}, .all_ext = -95 };
-        return give_trunc(r, &a, sizeof(a));
+        return give_trunc(r, io, &a, sizeof(a));
     }
     case 19: {
         if (info.state == PeachNetFailed) return ENXIO;
-        uint32_t power[6] = {1, 1, powered, 0, 0, 0};
-        return give_trunc(r, power, sizeof(power));
+        ApplePower power = { .version = 1u, .radios = 1u, .state = { powered, 0u, 0u, 0u } };
+        int err = give_trunc(r, io, &power, sizeof(power));
+        if (!err && info.powered) {
+            char caller[32] = {0};
+            proc_selfname(caller, sizeof(caller));
+            if (strcmp(caller, "airportd") == 0) {
+                int pid = proc_selfpid();
+                if (__atomic_exchange_n(&apple_airportd_pid, pid, __ATOMIC_ACQ_REL) != pid) {
+                    printf("[BALDUR-WIFI] airportd[%d] adopted GET19 -> posting DRIVER_AVAILABLE=1\n", pid);
+                    post_driver_available(1u);
+                }
+            }
+        }
+        return err;
     }
     case 13: {
         uint32_t st = !powered ? 0u :
             info.state == PeachNetOnline ? 4u : info.state == PeachNetAssociating ? 2u :
             info.state == PeachNetHandshake ? 3u : info.state == PeachNetScanning ? 1u : 0u;
-        return give_val(r, st);
+        return give_val(r, io, st);
     }
-    case 21: return give_val(r, info.result);
+    case 21: return give_val(r, io, info.result);
     case 51: {
         char cc[3] = {'X', 'X', '\0'};
         uint8_t c0 = (uint8_t)(info.country & 0xffu);
@@ -231,8 +377,9 @@ static int get(AppleRequest *r)
         }
         if (!r->data) return EFAULT;
         size_t n = r->length && r->length < sizeof(cc) ? r->length : sizeof(cc);
-        r->length = (uint32_t)sizeof(cc);
-        return copyout(cc, r->data, n);
+        int err = io_copyout(io, cc, r->data, n);
+        if (!err) r->length = (uint32_t)sizeof(cc);
+        return err;
     }
     case 27: case 254: case 207: {
         PeachWmiScanChannel channels[PEACH_WMI_SCAN_CHANNELS];
@@ -242,10 +389,10 @@ static int get(AppleRequest *r)
         void *out = kalloc_data(bytes, Z_WAITOK | Z_ZERO);
         if (!out) return ENOMEM;
         if (r->type == 207) {
-            AppleChannelsInfo *a = out; a->count = count;
+            AppleChannelsInfo *a = out; a->count = (uint16_t)count;
             for (unsigned i = 0; i < count; i++) {
                 AppleChannel c = channel(channels[i].frequency, channels[i].flags);
-                a->number[i] = c.channel; a->flags[i] = c.flags;
+                a->number[i] = (uint8_t)c.channel; a->flags[i] = c.flags;
                 a->dfs[i] = !!(channels[i].flags & 2);
                 a->passive[i] = !!(channels[i].flags & 3);
                 a->indoor[i] = !!(channels[i].flags & 8);
@@ -254,18 +401,20 @@ static int get(AppleRequest *r)
             AppleChannels *a = out; a->version = 1; a->count = count;
             for (unsigned i = 0; i < count; i++) a->channels[i] = channel(channels[i].frequency, channels[i].flags);
         }
-        int err = give(r, out, bytes); kfree_data(out, bytes); return err;
+        int err = give(r, io, out, bytes); kfree_data(out, bytes); return err;
     }
     case 11: {
-        if (!powered) return EIO;
+        if (!powered) return EPWROFF;
         PeachWmiBss b;
         lck_mtx_lock(&apple_lock);
         unsigned index = result_next, generation = result_generation;
         int err = peach_net_bss(index, &b);
+        if (err == EIO) {
+            /* End of scan list: wrap cursor back to 0 for the next reader. */
+            result_next = 0;
+        }
         lck_mtx_unlock(&apple_lock);
-        if (!err) err = network(r, &b);
-        /* User memory faults and allocation must not block scan events
-         * on the protocol worker. Advance only this successful snapshot. */
+        if (!err) err = network(r, io, &b);
         lck_mtx_lock(&apple_lock);
         if (!err && result_next == index && result_generation == generation) result_next++;
         lck_mtx_unlock(&apple_lock);
@@ -273,45 +422,48 @@ static int get(AppleRequest *r)
     }
     default: break;
     }
-    if (!powered || info.state != PeachNetOnline) return ENXIO;
+    if (!powered || info.state != PeachNetOnline) return ENOENT;
     switch (r->type) {
     case 1: {
-        int err = give(r, info.current.ssid, info.current.ssid_bytes);
+        int err = give(r, io, info.current.ssid, info.current.ssid_bytes);
         if (!err) r->length = info.current.ssid_bytes;
         return err;
     }
-    case 9: return give(r, info.current.bssid, 6);
+    case 9: return give(r, io, info.current.bssid, 6);
     case 4: {
         struct { uint32_t version; AppleChannel channel; } a = {1, bss_channel(info.current.frequency)};
-        return give_trunc(r, &a, sizeof(a));
+        return give_trunc(r, io, &a, sizeof(a));
     }
     case 16: {
         struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; }
-            a = { .version = 1, .radios = 1, .each = {info.current.rssi}, .all = info.current.rssi,
-                  .each_ext = {info.current.rssi}, .all_ext = info.current.rssi };
-        return give_trunc(r, &a, sizeof(a));
+            a = { .version = 1, .radios = 1, .each = {info.current.rssi, info.current.rssi, info.current.rssi, info.current.rssi},
+                  .all = info.current.rssi,
+                  .each_ext = {info.current.rssi, info.current.rssi, info.current.rssi, info.current.rssi},
+                  .all_ext = info.current.rssi };
+        return give_trunc(r, io, &a, sizeof(a));
     }
     case 2: {
         uint32_t auth[4] = {1, 1, info.security == PeachStationWpa2Psk ? 8u : 0, 0};
-        return give_trunc(r, auth, sizeof(auth));
+        return give_trunc(r, io, auth, sizeof(auth));
     }
-    case 103: return network(r, &info.current);
+    case 103: return network(r, io, &info.current);
     default: return EOPNOTSUPP;
     }
 }
-static int join(const AppleRequest *r)
+
+static int join(const AppleRequest *r, const AppleIo *io)
 {
     lck_mtx_lock(&apple_lock);
     unsigned soft_on = apple_soft_power;
     lck_mtx_unlock(&apple_lock);
-    if (!soft_on) return ENETDOWN;
+    if (!soft_on) return EPWROFF;
     if (r->length < sizeof(AppleJoin) || !r->data) return EINVAL;
     union { AppleJoin legacy; AppleJoin656 modern; } wire;
     memset(&wire, 0, sizeof(wire));
     PeachNetRequest request = {0};
     unsigned is656 = (r->length == 656u);
     size_t copy_len = is656 ? sizeof(AppleJoin656) : sizeof(AppleJoin);
-    int err = copyin(r->data, &wire, copy_len);
+    int err = io_copyin(io, r->data, &wire, copy_len);
     if (err) { erase(&wire, sizeof(wire)); return err; }
     uint32_t version = is656 ? wire.modern.version : wire.legacy.version;
     uint32_t auth_lower = is656 ? wire.modern.auth_lower : wire.legacy.auth_lower;
@@ -322,13 +474,8 @@ static int join(const AppleRequest *r)
     uint32_t key_bytes = is656 ? wire.modern.key_bytes : wire.legacy.key_bytes;
     uint32_t key_cipher = is656 ? wire.modern.key_cipher : wire.legacy.key_cipher;
     const uint8_t *key = is656 ? wire.modern.key : wire.legacy.key;
-    {
-        char line[160];
-        snprintf(line, sizeof(line),
-            "[PUWIFI-IOC] join len=%u ver=%u auth=%#x/%#x ssid_len=%u key_len=%u cipher=%u\n",
-            r->length, version, auth_lower, auth_upper, ssid_bytes, key_bytes, key_cipher);
-        printf("%s\n", line);
-    }
+    printf("[PUWIFI-IOC] join len=%u ver=%u auth=%#x/%#x ssid_len=%u key_len=%u cipher=%u\n",
+        r->length, version, auth_lower, auth_upper, ssid_bytes, key_bytes, key_cipher);
     if (version != 1 || (auth_lower & ~1u) || !ssid_bytes || ssid_bytes > 32) {
         err = EOPNOTSUPP; goto done;
     }
@@ -337,20 +484,37 @@ static int join(const AppleRequest *r)
     if (memcmp(bssid, "\0\0\0\0\0\0", 6)) {
         request.join.bssid_valid = 1; memcpy(request.join.bssid, bssid, 6);
     }
-    if (!key_bytes && !auth_upper) request.join.security = PeachStationOpen;
-    else if ((auth_upper & (0x02u | 0x08u | 0x10u)) && key_cipher == 6 && key_bytes == 32) {
+    if (!key_bytes && !auth_upper) {
+        request.join.security = PeachStationOpen;
+    } else if ((auth_upper & (0x02u | 0x08u | 0x10u | 0x0400u)) && key_cipher == 6 && key_bytes == 32) {
         request.join.security = PeachStationWpa2Psk; memcpy(request.join.pmk, key, 32);
-    } else if ((auth_upper & (0x02u | 0x08u | 0x10u)) && key_cipher == 10 && key_bytes >= 8 && key_bytes <= 63) {
+    } else if ((auth_upper & (0x02u | 0x08u | 0x10u | 0x0400u)) && (key_cipher == 10 || key_cipher == 0) &&
+               key_bytes >= 8 && key_bytes <= 63) {
         request.join.security = PeachStationWpa2Psk; request.passphrase_bytes = key_bytes;
         memcpy(request.passphrase, key, key_bytes);
-    } else { err = EOPNOTSUPP; goto done; }
+    } else {
+        err = EOPNOTSUPP; goto done;
+    }
     err = peach_net_request(&request);
+    if (!err) {
+        /* Bounded wait up to 8 s so airportd sees the completed association instead
+         * of racing with a queued auto-join request mid-4-way handshake. */
+        for (unsigned waited = 0; waited < 160u; ++waited) {
+            apple_sleep_ms(50u);
+            PeachNetInfo st;
+            peach_net_info(&st);
+            if (st.state == PeachNetOnline || st.state == PeachNetReady || st.state == PeachNetFailed) {
+                break;
+            }
+        }
+    }
 done:
     erase(&wire, sizeof(wire)); erase(&request, sizeof(request)); return err;
 }
-static int set(const AppleRequest *r)
+
+static int set(const AppleRequest *r, const AppleIo *io)
 {
-    if (r->type == 20) return join(r);
+    if (r->type == 20) return join(r, io);
     if (r->type == 22 || r->type == 29) {
         PeachNetInfo info; peach_net_info(&info);
         if (info.state == PeachNetReady || info.state == PeachNetScanning ||
@@ -362,15 +526,31 @@ static int set(const AppleRequest *r)
         lck_mtx_lock(&apple_lock);
         unsigned soft_on = apple_soft_power;
         lck_mtx_unlock(&apple_lock);
-        if (!soft_on) return ENETDOWN;
-        if (r->type == 10 && r->length >= 4 && r->data) {
+        if (!soft_on) return EPWROFF;
+        if (r->type == 10 && r->length >= offsetof(AppleScanRequest, phy_mode) && r->data) {
+            uint8_t head[64] = {0};
+            int cerr = io_copyin(io, r->data, head, sizeof(head));
+            if (cerr) return cerr;
+            uint32_t ver = 0, scan_type = 0;
+            memcpy(&ver, head, sizeof(ver));
+            memcpy(&scan_type, head + offsetof(AppleScanRequest, scan_type), sizeof(scan_type));
+            if (ver != 1u) return EINVAL;
+            if (scan_type == 3u) {
+                /* Cached-results scan (kScanTypeCached): return held scan list immediately. */
+                lck_mtx_lock(&apple_lock);
+                result_next = 0;
+                result_generation++;
+                lck_mtx_unlock(&apple_lock);
+                return 0;
+            }
+        } else if (r->type == 10 && r->length >= 4 && r->data) {
             uint32_t ver = 0;
-            int cerr = copyin(r->data, &ver, sizeof(ver));
+            int cerr = io_copyin(io, r->data, &ver, sizeof(ver));
             if (cerr) return cerr;
             if (ver != 1u) return EINVAL;
         }
-        /* Backend performs a full passive scan. If a scan is already running,
-         * succeed so wifid waits for the in-flight scan completion event. */
+        /* Backend performs a live scan. If a scan is already running, succeed so
+         * airportd waits for the in-flight SCAN_DONE event. */
         PeachNetRequest request = { .action = PeachControlScan };
         int err = peach_net_request(&request);
         if (err == EBUSY) {
@@ -380,17 +560,16 @@ static int set(const AppleRequest *r)
         return err;
     }
     if (r->type == 19) {
-        uint32_t power[6] = {0};
+        ApplePower power = {0};
         if (r->length < 12 || !r->data) return EINVAL;
         size_t n = r->length < sizeof(power) ? r->length : sizeof(power);
-        int err = copyin(r->data, power, n);
+        int err = io_copyin(io, r->data, &power, n);
         if (err) return err;
         PeachNetInfo info; peach_net_info(&info);
         if (info.state == PeachNetFailed || !info.powered) return ENXIO;
-        if (power[0] != 1u || power[1] < 1u) return EINVAL;
-        unsigned want_on = power[2] != 0u ? 1u : 0u;
+        if (power.version != 1u || power.radios < 1u) return EINVAL;
+        unsigned want_on = power.state[0] != 0u ? 1u : 0u;
         lck_mtx_lock(&apple_lock);
-        unsigned prev = apple_soft_power;
         apple_soft_power = want_on;
         if (!want_on) { result_next = 0; result_generation++; }
         lck_mtx_unlock(&apple_lock);
@@ -399,36 +578,46 @@ static int set(const AppleRequest *r)
             PeachNetRequest leave_req = { .action = PeachControlLeave };
             (void)peach_net_request(&leave_req);
         }
-        if (prev != want_on) peach_apple80211_event(1u); /* kEvPowerChanged */
-        else peach_apple80211_event(1u);
+        post_power_event(want_on);
+        if (want_on) post_driver_available(1u);
         return 0;
     }
     if (r->type == 90 || r->type == 28 || r->type == 51 || r->type == 5 ||
-        r->type == 2 || r->type == 3) {
+        r->type == 2 || r->type == 3 || r->type == 46 || r->type == 360 ||
+        r->type == 512 || r->type == 606 || r->type == 607) {
         return 0;
     }
     return EOPNOTSUPP;
 }
-int peach_apple80211_ioctl(u_long command, void *data)
+
+int peach_apple80211_ioctl_ex(u_long command, void *data, int privileged,
+                              PeachAppleCopyInFn copy_in_fn,
+                              PeachAppleCopyOutFn copy_out_fn, void *ctx)
 {
     if (command != APPLE_SET && command != APPLE_GET) return EOPNOTSUPP;
     AppleRequest *r = data;
-    if (!r || strncmp(r->interface, "en0", sizeof(r->interface))) return ENXIO;
+    if (!r) return ENXIO;
+    char ifname[16] = {0};
+    peach_net_ifname(ifname, sizeof(ifname));
+    if (r->interface[0] != '\0' && strncmp(r->interface, ifname, sizeof(r->interface)) != 0) {
+        return ENXIO;
+    }
+    AppleIo io = { .in_fn = copy_in_fn, .out_fn = copy_out_fn, .ctx = ctx };
     uint32_t in_len = r->length;
     int32_t in_val = r->value;
     int err;
     if (command == APPLE_SET) {
-        err = proc_suser(current_proc());
-        if (!err) err = set(r);
+        err = (privileged > 0) ? 0 : proc_suser(current_proc());
+        if (!err) err = set(r, &io);
     } else {
-        err = get(r);
+        err = get(r, &io);
     }
     int t = r->type;
     unsigned log_it = 0;
     unsigned seq = 0;
     lck_mtx_lock(&apple_lock);
-    unsigned first = (t >= 0 && t < 320) ? !(apple_ioc_seen[t / 32] & (1u << (t % 32))) : 0u;
-    if (t >= 0 && t < 320) apple_ioc_seen[t / 32] |= (1u << (t % 32));
+    unsigned first = (t >= 0 && t < 640) ? !(apple_ioc_seen[t / 32] & (1u << (t % 32))) : 0u;
+    if (t >= 0 && t < 640) apple_ioc_seen[t / 32] |= (1u << (t % 32));
     unsigned key_req = (t == 19 || t == 10 || t == 86 || t == 20 || t == 21 || t == 22 || t == 29);
     if (apple_ioc_shown < 120u || first || (key_req && apple_ioc_shown < 260u)) {
         seq = ++apple_ioc_shown;
@@ -436,32 +625,61 @@ int peach_apple80211_ioctl(u_long command, void *data)
     }
     lck_mtx_unlock(&apple_lock);
     if (log_it) {
-        char line[160];
-        snprintf(line, sizeof(line), "[PUWIFI-IOC] #%u %s t=%d len=%u val=%d -> rc=%d (len=%u val=%d)\n",
-            seq, command == APPLE_SET ? "S" : "G", t, in_len, in_val, err, r->length, r->value);
-        printf("%s\n", line);
+        printf("[PUWIFI-IOC] #%u %s %s t=%d len=%u val=%d -> rc=%d (len=%u val=%d)\n",
+            seq, ifname, command == APPLE_SET ? "S" : "G", t, in_len, in_val, err, r->length, r->value);
     }
     return err;
 }
-static void post(unsigned code, const void *data, unsigned bytes)
+
+int peach_apple80211_ioctl(u_long command, void *data)
 {
-    char name[16] = "en0";
-    struct kev_msg message = { .vendor_code = KEV_VENDOR_APPLE, .kev_class = KEV_IEEE80211_CLASS,
-        .kev_subclass = 1, .event_code = code };
-    message.dv[0].data_ptr = name; message.dv[0].data_length = sizeof(name);
-    message.dv[1].data_ptr = (void *)data; message.dv[1].data_length = bytes;
-    (void)kev_post_msg(&message);
+    return peach_apple80211_ioctl_ex(command, data, -1, NULL, NULL, NULL);
 }
+
 void peach_apple80211_event(unsigned code)
 {
     if (code == PeachAppleScanDone) {
         lck_mtx_lock(&apple_lock); result_next = 0; result_generation++; lck_mtx_unlock(&apple_lock);
+        post(PeachAppleScanCacheUpdated, NULL, 0);
+    }
+    if (code == PeachApplePowerChanged) {
+        PeachNetInfo info; peach_net_info(&info);
+        lck_mtx_lock(&apple_lock);
+        unsigned powered = (info.powered && apple_soft_power) ? 1u : 0u;
+        lck_mtx_unlock(&apple_lock);
+        post_power_event(powered);
+        return;
     }
     post(code, NULL, 0);
 }
+
 void peach_apple80211_link(unsigned status, int rssi)
 {
     AppleLink link = { .down = status != 1, .rssi = status == 1 ? rssi : 0,
+        .noise = (uint16_t)(int16_t)-95,
+        .snr = (uint16_t)(status == 1 && rssi > -95 ? rssi + 95 : 0),
         .involuntary = status > 1, .reason = status > 1 ? 4 : 0 };
-    post(2, NULL, 0); post(3, NULL, 0); post(4, &link, sizeof(link));
+    lck_mtx_lock(&apple_lock);
+    apple_last_link = link;
+    lck_mtx_unlock(&apple_lock);
+    post(PeachAppleSsidChanged, NULL, 0);
+    post(PeachAppleBssidChanged, NULL, 0);
+    post(PeachAppleLinkChanged, &link, sizeof(link));
+}
+
+void peach_apple80211_publish_initial(void)
+{
+    PeachNetInfo info; peach_net_info(&info);
+    lck_mtx_lock(&apple_lock);
+    unsigned powered = (info.powered && apple_soft_power) ? 1u : 0u;
+    AppleLink down = { .down = 1, .noise = (uint16_t)(int16_t)-95 };
+    apple_last_link = down;
+    lck_mtx_unlock(&apple_lock);
+    post_power_event(powered);
+    post(PeachAppleLinkChanged, &down, sizeof(down));
+    post(PeachAppleSsidChanged, NULL, 0);
+    post(PeachAppleBssidChanged, NULL, 0);
+    if (powered) {
+        post_driver_available(1u);
+    }
 }

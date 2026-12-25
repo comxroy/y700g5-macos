@@ -1986,16 +1986,8 @@ wifi_thread(void *unused, wait_result_t result)
     thread_terminate(current_thread());
 }
 
-/* On macOS 27.3, IONetworkController/IO80211Controller/IONetworkStack already live in
- * the prelinked kernel; do not register duplicate OSMetaClass names here. BSD en1 +
- * Apple80211 ioctls + org.unixnu.nezha.wifi + COM5 commands are live immediately. */
-int
-peach_wlan_publish(const char *name, const unsigned char *mac)
-{
-    printf("[BALDUR-WIFI] BSD/Apple80211 interface %s ready (mac %02x:%02x:%02x:%02x:%02x:%02x)\n",
-        name ? name : "?", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    return 0;
-}
+/* peach_wlan_publish() is implemented in BaldurWifiPlat.cpp (IO80211Controller +
+ * IO80211Interface + BaldurWifi80211Uc for macOS 27.3 airportd / CoreWiFi). */
 
 void
 baldur_wifi_diag(int *out_mode, unsigned *out_phase, const char **out_step,
