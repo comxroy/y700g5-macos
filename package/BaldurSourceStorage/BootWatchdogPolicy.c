@@ -450,8 +450,12 @@ apply_tablet_ui_defaults(proc_t p, user_addr_t scratch, unsigned mode)
     }
 }
 
-/* One-shot cleanup of stale NetworkInterfaces.plist so configd assigns our
- * unified built-in WCN7860 Wi-Fi interface to en0 (required by airportd & Apple ID). */
+/* One-shot cleanup of stale network configuration so configd rebuilds a clean set
+ * for our unified built-in WCN7860 Wi-Fi interface on en0 (required by airportd & Apple ID).
+ * v2 also drops preferences.plist: the early seeds carried a phantom "Wi-Fi" service bound
+ * to en1 (AirPort) next to "Ethernet Adapter (en0)", so the Wi-Fi switch in System Settings
+ * and Control Center controlled an interface that does not exist (it flipped back to off and
+ * airportd never saw a SET request). */
 static void
 reset_stale_network_interfaces_once(proc_t p, user_addr_t scratch)
 {
@@ -461,7 +465,7 @@ reset_stale_network_interfaces_once(proc_t p, user_addr_t scratch)
         return;
     }
     int32_t result = 0;
-    const char *marker = "/private/var/db/.baldur_netif_reset_v1";
+    const char *marker = "/private/var/db/.baldur_netif_reset_v2";
     if (copyout(marker, scratch, strlen(marker) + 1) == 0) {
         struct open_args chk = { .path = scratch, .flags = O_RDONLY, .mode = 0 };
         if (open(p, &chk, &result) == 0 && result >= 0) {
@@ -470,14 +474,23 @@ reset_stale_network_interfaces_once(proc_t p, user_addr_t scratch)
             return;
         }
     }
-    const char *plist = "/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist";
-    int uerr = ENOENT;
-    if (copyout(plist, scratch, strlen(plist) + 1) == 0) {
-        struct unlink_args ua = { .path = scratch };
-        uerr = unlink(p, &ua, &result);
+    static const char *const plists[] = {
+        "/Library/Preferences/SystemConfiguration/preferences.plist",
+        "/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist",
+    };
+    int all_ok = 1;
+    for (unsigned i = 0; i < sizeof(plists) / sizeof(plists[0]); ++i) {
+        int uerr = ENOENT;
+        if (copyout(plists[i], scratch, strlen(plists[i]) + 1) == 0) {
+            struct unlink_args ua = { .path = scratch };
+            uerr = unlink(p, &ua, &result);
+        }
+        printf("BALDUR boot-policy: reset %s for unified Wi-Fi en0 -> %d\n", plists[i], uerr);
+        if (uerr != 0 && uerr != ENOENT) {
+            all_ok = 0;
+        }
     }
-    printf("BALDUR boot-policy: reset NetworkInterfaces.plist for unified Wi-Fi en0 -> %d\n", uerr);
-    if ((uerr == 0 || uerr == ENOENT) && copyout(marker, scratch, strlen(marker) + 1) == 0) {
+    if (all_ok && copyout(marker, scratch, strlen(marker) + 1) == 0) {
         struct open_args mk = {
             .path = scratch,
             .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,

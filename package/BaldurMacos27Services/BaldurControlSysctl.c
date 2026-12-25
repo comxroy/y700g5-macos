@@ -96,6 +96,19 @@ baldur_sysctl_rotate SYSCTL_HANDLER_ARGS
     if (val != 0 && val != 90 && val != 180 && val != 270) {
         return EINVAL;
     }
+    /* IOMFB/WindowServer still publishes a single fixed mode (3040x1904 landscape from
+     * baldur-rotate=90). The GOP scanout copy can only rotate 90<->270 in place; asking
+     * for 0/180 would need a 1904x3040 surface that WindowServer never submits, so the
+     * frame is refused and the screen freezes. Reject cross-class angles until the
+     * display publishes both timing modes. */
+    if (baldur_gop_get_rotate != NULL) {
+        int cur = (int)baldur_gop_get_rotate();
+        int cur_landscape = (cur == 90 || cur == 270);
+        int new_landscape = (val == 90 || val == 270);
+        if (cur_landscape != new_landscape) {
+            return ENOTSUP;
+        }
+    }
     if (baldur_gop_set_rotate != NULL) {
         baldur_gop_set_rotate((unsigned)val);
     }

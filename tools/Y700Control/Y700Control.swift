@@ -116,9 +116,13 @@ final class Y700State: ObservableObject {
     }
 
     func setRotation(_ deg: Int) {
-        rotationDeg = deg
-        snap.rotation = deg
+        // The kernel rejects cross-orientation angles (0/180) until IOMFB publishes both
+        // timing modes; read the effective value back so the highlight never lies.
         BaldurBridge.writeInt("machdep.baldur_rotate", Int32(deg))
+        if let rot = BaldurBridge.readInt("machdep.baldur_rotate") {
+            rotationDeg = Int(rot)
+            snap.rotation = Int(rot)
+        }
         if keyboardMode != .hidden {
             onKeyboardModeChange?(keyboardMode)
         }
@@ -365,6 +369,10 @@ struct ControlPopoverView: View {
                                 .buttonStyle(.plain)
                         }
                     }
+                    Text("屏幕模式当前固定 3040×1904：90° ↔ 270° 可切换；0°/180° 竖屏需 IOMFB 双模式（适配中）")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -388,6 +396,8 @@ struct ControlPopoverView: View {
         }
         .padding(12)
         .frame(width: 344)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 1))
     }
 
     private func metricTile(_ title: String, _ value: String, _ sub: String, _ icon: String) -> some View {
@@ -559,12 +569,18 @@ final class FloatingKeyboardPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+final class ControlCenterPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
 // MARK: - App Delegate
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private var popover: NSPopover!
+    private var controlPanel: ControlCenterPanel?
+    private var controlHost: NSHostingController<ControlPopoverView>?
     private var state: Y700State!
     private var kbdPanel: FloatingKeyboardPanel?
 
@@ -582,10 +598,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             btn.target = self
         }
 
-        popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: ControlPopoverView(state: state))
-
         state.onStatusBarUpdate = { [weak self] text in
             self?.statusItem.button?.title = text
         }
@@ -595,13 +607,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func togglePopover() {
-        guard let btn = statusItem.button else { return }
-        if popover.isShown {
-            popover.performClose(nil)
-        } else {
-            state.refresh()
-            popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+        if let panel = controlPanel, panel.isVisible {
+            panel.orderOut(nil)
+            return
         }
+        state.refresh()
+        showControlPanel()
+    }
+
+    /// The old NSPopover was anchored to the status item and slid above the top edge of
+    /// this 3040x1904 display, clipping the header. A plain panel placed inside
+    /// NSScreen.visibleFrame always stays fully on-screen.
+    private func showControlPanel() {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        if controlPanel == nil {
+            let host = NSHostingController(rootView: ControlPopoverView(state: state))
+            let panel = ControlCenterPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 368, height: 640),
+                styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            panel.isFloatingPanel = true
+            panel.level = .floating
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            panel.contentViewController = host
+            controlHost = host
+            controlPanel = panel
+        }
+        guard let panel = controlPanel, let host = controlHost else { return }
+        host.view.layoutSubtreeIfNeeded()
+        let fitting = host.view.fittingSize
+        let width = fitting.width > 200 ? fitting.width : 368
+        let height = fitting.height > 200 ? fitting.height : 640
+        let vf = screen.visibleFrame
+        let w = min(width, vf.width - 16)
+        let h = min(height, vf.height - 16)
+        let x = min(max(vf.minX + 8, vf.maxX - w - 12), vf.maxX - w - 8)
+        let y = max(vf.minY + 8, vf.maxY - h - 8)
+        panel.setFrame(NSRect(x: x, y: y, width: w, height: h), display: true)
+        panel.makeKeyAndOrderFront(nil)
     }
 
     private func updateKeyboardPanel(_ mode: Y700State.KeyboardMode) {
