@@ -1,0 +1,202 @@
+name: MiaM1ku Baldur Kernel (AWDL STA-First)
+
+on:
+  push:
+    branches:
+      - miam1ku/awdl-sta-first
+    paths:
+      - '.github/workflows/miam1ku-awdl-kernel.yml'
+      - 'patches/miam1ku/**'
+  workflow_dispatch:
+    inputs:
+      miam1ku_ref:
+        description: MiaM1ku/Y700-5th-Gen-macOS commit SHA or tag
+        type: string
+        default: f66d41c24c0fbb6e720fdc21c83df22bf206f4a9
+      apply_patch:
+        description: Apply patches/miam1ku/0001-awdl-sta-first-coex.patch
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: miam1ku-awdl-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
+  MIAM1KU_REF: ${{ inputs.miam1ku_ref || 'f66d41c24c0fbb6e720fdc21c83df22bf206f4a9' }}
+
+jobs:
+  build-collection:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out y700g5-macos patches
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare disk space, swap, and build workspace
+        run: |
+          set -euo pipefail
+          echo "=== Disk before cleanup ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          echo "=== Disk after cleanup ==="
+          df -h
+
+          # Prefer /mnt if it has >= 45 GiB free, else $RUNNER_TEMP
+          MNT_AVAIL_KB=$(df -Pk /mnt 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+          ROOT_AVAIL_KB=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          if [ "$MNT_AVAIL_KB" -ge 47185920 ] && [ "$MNT_AVAIL_KB" -ge "$ROOT_AVAIL_KB" ]; then
+            BASE="/mnt/baldur-ci"
+            sudo mkdir -p "$BASE"
+            sudo chown "$(id -u):$(id -g)" "$BASE"
+          else
+            BASE="$RUNNER_TEMP/baldur-ci"
+            mkdir -p "$BASE"
+          fi
+
+          # Ensure at least 8 GiB swap so docker --memory 14g --memory-swap 20g never hits host swap exhaustion
+          SWAP_MB=$(free -m | awk '/^Swap:/ {print $2}')
+          echo "Current swap: ${SWAP_MB} MiB"
+          if [ "$SWAP_MB" -lt 8192 ]; then
+            SWAPFILE="$BASE/extra.swap"
+            sudo fallocate -l 6G "$SWAPFILE"
+            sudo chmod 600 "$SWAPFILE"
+            sudo mkswap "$SWAPFILE"
+            sudo swapon "$SWAPFILE"
+            free -h
+          fi
+
+          mkdir -p "$BASE/src" "$BASE/inputs" "$BASE/out"
+          {
+            echo "CI_BASE=$BASE"
+            echo "CI_SRC=$BASE/src"
+            echo "CI_INPUTS=$BASE/inputs"
+            echo "CI_OUT=$BASE/out"
+            echo "BALDUR_BUILD_JOBS=$(nproc)"
+          } >> "$GITHUB_ENV"
+          echo "Workspace BASE=$BASE, JOBS=$(nproc)"
+
+      - name: Check out MiaM1ku/Y700-5th-Gen-macOS and apply AWDL STA-first patch
+        run: |
+          set -euo pipefail
+          git init -q "$CI_SRC"
+          git -C "$CI_SRC" remote add origin "$MIAM1KU_REPO"
+          git -C "$CI_SRC" fetch --depth 1 origin "$MIAM1KU_REF"
+          git -C "$CI_SRC" checkout -q --detach FETCH_HEAD
+          echo "Checked out MiaM1ku $(git -C "$CI_SRC" rev-parse HEAD)"
+
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.apply_patch }}" = "true" ]; then
+            PATCH="$GITHUB_WORKSPACE/patches/miam1ku/0001-awdl-sta-first-coex.patch"
+            git -C "$CI_SRC" apply --check "$PATCH"
+            git -C "$CI_SRC" apply "$PATCH"
+            echo "Applied $PATCH:"
+            git -C "$CI_SRC" diff --stat
+          fi
+
+      - name: Run Sm8750Wifi AWDL host unit tests (ASan + UBSan + -Werror)
+        run: |
+          set -euo pipefail
+          WIFI="$CI_SRC/xnu-kit/drivers/soc/wifi/Sm8750Wifi"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -I"$WIFI" "$WIFI/tests/awdl_bridge_host.cpp" -o /tmp/awdl_bridge_host
+          /tmp/awdl_bridge_host
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -I"$WIFI" "$WIFI/tests/awdl_radio_host.cpp" -o /tmp/awdl_radio_host
+          /tmp/awdl_radio_host
+          rm -f /tmp/awdl_bridge_host /tmp/awdl_radio_host
+
+      - name: Restore MiaM1ku product cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CI_INPUTS }}/products
+          key: miam1ku-products-v1-${{ hashFiles('patches/miam1ku/**') }}
+          restore-keys: |
+            miam1ku-products-v1-
+
+      - name: Stage public Apple SDKs and KDK (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "$CI_INPUTS"
+
+          # 1. MacOSX26.1.sdk
+          echo "=== Fetching MacOSX26.1.sdk ==="
+          MAC_TAR="$CI_BASE/MacOSX26.1.sdk.tar.xz"
+          curl -fSL --retry 5 --retry-delay 5 \
+            -o "$MAC_TAR" \
+            "https://github.com/joseluisq/macosx-sdks/releases/download/26.1/MacOSX26.1.sdk.tar.xz"
+          echo "beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa210c784c  $MAC_TAR" | sha256sum -c -
+          tar -xJf "$MAC_TAR" -C "$CI_INPUTS"
+          rm -f "$MAC_TAR"
+          echo "5129596158c8ed65953feb9f40eac98e74c8e4fcf5acb5629a0642f3f65663ff  $CI_INPUTS/MacOSX26.1.sdk/SDKSettings.json" | sha256sum -c -
+
+          # 2. iPhoneOS26.5.sdk (sparse checkout from xybp888/iOS-SDKs)
+          echo "=== Fetching iPhoneOS26.5.sdk ==="
+          IOS_TMP="$CI_BASE/ios-sdks"
+          git init -q "$IOS_TMP"
+          git -C "$IOS_TMP" remote add origin "https://github.com/xybp888/iOS-SDKs.git"
+          git -C "$IOS_TMP" sparse-checkout init --cone
+          git -C "$IOS_TMP" sparse-checkout set iPhoneOS26.5.sdk
+          git -C "$IOS_TMP" fetch -q --depth 1 --filter=blob:none origin ad607cb07fe4ad1c9b91cf970bd228c2a9253207
+          git -C "$IOS_TMP" checkout -q --detach FETCH_HEAD
+          mv "$IOS_TMP/iPhoneOS26.5.sdk" "$CI_INPUTS/iPhoneOS26.5.sdk"
+          rm -rf "$IOS_TMP"
+          echo "6d01ffc01efe09ccb1bbaf5e90a96a34b07bfe049ee77e7352303984193f83f0  $CI_INPUTS/iPhoneOS26.5.sdk/SDKSettings.json" | sha256sum -c -
+
+          # 3. Kernel_Debug_Kit_26.5.2_build_25F84.dmg
+          echo "=== Fetching Kernel_Debug_Kit_26.5.2_build_25F84.dmg ==="
+          KDK_DMG="$CI_INPUTS/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+          curl -fSL --retry 5 --retry-delay 5 \
+            -o "$KDK_DMG" \
+            "https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+          echo "faef4393becf65c88a2791770904909babf1826d23d2ea478bf878a6417851ab  $KDK_DMG" | sha256sum -c -
+
+          ls -lh "$CI_INPUTS"
+
+      - name: Build MiaM1ku kernelcollection-persistent.bin
+        run: |
+          set -euo pipefail
+          python3 "$CI_SRC/xnu-kit/tools/build" collection \
+            --persistent-data \
+            --inputs "$CI_INPUTS" \
+            --output "$CI_OUT"
+
+      - name: Verify and package kernelcollection-persistent.bin
+        run: |
+          set -euo pipefail
+          KC="$CI_OUT/kernelcollection-persistent.bin"
+          test -f "$KC"
+          MAGIC=$(head -c 16 "$KC" | xxd -p -c 16)
+          echo "KC size: $(stat -c%s "$KC") bytes, magic: $MAGIC"
+          if [ "${MAGIC:0:8}" != "cffaedfe" ]; then
+            echo "ERROR: unexpected Mach-O magic $MAGIC"
+            exit 1
+          fi
+
+          PKG="$CI_BASE/artifact"
+          mkdir -p "$PKG"
+          zstd -9 -T0 "$KC" -o "$PKG/kernelcollection-persistent.bin.zst"
+          cp "$CI_OUT/collection-persistent.log" "$PKG/"
+          cp "$CI_OUT/kernelcollection-persistent.natives.json" "$PKG/"
+          (
+            cd "$CI_OUT"
+            sha256sum kernelcollection-persistent.bin > "$PKG/SHA256SUMS.txt"
+          )
+          (
+            cd "$PKG"
+            sha256sum kernelcollection-persistent.bin.zst >> SHA256SUMS.txt
+          )
+          cat "$PKG/SHA256SUMS.txt"
+          ls -lh "$PKG"
+
+      - name: Upload kernelcollection artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: miam1ku-awdl-kernelcollection
+          path: ${{ env.CI_BASE }}/artifact
+          retention-days: 14
