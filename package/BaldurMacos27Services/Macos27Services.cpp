@@ -377,17 +377,27 @@ extern "C" void native_baldur_services_start(void)
     }
 
     if (IOService *aks = native_keyevents_allocate()) {
-        /* XNU's native_sandbox_grant() honours this comma-separated list on the
-         * service that owns the user client; macOS's sandbox profiles know the
-         * real AppleSEPKeyStore class, not our stand-in AppleKeyStoreUserClient,
-         * so contextstored/linkd/mlhostd/... used to be denied with
-         * "IOUC AppleKeyStoreUserClient failed MACF". */
-        aks->setProperty("NativeSandboxGrantProcess",
-            "applekeystored,secd,ctkd,akd,identityservicesd,mlhostd,contextstored,linkd,"
-            "securityd,keybagd,opendirectoryd,loginwindow,authd,coreauthd,storagekitd,"
-            "syspolicyd,bluetoothd,sharingd,securityd_system,trustd,amfid");
-        const char *step = !aks->init() ? "init" : !aks->attach(resources) ? "attach" :
-                           !aks->start(resources) ? "start" : nullptr;
+        const char *step = nullptr;
+        if (!aks->init()) {
+            step = "init";
+        } else {
+            /* XNU's native_sandbox_grant() honours this comma-separated list on the
+             * service that owns the user client; macOS's sandbox profiles know the
+             * real AppleSEPKeyStore class, not our stand-in AppleKeyStoreUserClient,
+             * so contextstored/linkd/mlhostd/... used to be denied with
+             * "IOUC AppleKeyStoreUserClient failed MACF".
+             * IORegistryEntry::setProperty() takes reserved->lock, so it is only
+             * safe after init() has allocated the registry-entry state. */
+            (void)aks->setProperty("NativeSandboxGrantProcess",
+                "applekeystored,secd,ctkd,akd,identityservicesd,mlhostd,contextstored,linkd,"
+                "securityd,keybagd,opendirectoryd,loginwindow,authd,coreauthd,storagekitd,"
+                "syspolicyd,bluetoothd,sharingd,securityd_system,trustd,amfid");
+            if (!aks->attach(resources)) {
+                step = "attach";
+            } else if (!aks->start(resources)) {
+                step = "start";
+            }
+        }
         printf("BALDUR Services: AppleKeyStore %s\n", step ? step : "started");
     }
 
