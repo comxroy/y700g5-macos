@@ -92,10 +92,11 @@ jobs:
           echo "Checked out MiaM1ku $(git -C "$CI_SRC" rev-parse HEAD)"
 
           if [ "${{ github.event_name != 'workflow_dispatch' || inputs.apply_patch }}" = "true" ]; then
-            PATCH="$GITHUB_WORKSPACE/patches/miam1ku/0001-awdl-sta-first-coex.patch"
-            git -C "$CI_SRC" apply --check "$PATCH"
-            git -C "$CI_SRC" apply "$PATCH"
-            echo "Applied $PATCH:"
+            for PATCH in "$GITHUB_WORKSPACE"/patches/miam1ku/*.patch; do
+              echo "Applying $PATCH..."
+              git -C "$CI_SRC" apply --check "$PATCH"
+              git -C "$CI_SRC" apply "$PATCH"
+            done
             git -C "$CI_SRC" diff --stat
           fi
 
@@ -108,7 +109,7 @@ jobs:
           fi
           echo "97ae5a34df87637eb7b68e92dbfedf1930253a1843c0140389d9fb0ae09d1ac7  $ACF" | sha256sum -c -
 
-      - name: Run Sm8750Wifi AWDL host unit tests (ASan + UBSan + -Werror)
+      - name: Run Sm8750Wifi AWDL + BaldurHaptics host unit tests (ASan + UBSan + -Werror)
         run: |
           set -euo pipefail
           WIFI="$CI_SRC/xnu-kit/drivers/soc/wifi/Sm8750Wifi"
@@ -124,6 +125,17 @@ jobs:
             -I"$GEN" -I"$WIFI" -I"$WIFI_INC" "$WIFI/tests/awdl_radio_host.cpp" -o /tmp/awdl_radio_host
           /tmp/awdl_radio_host
           rm -rf "$GEN" /tmp/awdl_bridge_host /tmp/awdl_radio_host
+
+          INP="$CI_SRC/xnu-kit/drivers/board/baldur/input/BaldurButtons"
+          HOUT=$(mktemp -d /tmp/baldur-haptics.XXXXXX)
+          for h in IOKit/IOLib.h IOKit/IOMessage.h IOKit/IOPlatformExpert.h IOKit/IOService.h IOKit/pwr_mgt/RootDomain.h kern/clock.h kern/thread.h \
+                   libkern/c++/OSDictionary.h libkern/c++/OSNumber.h mach/kmod.h pexpert/pexpert.h; do
+              mkdir -p "$HOUT/kernel/$(dirname "$h")"; echo '#include "mock_kernel.h"' > "$HOUT/kernel/$h"
+          done
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -Wno-unused-parameter -Wno-attributes \
+            -I"$HOUT/kernel" -I"$INP/tests_haptics" -I"$INP" -o "$HOUT/haptics" "$INP/tests_haptics/haptics_host.cpp"
+          ASAN_OPTIONS=detect_leaks=0 "$HOUT/haptics"
+          rm -rf "$HOUT"
 
       - name: Restore MiaM1ku product cache
         uses: actions/cache@v4
