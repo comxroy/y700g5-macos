@@ -187,6 +187,11 @@ jobs:
       - name: Build MiaM1ku kernelcollection-persistent.bin
         run: |
           set -euo pipefail
+          # When XNU is restored from product cache, tools/build skips container_image(); ensure it exists first.
+          TAG=$(python3 -c "import tomllib; print(tomllib.loads(open('$CI_SRC/xnu-kit/pins/kernel-build.lock.toml').read())['container']['image'])")
+          if ! docker image inspect "$TAG" >/dev/null 2>&1; then
+            docker build --platform linux/amd64 -t "$TAG" - < "$CI_SRC/xnu-kit/tools/build-support/Dockerfile"
+          fi
           python3 "$CI_SRC/xnu-kit/tools/build" collection \
             --persistent-data \
             --inputs "$CI_INPUTS" \
