@@ -247,14 +247,14 @@ jobs:
           cp "$CI_OUT/collection-persistent.log" "$PKG/"
           cp "$CI_OUT/kernelcollection-persistent.natives.json" "$PKG/"
           cp "$CI_OUT/baldur-osk" "$PKG/"
-          python3 -c "
-import sys, pathlib
-sys.path.insert(0, '$CI_SRC/xnu-kit/tools/build-support')
-import trustcache
-h = trustcache.cdhash(pathlib.Path('$PKG/baldur-osk'))
-pathlib.Path('$PKG/baldur-osk.cdhash').write_text(h.hex() + '\n')
-print('baldur-osk cdhash:', h.hex())
-"
+          python3 - "$CI_SRC/xnu-kit/tools/build-support" "$PKG/baldur-osk" "$PKG/baldur-osk.cdhash" <<'PY'
+          import sys, pathlib
+          sys.path.insert(0, sys.argv[1])
+          import trustcache
+          h = trustcache.cdhash(pathlib.Path(sys.argv[2]))
+          pathlib.Path(sys.argv[3]).write_text(h.hex() + "\n")
+          print("baldur-osk cdhash:", h.hex())
+          PY
           (
             cd "$CI_OUT"
             sha256sum kernelcollection-persistent.bin > "$PKG/SHA256SUMS.txt"
