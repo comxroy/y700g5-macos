@@ -1,5 +1,5 @@
 diff --git a/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h b/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
-index 40203f8..be5d527 100644
+index 40203f8..6f41098 100644
 --- a/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
 +++ b/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
 @@ -105,7 +105,8 @@ enum {
@@ -94,7 +94,7 @@ index 40203f8..be5d527 100644
          }
          if (cci & (1u << 31)) {
              /* A command-complete indication left to drain. Connector change
-@@ -405,7 +429,21 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+@@ -405,7 +429,23 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
       * completion advances us. Keep the original deadline across CCI=0 polls;
       * a transport timeout still quarantines late, unsequenced responses. */
      if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
@@ -112,12 +112,14 @@ index 40203f8..be5d527 100644
 +    if (c->stage == Sm8750ContractForeignAck) {
 +        if (!(cci & (1u << 29))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
 +        c->foreign_connector = 0; c->foreign_complete = 0;
-+        c->stage = Sm8750ContractIdle; c->wire = 0; c->wanted = 1;   /* back to the normal refresh */
++        /* The interrupted stage may have been Capability (its payload was not parsed): re-probe so the
++         * capabilities, PDO list and snapshot are rebuilt in the normal order. */
++        c->stage = Sm8750ContractProbe; c->wire = 0; c->wanted = 0;
 +        return notify_resolved ? 2 : 1;
      }
      if (c->stage == Sm8750ContractAck) {
          if (!(cci & (1u << 29))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
-@@ -488,7 +526,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+@@ -488,7 +528,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
              sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1;
          }
          next = !offset && n == 4 ? Sm8750ContractPdos4 : Sm8750ContractVerify;
@@ -127,7 +129,7 @@ index 40203f8..be5d527 100644
      return notify_resolved ? 2 : 1;
  }
 diff --git a/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp b/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-index 7f482ec..721584d 100644
+index 7f482ec..703dbdc 100644
 --- a/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 +++ b/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 @@ -187,6 +187,16 @@ static void invalidation() {
@@ -159,14 +161,14 @@ index 7f482ec..721584d 100644
 +    assert(connector.c.last_error==0 && !connector.c.valid && connector.c.stage==Sm8750ContractForeignStatus &&
 +           connector.c.foreign_connector==2 && !connector.acks);
 +    for (unsigned i=0; i<100 && !connector.c.valid; ++i) assert(connector.step()>=0);
-+    assert(connector.c.valid && connector.c.last_error==0 && connector.c.connectorAcks>=1);
++    assert(connector.c.valid && connector.c.last_error==0 && connector.connectorAcks>=1);
      Ppm connectorChange; connectorChange.step(); connectorChange.step(); connectorChange.cciConnector=2;
 -    assert(connectorChange.step()==-1);
 -    assert(connectorChange.c.last_error==SM8750_CONTRACT_CCI && !connectorChange.c.valid && !connectorChange.acks);
 +    assert(connectorChange.step()==1);   // the capability wait sees the foreign change: drained, the snapshot follows
 +    assert(connectorChange.c.last_error==0 && !connectorChange.c.valid && connectorChange.c.stage==Sm8750ContractForeignStatus);
 +    for (unsigned i=0; i<100 && !connectorChange.c.valid; ++i) assert(connectorChange.step()>=0);
-+    assert(connectorChange.c.valid && connectorChange.c.last_error==0 && connectorChange.c.connectorAcks>=1);
++    assert(connectorChange.c.valid && connectorChange.c.last_error==0 && connectorChange.connectorAcks>=1);
      Ppm notifyCommand; notifyCommand.step(); notifyCommand.step();
      auto initialGeneration=notifyCommand.c.generation;
      assert(sm8750_contract_receive(&notifyCommand.c,notifyCommand.now,notify,24)==1);
