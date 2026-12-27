@@ -12,9 +12,9 @@ on:
       miam1ku_ref:
         description: MiaM1ku/Y700-5th-Gen-macOS commit SHA or tag
         type: string
-        default: f66d41c24c0fbb6e720fdc21c83df22bf206f4a9
+        default: 73aedc2b050942b67836b0e61f954333b5cd4b04
       apply_patch:
-        description: Apply patches/miam1ku/0001-awdl-sta-first-coex.patch
+        description: Apply patches/miam1ku/*.patch
         type: boolean
         default: true
 
@@ -27,7 +27,7 @@ concurrency:
 
 env:
   MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
-  MIAM1KU_REF: ${{ inputs.miam1ku_ref || 'f66d41c24c0fbb6e720fdc21c83df22bf206f4a9' }}
+  MIAM1KU_REF: ${{ inputs.miam1ku_ref || '73aedc2b050942b67836b0e61f954333b5cd4b04' }}
 
 jobs:
   build-collection:
@@ -109,7 +109,7 @@ jobs:
           fi
           echo "97ae5a34df87637eb7b68e92dbfedf1930253a1843c0140389d9fb0ae09d1ac7  $ACF" | sha256sum -c -
 
-      - name: Run Sm8750Wifi AWDL + BaldurHaptics host unit tests (ASan + UBSan + -Werror)
+      - name: Run host unit tests (AWDL + Haptics + Touch + Power, ASan + UBSan + -Werror)
         run: |
           set -euo pipefail
           WIFI="$CI_SRC/xnu-kit/drivers/soc/wifi/Sm8750Wifi"
@@ -126,6 +126,25 @@ jobs:
           /tmp/awdl_radio_host
           rm -rf "$GEN" /tmp/awdl_bridge_host /tmp/awdl_radio_host
 
+          TOUCH="$CI_SRC/xnu-kit/drivers/board/baldur/touch"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -I"$TOUCH" "$TOUCH/tests/wake.cpp" -o /tmp/touch_wake_host
+          /tmp/touch_wake_host
+          rm -f /tmp/touch_wake_host
+
+          PWR="$CI_SRC/xnu-kit/drivers/soc/power"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -I"$PWR" -I"$PWR/protocol" -I"$PWR/Sm8750Power" -I"$CI_SRC/xnu-kit/drivers/common/include" \
+            "$PWR/tests/telemetry.cpp" -o /tmp/power_tel_host
+          /tmp/power_tel_host
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -I"$PWR/protocol" -c "$PWR/protocol/BatteryBattmgr.c" -o /tmp/bm.o
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -I"$PWR" -I"$PWR/protocol" -I"$PWR/Sm8750Power" -I"$CI_SRC/xnu-kit/drivers/common/include" \
+            "$PWR/tests/baldur_standard_charge.cpp" /tmp/bm.o -o /tmp/power_chg_host
+          /tmp/power_chg_host
+          rm -f /tmp/power_tel_host /tmp/power_chg_host /tmp/bm.o
+
           INP="$CI_SRC/xnu-kit/drivers/board/baldur/input/BaldurButtons"
           HOUT=$(mktemp -d /tmp/baldur-haptics.XXXXXX)
           for h in IOKit/IOLib.h IOKit/IOMessage.h IOKit/IOPlatformExpert.h IOKit/IOService.h IOKit/pwr_mgt/RootDomain.h kern/clock.h kern/thread.h \
@@ -141,9 +160,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.CI_INPUTS }}/products
-          key: miam1ku-products-v1-${{ hashFiles('patches/miam1ku/**') }}
+          key: miam1ku-products-v2-73aedc2-${{ hashFiles('patches/miam1ku/**') }}
           restore-keys: |
-            miam1ku-products-v1-
+            miam1ku-products-v2-73aedc2-
 
       - name: Stage public Apple SDKs and KDK (SHA-256 verified)
         run: |
@@ -184,7 +203,7 @@ jobs:
 
           ls -lh "$CI_INPUTS"
 
-      - name: Build MiaM1ku kernelcollection-persistent.bin
+      - name: Build MiaM1ku kernelcollection-persistent.bin and baldur-osk
         run: |
           set -euo pipefail
           # When XNU is restored from product cache, tools/build skips container_image(); ensure it exists first.
@@ -197,7 +216,20 @@ jobs:
             --inputs "$CI_INPUTS" \
             --output "$CI_OUT"
 
-      - name: Verify and package kernelcollection-persistent.bin
+          # Cross-compile upgraded baldur-osk (v0.2.11 Liquid Glass bypass charging UI + fast screen wake)
+          docker run --rm -v "$CI_BASE:/work" "$TAG" bash -lc '
+            set -euo pipefail
+            clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
+              -O2 -Wall -Wextra -fobjc-arc \
+              -framework Cocoa -framework CoreGraphics -framework CoreServices \
+              -framework ApplicationServices -framework IOKit -framework QuartzCore \
+              -Wl,-adhoc_codesign \
+              -o /work/out/baldur-osk \
+              /work/src/tools/baldur-osk/baldur-osk.m
+          '
+          ls -lh "$CI_OUT/baldur-osk"
+
+      - name: Verify and package kernelcollection-persistent.bin and baldur-osk
         run: |
           set -euo pipefail
           KC="$CI_OUT/kernelcollection-persistent.bin"
@@ -214,13 +246,22 @@ jobs:
           zstd -9 -T0 "$KC" -o "$PKG/kernelcollection-persistent.bin.zst"
           cp "$CI_OUT/collection-persistent.log" "$PKG/"
           cp "$CI_OUT/kernelcollection-persistent.natives.json" "$PKG/"
+          cp "$CI_OUT/baldur-osk" "$PKG/"
+          python3 -c "
+import sys, pathlib
+sys.path.insert(0, '$CI_SRC/xnu-kit/tools/build-support')
+import trustcache
+h = trustcache.cdhash(pathlib.Path('$PKG/baldur-osk'))
+pathlib.Path('$PKG/baldur-osk.cdhash').write_text(h.hex() + '\n')
+print('baldur-osk cdhash:', h.hex())
+"
           (
             cd "$CI_OUT"
             sha256sum kernelcollection-persistent.bin > "$PKG/SHA256SUMS.txt"
           )
           (
             cd "$PKG"
-            sha256sum kernelcollection-persistent.bin.zst >> SHA256SUMS.txt
+            sha256sum kernelcollection-persistent.bin.zst baldur-osk >> SHA256SUMS.txt
           )
           cat "$PKG/SHA256SUMS.txt"
           ls -lh "$PKG"

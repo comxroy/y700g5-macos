@@ -1,0 +1,88 @@
+diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
+index c0f785b..82181bb 100644
+--- a/tools/baldur-osk/baldur-osk.m
++++ b/tools/baldur-osk/baldur-osk.m
+@@ -1413,6 +1413,7 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
+     uint32_t _lastPowerShort;
+     BOOL _pwrInitDone;
+     BOOL _screenOff;                    // baldur-screen-off as last followed
++    uint64_t _displayToolGen;           // monotonic generation to cancel stale displaysleepnow
+     NSTimeInterval _sleepCheckAt;       // when to put the tablet to sleep with the screen off; 0 never
+     NSString *_lastSleepBlocker;
+     id<NSObject> _screenOffActivity;
+@@ -1753,10 +1754,17 @@ static BOOL baldurApplyBypassChargeLimit(int pct) {
+     [cmd writeToFile:@"/tmp/baldur-power-req" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+ }
+ 
++- (void)declareDisplayWakeNow {
++    IOPMAssertionID aid = 0;
++    (void)IOPMAssertionDeclareUserActivity(CFSTR("baldur-osk wake"), kIOPMUserActiveLocal, &aid);
++}
++
+ - (void)wakeDisplayIfAsleep {
+     if (_displayAsleep || CGDisplayIsAsleep(baldurBuiltinDisplay())) {
+-        oskLog("baldur-osk: short power press while display asleep -> caffeinate -u -t 1");
+-        [self runDisplayTool:@"/usr/bin/caffeinate" arguments:@[ @"-u", @"-t", @"1" ]];
++        const uint64_t gen = __atomic_add_fetch(&_displayToolGen, 1ULL, __ATOMIC_ACQ_REL);
++        [self declareDisplayWakeNow];
++        oskLog("baldur-osk: short power press while display asleep -> immediate IOKit wake + caffeinate");
++        [self runDisplayTool:@"/usr/bin/caffeinate" arguments:@[ @"-u", @"-t", @"1" ] forGen:gen];
+     }
+ }
+ 
+@@ -2349,12 +2357,15 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
+     if (_screenOff && _sleepCheckAt && [NSDate timeIntervalSinceReferenceDate] >= _sleepCheckAt) [self sleepIfIdle];
+ }
+ 
+-- (void)runDisplayTool:(NSString *)path arguments:(NSArray<NSString *> *)arguments {
+-    // One queue, in order: the last press wins.
++- (void)runDisplayTool:(NSString *)path arguments:(NSArray<NSString *> *)arguments forGen:(uint64_t)gen {
++    // One queue, in order: stale sleep requests are dropped if a newer wake arrived.
+     static dispatch_queue_t queue;
+     static dispatch_once_t onceToken;
+     dispatch_once(&onceToken, ^{ queue = dispatch_queue_create("org.baldur.osk.display", DISPATCH_QUEUE_SERIAL); });
++    __weak typeof(self) weakSelf = self;
+     dispatch_async(queue, ^{
++        BaldurOskApp *s = weakSelf;
++        if (!s || __atomic_load_n(&s->_displayToolGen, __ATOMIC_ACQUIRE) != gen) return;
+         NSTask *t = [[NSTask alloc] init];
+         t.executableURL = [NSURL fileURLWithPath:path];
+         t.arguments = arguments;
+@@ -2363,6 +2374,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
+ }
+ 
+ - (void)screenTurnedOff {
++    const uint64_t gen = __atomic_add_fetch(&_displayToolGen, 1ULL, __ATOMIC_ACQ_REL);
+     oskLog("baldur-osk: screen off by the power key");
+     if (!_screenOffActivity) {   // the timers of this background process must not be throttled while nothing is on screen
+         _screenOffActivity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+@@ -2373,21 +2385,25 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
+     if (lock) [self ccTriggerLockNow];
+     // The lock window's 0.16 s fade ends before the display sleeps, so the desktop does not show at the next press.
+     __weak typeof(self) weakSelf = self;
+-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((lock ? 250 : 0) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((lock ? 180 : 0) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+         BaldurOskApp *s = weakSelf;
+-        if (s && s->_screenOff) [s runDisplayTool:@"/usr/bin/pmset" arguments:@[ @"displaysleepnow" ]];
++        if (s && s->_screenOff && __atomic_load_n(&s->_displayToolGen, __ATOMIC_ACQUIRE) == gen) {
++            [s runDisplayTool:@"/usr/bin/pmset" arguments:@[ @"displaysleepnow" ] forGen:gen];
++        }
+     });
+ }
+ 
+ - (void)screenTurnedOn {
++    const uint64_t gen = __atomic_add_fetch(&_displayToolGen, 1ULL, __ATOMIC_ACQ_REL);
+     oskLog("baldur-osk: screen on");
+     _sleepCheckAt = 0;
+     if (_screenOffActivity) {
+         [[NSProcessInfo processInfo] endActivity:_screenOffActivity];
+         _screenOffActivity = nil;
+     }
+-    // Always, not only when the display reads asleep: it may still be on its way there.
+-    [self runDisplayTool:@"/usr/bin/caffeinate" arguments:@[ @"-u", @"-t", @"1" ]];
++    // Immediate zero-fork wake via IOKit PowerManagement, plus caffeinate as backstop if display is mid-transition.
++    [self declareDisplayWakeNow];
++    [self runDisplayTool:@"/usr/bin/caffeinate" arguments:@[ @"-u", @"-t", @"1" ] forGen:gen];
+ }
+ 
+ // The name of a process that asked the system to stay awake, nil when there is none. powerd's own assertion for a lit display does

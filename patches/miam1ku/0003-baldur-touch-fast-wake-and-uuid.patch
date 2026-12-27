@@ -1,0 +1,785 @@
+diff --git a/xnu-kit/drivers/board/baldur/touch/BaldurGpiSpi.cpp b/xnu-kit/drivers/board/baldur/touch/BaldurGpiSpi.cpp
+new file mode 100644
+index 0000000..da809c2
+--- /dev/null
++++ b/xnu-kit/drivers/board/baldur/touch/BaldurGpiSpi.cpp
+@@ -0,0 +1,311 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Hardware GENI GPI DMA SPI for TB-323FU (baldur, SM8850P) QUPv3 wrapper 4 SE0.
++// Derived from juniorWee/y700-gen5-macos package/BaldurTouch/BaldurGpiSpi.cpp,
++// using inline ARM64 dc civac cache maintenance for zero external KPI dependencies.
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IODeviceMemory.h>
++#include <IOKit/IOLib.h>
++#include <kern/thread.h>
++#include "BaldurGpiSpi.h"
++
++namespace {
++
++constexpr uint64_t kSmmuBase = 0x15000000ULL;                       // apps SMMU
++constexpr uint64_t kGpiBase = 0x01a00000ULL + 0x10000ULL + 0x4000ULL * 1ULL; // gpi_dma4, EE0, GPII 1
++constexpr uint16_t kStreams[2] = {0x536u, 0x523u};                  // DT: gpi_dma4, qupv3_4
++constexpr uint32_t kDmaSize = 0x6000u, kEvents = 0x0000u, kTxBuf = 0x2000u, kRxBuf = 0x4000u, kXferMax = 0x2000u;
++constexpr uint32_t kRing = 64u, kEventRing = 256u;
++constexpr uint32_t ringOff(unsigned k) { return 0x1000u + 0x400u * k; }
++constexpr uint32_t chan(unsigned k) { return 0x80u * k; }           // channel context: 0 TX, 1 RX
++constexpr uint32_t doorbell(unsigned k) { return 0x2000u + 8u * k; }
++constexpr uint32_t kEvent = 0x1000u, kEventDoorbell = 0x2100u, kGpii = 0x3000u;
++
++volatile uint32_t *gSe = nullptr, *gGpi = nullptr, *gSmmu = nullptr;
++volatile uint8_t *gDma = nullptr;
++uint64_t gDmaPa = 0;
++unsigned gWrite[2]{}, gEventRead = 0, gLevel = 0, gDivider = 0, gFailures = 0;
++bool gDead = false;
++
++volatile uint32_t *mapWindow(uint64_t pa, uint64_t size) {
++    IODeviceMemory *m = IODeviceMemory::withRange(pa, size);
++    IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    OSSafeReleaseNULL(m);
++    return map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
++}
++
++uint32_t rd(volatile uint32_t *w, uint32_t off) {
++    const uint32_t v = w[off / 4u];
++    __asm__ volatile("dmb oshld" ::: "memory");
++    return v;
++}
++
++void wr(volatile uint32_t *w, uint32_t off, uint32_t v) {
++    __asm__ volatile("dmb oshst" ::: "memory");
++    w[off / 4u] = v;
++    __asm__ volatile("dsb osh" ::: "memory");
++}
++
++void syncCache(uint32_t off, uint32_t len) {
++    uintptr_t addr = reinterpret_cast<uintptr_t>(gDma + off) & ~uintptr_t(63);
++    const uintptr_t end = reinterpret_cast<uintptr_t>(gDma + off) + len;
++    for (; addr < end; addr += 64u) {
++        __asm__ volatile("dc civac, %0" :: "r"(addr) : "memory");
++    }
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++
++uint32_t streamMatch(uint16_t id, uint32_t count) {
++    for (uint32_t i = 0; i < count; ++i) {
++        const uint32_t smr = rd(gSmmu, 0x800u + 4u * i);
++        if ((smr & 0x80000000u) && !((id ^ smr) & ~(smr >> 16) & 0x7fffu)) return i;
++    }
++    return count;
++}
++
++// Share a boot-firmware 1:1 bypass context (translation off, stage 2 bypassed).
++bool smmuStreams() {
++    const uint32_t idr1 = rd(gSmmu, 0x24u), count = rd(gSmmu, 0x20u) & 0xffu;
++    const uint64_t page = (idr1 & 0x80000000u) ? 0x10000ULL : 0x1000ULL;
++    const uint64_t banks = page << (((idr1 >> 28) & 7u) + 1u);
++    const uint32_t bankCount = idr1 & 0xffu;
++    volatile uint32_t *gr1 = mapWindow(kSmmuBase + page, 0x1000ULL);
++    volatile uint32_t *cb = mapWindow(kSmmuBase + banks, bankCount * page);
++    if (!gr1 || !cb || count > 128u) return false;
++    auto oneToOne = [&](uint32_t i) {
++        const uint32_t s2cr = rd(gSmmu, 0xc00u + 4u * i), bank = s2cr & 0xffu;
++        if (((s2cr >> 16) & 3u) != 0u || bank >= bankCount) return false;
++        return ((rd(gr1, 4u * bank) >> 16) & 3u) == 1u && !(rd(cb, uint32_t(bank * page)) & 1u);
++    };
++    uint32_t like = count;
++    static constexpr uint16_t kLike[] = {0xb6u, 0xa3u, 0x60u, 0x40u};
++    for (uint16_t id : kLike) {
++        const uint32_t i = streamMatch(id, count);
++        if (i < count && oneToOne(i)) { like = i; break; }
++    }
++    for (uint32_t i = 0; i < count && like == count; ++i) {
++        if ((rd(gSmmu, 0x800u + 4u * i) & 0x80000000u) && oneToOne(i)) like = i;
++    }
++    for (uint16_t id : kStreams) {
++        uint32_t i = streamMatch(id, count);
++        if (i < count) {
++            if (oneToOne(i)) continue;
++            IOLog("BaldurTouch: gpi-dma smmu stream %#x already translated by match %u\n", id, i);
++            return false;
++        }
++        for (i = 0; i < count && (rd(gSmmu, 0x800u + 4u * i) & 0x80000000u); ++i) {}
++        if (i == count || like == count) {
++            IOLog("BaldurTouch: gpi-dma smmu has no %s\n", i == count ? "free match" : "one-to-one context");
++            return false;
++        }
++        const uint32_t s2cr = rd(gSmmu, 0xc00u + 4u * like);
++        wr(gSmmu, 0xc00u + 4u * i, s2cr);
++        wr(gSmmu, 0x800u + 4u * i, 0x80000000u | id);
++        if (streamMatch(id, count) != i) return false;
++    }
++    return true;
++}
++
++uint32_t state(uint32_t context) { return (rd(gGpi, context) >> 20) & 0xfu; }
++
++bool command(uint32_t reg, uint32_t v, uint32_t context, uint32_t want) {
++    wr(gGpi, kGpii + reg, v);
++    for (unsigned us = 0; us < 50000u; ++us) {
++        const uint32_t s = state(context);
++        if (s == want) {
++            wr(gGpi, kGpii + 0xa0u, rd(gGpi, kGpii + 0x90u));
++            wr(gGpi, kGpii + 0xa4u, rd(gGpi, kGpii + 0x94u));
++            return true;
++        }
++        if (s == 0xfu) break;
++        IODelay(1);
++    }
++    IOLog("BaldurTouch: gpi-dma command %#x: state %#x want %u err %#x\n",
++          v, state(context), want, rd(gGpi, kGpii + 0x200u));
++    return false;
++}
++
++bool gpiStart() {
++    const uint32_t lo = uint32_t(gDmaPa), hi = uint32_t(gDmaPa >> 32);
++    for (unsigned k = 0; k < 2u; ++k) {
++        if (state(chan(k)) == 2u) (void)command(0x08u, (2u << 24) | k, chan(k), 3u);
++        if (state(chan(k))) {
++            (void)command(0x08u, (9u << 24) | k, chan(k), 1u);
++            wr(gGpi, kGpii + 0x08u, (10u << 24) | k);
++            IODelay(1000);
++        }
++    }
++    if (state(kEvent)) {
++        (void)command(0x10u, 9u << 24, kEvent, 1u);
++        wr(gGpi, kGpii + 0x10u, 10u << 24);
++        IODelay(1000);
++    }
++    bzero(const_cast<uint8_t *>(gDma), kDmaSize);
++    syncCache(0u, kDmaSize);
++    static constexpr struct { uint32_t reg, value; } kIrq[] = {
++        {0x88u, 0x4fu}, {0xb8u, 1u}, {0x98u, 3u}, {0x9cu, 1u}, {0x108u, 1u}, {0x120u, 0xfu},
++        {0x188u, 0u}, {0x18cu, 0u}, {0x400u, 0u}, {0x404u, 0u}, {0x180u, 1u}, {0x200u, 0u}
++    };
++    for (const auto &r : kIrq) wr(gGpi, kGpii + r.reg, r.value);
++    if (!command(0x10u, 0u, kEvent, 1u)) return false;
++    wr(gGpi, kEvent + 0x00u, 0x10010002u);
++    wr(gGpi, kEvent + 0x04u, kEventRing * 16u);
++    wr(gGpi, kEvent + 0x08u, lo + kEvents);
++    wr(gGpi, kEvent + 0x0cu, hi);
++    wr(gGpi, kEventDoorbell + 4u, hi);
++    for (uint32_t o = 0x20u; o <= 0x34u; o += 4u) wr(gGpi, kEvent + o, 0u);
++    gEventRead = 0u;
++    wr(gGpi, kEventDoorbell, lo + kEvents + kEventRing * 16u - 16u);
++    for (unsigned k = 0; k < 2u; ++k) {
++        if (!command(0x08u, k, chan(k), 1u)) return false;
++        wr(gGpi, chan(k) + 0x00u, k ? 0x10000002u : 0x1000000au);
++        wr(gGpi, chan(k) + 0x04u, kRing * 16u);
++        wr(gGpi, chan(k) + 0x08u, lo + ringOff(k));
++        wr(gGpi, chan(k) + 0x0cu, hi);
++        wr(gGpi, doorbell(k) + 4u, hi);
++        wr(gGpi, chan(k) + 0x60u, k ? 0x00000010u : 0x00010010u); // paired channel, SPI (1), SE 0
++        for (uint32_t o = 0x64u; o <= 0x6cu; o += 4u) wr(gGpi, chan(k) + o, 0u);
++        wr(gGpi, chan(k) + 0x5cu, 1u);
++        gWrite[k] = 0u;
++    }
++    for (unsigned k = 0; k < 2u; ++k) {
++        if (!command(0x08u, (1u << 24) | k, chan(k), 2u)) return false;
++    }
++    return true;
++}
++
++void programSeDmaMode() {
++    wr(gSe, 0xe18u, 0u);
++    static constexpr uint32_t kClear[] = {0x618u, 0x648u, 0xc44u, 0xd44u};
++    for (uint32_t clear : kClear) wr(gSe, clear, 0xffffffffu);
++    wr(gSe, 0x28u, rd(gSe, 0x28u) | 0x7fu);
++    wr(gSe, 0xe30u, rd(gSe, 0xe30u) | 0xfu);
++    wr(gSe, 0x24u, 0x7fu);
++    wr(gSe, 0x20u, 1u);
++    wr(gSe, 0xe1cu, 0u);
++    wr(gSe, 0x614u, rd(gSe, 0x614u) & ~((1u << 0) | (1u << 26) | (1u << 27) | (1u << 30)));
++    wr(gSe, 0x644u, rd(gSe, 0x644u) & ~1u);
++    wr(gSe, 0x258u, 1u);
++    wr(gSe, 0xe18u, rd(gSe, 0xe18u) | 0xfu);
++}
++
++void element(unsigned k, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
++    const uint32_t at = ringOff(k) + 16u * gWrite[k];
++    auto *t = reinterpret_cast<volatile uint32_t *>(gDma + at);
++    t[0] = d0;
++    t[1] = d1;
++    t[2] = d2;
++    t[3] = d3;
++    syncCache(at, 16u);
++    gWrite[k] = (gWrite[k] + 1u) % kRing;
++}
++
++void ring(unsigned k) {
++    __asm__ volatile("dsb sy" ::: "memory");
++    wr(gGpi, doorbell(k), uint32_t(gDmaPa) + ringOff(k) + 16u * gWrite[k]);
++}
++
++int waitDone() {
++    unsigned seen = 0u;
++    for (unsigned us = 0; us < 50000u; ++us) {
++        const uint32_t hw = rd(gGpi, kEvent + 0x10u);
++        if (hw == uint32_t(gDmaPa) + kEvents + 16u * gEventRead) {
++            IODelay(1);
++            continue;
++        }
++        if (hw < uint32_t(gDmaPa) + kEvents || hw >= uint32_t(gDmaPa) + kEvents + 16u * kEventRing || (hw & 15u)) {
++            return -3;
++        }
++        bool bad = false;
++        while (hw != uint32_t(gDmaPa) + kEvents + 16u * gEventRead) {
++            syncCache(kEvents + 16u * gEventRead, 16u);
++            auto *e = reinterpret_cast<volatile uint32_t *>(gDma + kEvents + 16u * gEventRead);
++            const uint32_t d2 = e[2], d3 = e[3], code = d2 >> 24, type = (d3 >> 16) & 0xffu, ch = d3 >> 24;
++            gEventRead = (gEventRead + 1u) % kEventRing;
++            if (code == 16u || type == 0xffu || ch >= 2u) {
++                bad = true;
++                if (gFailures < 10u) IOLog("BaldurTouch: gpi-dma event %#x %#x\n", d2, d3);
++            } else if (type == 0x22u && code == 2u) {
++                seen |= 1u << ch;
++            }
++        }
++        wr(gGpi, kEventDoorbell, uint32_t(gDmaPa) + kEvents + 16u * ((gEventRead + kEventRing - 1u) % kEventRing));
++        wr(gGpi, kGpii + 0xc0u, 1u);
++        if (bad) return -1;
++        if (seen == 3u) return 0;
++    }
++    return -2;
++}
++
++} // namespace
++
++bool baldur_gpi_spi_start(volatile uint32_t *se, unsigned dfsLevel, unsigned divider) {
++    gSe = se;
++    gLevel = dfsLevel;
++    gDivider = divider;
++    gDead = false;
++    gFailures = 0u;
++    if (!gSe || ((rd(gSe, 0x68u) >> 8) & 0xffu) != 1u || (rd(gSe, 0x40u) & 1u)) {
++        IOLog("BaldurTouch: gpi-dma SE not SPI or busy (fw=%#x status=%#x)\n",
++              gSe ? rd(gSe, 0x68u) : 0u, gSe ? rd(gSe, 0x40u) : 0u);
++        return false;
++    }
++    if (!gGpi) gGpi = mapWindow(kGpiBase, 0x4000ULL);
++    if (!gSmmu) gSmmu = mapWindow(kSmmuBase, 0x1000ULL);
++    if (!gGpi || !gSmmu) return false;
++    if (!smmuStreams()) return false;
++    if (!gDma) {
++        IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++            kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous),
++            kDmaSize, 0x0000000ffffff000ULL);
++        if (!memory) return false;
++        gDma = static_cast<volatile uint8_t *>(memory->getBytesNoCopy());
++        gDmaPa = memory->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
++        if (!gDma || !gDmaPa || (gDmaPa & 0xfffu)) return false;
++    }
++    programSeDmaMode();
++    const bool ok = gpiStart();
++    IOLog("BaldurTouch: gpi-dma %s (ch=%#x/%#x ev=%#x smmu_fault=%#x level=%u div=%u)\n",
++          ok ? "started" : "failed", rd(gGpi, chan(0)), rd(gGpi, chan(1)),
++          rd(gGpi, kEvent), rd(gSmmu, 0x48u), gLevel, gDivider);
++    gDead = !ok;
++    return ok;
++}
++
++bool baldur_gpi_spi_reinit(void) {
++    if (!gSe || !gGpi || !gDma) return false;
++    if (((rd(gSe, 0x68u) >> 8) & 0xffu) != 1u) return false;
++    programSeDmaMode();
++    const bool ok = gpiStart();
++    gDead = !ok;
++    if (ok) gFailures = 0u;
++    IOLog("BaldurTouch: gpi-dma reinit %s\n", ok ? "succeeded" : "failed");
++    return ok;
++}
++
++int baldur_gpi_spi_transfer(const uint8_t *tx, uint8_t *rx, size_t len) {
++    if (gDead || !tx || !len || len > kXferMax) return -4;
++    for (size_t i = 0; i < len; ++i) gDma[kTxBuf + i] = tx[i];
++    syncCache(kTxBuf, uint32_t(len));
++    syncCache(kRxBuf, uint32_t(len));
++    const uint32_t lo = uint32_t(gDmaPa), hi = uint32_t(gDmaPa >> 32), n = uint32_t(len);
++    element(1u, lo + kRxBuf, hi, n, 0x00100200u);
++    element(0u, 0x03000004u, 0u, (gLevel << 16) | gDivider, 0x00220001u); // CONFIG0: 8-bit, mode 0, clk
++    element(0u, 3u, 0u, n, 0x00200801u);                                  // GO: full duplex
++    element(0u, lo + kTxBuf, hi, n, 0x00100200u);
++    ring(1u);
++    ring(0u);
++    if (const int rc = waitDone()) {
++        if (gFailures++ < 10u) {
++            IOLog("BaldurTouch: gpi-dma xfer(%u) failed rc=%d ch=%#x/%#x err=%#x smmu=%#x se=%#x\n",
++                  n, rc, rd(gGpi, chan(0)), rd(gGpi, chan(1)), rd(gGpi, kGpii + 0x200u),
++                  rd(gSmmu, 0x48u), rd(gSe, 0x40u));
++        }
++        gDead = gFailures > 20u || !gpiStart();
++        return rc;
++    }
++    if (rx) {
++        syncCache(kRxBuf, n);
++        for (size_t i = 0; i < len; ++i) rx[i] = gDma[kRxBuf + i];
++    }
++    return 0;
++}
+diff --git a/xnu-kit/drivers/board/baldur/touch/BaldurGpiSpi.h b/xnu-kit/drivers/board/baldur/touch/BaldurGpiSpi.h
+new file mode 100644
+index 0000000..c819b4a
+--- /dev/null
++++ b/xnu-kit/drivers/board/baldur/touch/BaldurGpiSpi.h
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Hardware GENI GPI DMA SPI for TB-323FU (baldur, SM8850P) QUPv3 wrapper 4 SE0
++// (gpi_dma4 GPII 1, spi@1a80000). Adapted from juniorWee/y700-gen5-macos BaldurGpiSpi
++// with self-contained ARM64 dc civac cache maintenance and s2idle reinit support.
++#ifndef BALDUR_GPI_SPI_H
++#define BALDUR_GPI_SPI_H
++#include <stddef.h>
++#include <stdint.h>
++
++// se: mapped serial engine (0x01a80000, clocks on). dfsLevel selects the clock source, divider divides it.
++bool baldur_gpi_spi_start(volatile uint32_t *se, unsigned dfsLevel, unsigned divider);
++// Re-initialize SE DMA mode + GPI rings after system s2idle / CX collapse without remapping SMMU or DMA memory.
++bool baldur_gpi_spi_reinit(void);
++// Full-duplex transfer with chip select held, at most 8192 bytes; rx may be null. Returns 0 or negative error.
++int baldur_gpi_spi_transfer(const uint8_t *tx, uint8_t *rx, size_t len);
++#endif
+diff --git a/xnu-kit/drivers/board/baldur/touch/BaldurTouchWake.h b/xnu-kit/drivers/board/baldur/touch/BaldurTouchWake.h
+index 693835a..58871f5 100644
+--- a/xnu-kit/drivers/board/baldur/touch/BaldurTouchWake.h
++++ b/xnu-kit/drivers/board/baldur/touch/BaldurTouchWake.h
+@@ -41,6 +41,16 @@ static constexpr uint32_t kDeferredUuidMs = 500;
+ // Linux drivers/input/touchscreen/nt36536/nt36536.c 2 ms frame yield when latched burst exceeds 8 frames.
+ static constexpr uint32_t kDrainYieldMs = 2;
+ 
++constexpr bool isExternalDisplayRole(const char *role)
++{
++    if (!role) return false;
++    const char *want = "external-dp";
++    for (unsigned i = 0; ; ++i) {
++        if (role[i] != want[i]) return false;
++        if (want[i] == '\0') return true;
++    }
++}
++
+ constexpr bool isRecoveryFrame(const uint8_t *bytes, unsigned len)
+ {
+     if (!bytes || len < kRecoveryBytes) return false;
+diff --git a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
+index cd0dc15..37dbb63 100644
+--- a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
++++ b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
+@@ -31,6 +31,7 @@
+ #include <sys/proc.h>
+ #include <libkern/crypto/sha2.h>
+ #include "BaldurBoard.h"
++#include "BaldurGpiSpi.h"
+ #include "BaldurTouchWake.h"
+ #include "TouchRotation.h"
+ #include "TouchScreenHid.h"
+@@ -99,6 +100,8 @@ uint32_t bootArgU32(const char *name, uint32_t fallback) {
+ 
+ bool panelDisplayUuid(char *out, size_t size) {
+     bool found = false;
++    char fallback[40]{};
++    bool haveFallback = false;
+     OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
+     if (!match) return false;
+     if (OSIterator *it = IOService::getMatchingServices(match)) {
+@@ -106,15 +109,29 @@ bool panelDisplayUuid(char *out, size_t size) {
+             IOService *svc = OSDynamicCast(IOService, o);
+             if (!svc) continue;
+             const OSString *u = OSDynamicCast(OSString, svc->getProperty("IOMFBUUID"));
+-            if (u && screenUuidValid(u->getCStringNoCopy())) {
+-                strlcpy(out, u->getCStringNoCopy(), size);
+-                found = true;
+-                break;
++            if (!u || !screenUuidValid(u->getCStringNoCopy())) continue;
++            const OSString *role = OSDynamicCast(OSString, svc->getProperty("NativeGopDisplayRole"));
++            const OSBoolean *ext = OSDynamicCast(OSBoolean, svc->getProperty("external"));
++            const bool isExt = (role && baldurtouch::isExternalDisplayRole(role->getCStringNoCopy())) ||
++                               (ext && ext->isTrue());
++            if (isExt) {
++                if (!haveFallback) {
++                    strlcpy(fallback, u->getCStringNoCopy(), sizeof(fallback));
++                    haveFallback = true;
++                }
++                continue;
+             }
++            strlcpy(out, u->getCStringNoCopy(), size);
++            found = true;
++            break;
+         }
+         it->release();
+     }
+     match->release();
++    if (!found && haveFallback) {
++        strlcpy(out, fallback, size);
++        found = true;
++    }
+     return found;
+ }
+ 
+@@ -356,6 +373,11 @@ class BaldurTouchHID : public IOService {
+     volatile uint32_t stopping = 0, running = 0;
+     volatile uint32_t displayDark = 0, systemAsleep = 0, baldurMuted = 0;
+     bool configured = false, wide = false, recoveryPending = false;
++    bool dmaActive = false;
++    IOMemoryMap *gccVoteMap = nullptr, *gccHaltMap = nullptr, *gccS0Map = nullptr, *seMap = nullptr;
++    volatile uint32_t *gccVoteRegs = nullptr, *gccHaltRegs = nullptr, *gccS0Regs = nullptr, *seRegs = nullptr;
++    uint8_t *dmaTxBuf = nullptr;
++    static constexpr size_t kDmaBufCap = 4104u;
+     uint8_t bootFwVer = 0;
+     baldurtouch::TouchWakeMachine wakeState{};
+     uint32_t publishedWakes = ~0u, publishedReloads = ~0u, publishedSkips = ~0u;
+@@ -508,13 +530,132 @@ class BaldurTouchHID : public IOService {
+         }
+         return rx;
+     }
++    static volatile uint32_t *mapIoPage(uint64_t pa, uint64_t bytes, IOMemoryMap *&outMap) {
++        auto *mem = IODeviceMemory::withRange(pa, bytes);
++        outMap = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++        OSSafeReleaseNULL(mem);
++        return outMap ? reinterpret_cast<volatile uint32_t *>(outMap->getVirtualAddress()) : nullptr;
++    }
++    static uint64_t qup4DfsLevelHz(uint32_t cfg, uint32_t mreg, uint32_t nreg) {
++        const unsigned sel = (cfg >> 8) & 7u, mode = (cfg >> 12) & 3u, hid = cfg & 0x1fu;
++        uint64_t prate = sel == 0u ? 19200000ULL : sel == 1u ? 600000000ULL : sel == 6u ? 300000000ULL : 0ULL;
++        if (hid) { prate *= 2ULL; prate /= hid + 1u; }
++        if (mode) {
++            const uint32_t m = mreg & 0xffffu;
++            const uint32_t n = ((~nreg) & 0xffffu) + m;
++            if (n) { prate *= m; prate /= n; }
++        }
++        return prate;
++    }
++    bool ensureQup4Clocks() {
++        if (!gccVoteRegs || !gccHaltRegs || !gccS0Regs) return false;
++        constexpr uint32_t kVoteOff = 0x52018u & 0xfffu;
++        constexpr uint32_t kVoteAll = (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
++        constexpr uint32_t kHalts[4] = {0x23548u & 0xfffu, 0x2354cu & 0xfffu, 0x23550u & 0xfffu, 0x23564u & 0xfffu};
++        constexpr uint32_t kHaltS0 = 0xa9004u & 0xfffu;
++        constexpr uint32_t kClkOff = 1u << 31;
++        gccVoteRegs[kVoteOff / 4u] |= kVoteAll;
++        __builtin_arm_dsb(0xf);
++        for (unsigned n = 0; n < 200u; ++n) {
++            bool on = !(gccS0Regs[kHaltS0 / 4u] & kClkOff);
++            for (uint32_t h : kHalts) on = on && !(gccHaltRegs[h / 4u] & kClkOff);
++            if (on) return true;
++            IODelay(20);
++        }
++        return false;
++    }
++    void configureQup4Pins() {
++        for (unsigned i = 0; i < 4u; ++i) {
++            uint32_t cfg = (1u << 2) | (2u << 6); // func 1 (QUP4_SE0), 6 mA
++            if (bus[i].control & (1u << 11)) cfg |= 1u << 12;
++            bus[i].regs[2] = bus[i].intr & ~0x81u;
++            bus[i].regs[0] = cfg;
++        }
++        __builtin_arm_dsb(0xf);
++    }
++    bool configureBitbangPins() {
++        dmaActive = false;
++        for (unsigned i = 0; i < 4u; ++i) {
++            bus[i].configure(i % 2 ? 1u : 2u, false);
++            bus[i].regs[2] = bus[i].intr & ~0x81u;
++        }
++        __builtin_arm_dsb(0xf);
++        bus[cs - miso].set(true); bus[clk - miso].set(false); bus[mosi - miso].set(false);
++        bus[cs - miso].configure(1u, true);
++        bus[clk - miso].configure(2u, true);
++        bus[mosi - miso].configure(1u, true);
++        __builtin_arm_dsb(0xf);
++        bool ok = true;
++        for (unsigned i = 0; i < 4u; ++i) ok &= bus[i].hasDirection(i != 0u);
++        setProperty("TouchSpiMode", "gpio-bitbang");
++        return ok;
++    }
++    void switchToBitbang(const char *why) {
++        if (!dmaActive) return;
++        IOLog("BaldurTouch: gpi-dma fallback to gpio-bitbang (%s)\n", why ? why : "error");
++        (void)configureBitbangPins();
++    }
++    bool initGpiSpi() {
++        gccVoteRegs = mapIoPage(0x00100000ULL + (0x52018u & ~0xfffu), 0x1000ULL, gccVoteMap);
++        gccHaltRegs = mapIoPage(0x00100000ULL + (0x23548u & ~0xfffu), 0x1000ULL, gccHaltMap);
++        gccS0Regs = mapIoPage(0x00100000ULL + (0xa9014u & ~0xfffu), 0x1000ULL, gccS0Map);
++        seRegs = mapIoPage(0x01a80000ULL, 0x4000ULL, seMap);
++        if (!gccVoteRegs || !gccHaltRegs || !gccS0Regs || !seRegs) return false;
++        if (!ensureQup4Clocks()) {
++            IOLog("BaldurTouch: gpi-dma QUP4 clocks did not start\n");
++            return false;
++        }
++        constexpr uint32_t kRcg = 0xa9014u & 0xfffu;
++        unsigned level = 8u;
++        for (unsigned l = 0; l < 8u; ++l) {
++            const uint32_t cfg = gccS0Regs[(kRcg + 0x1cu + 4u * l) / 4u];
++            const uint32_t mreg = gccS0Regs[(kRcg + 0x5cu + 4u * l) / 4u];
++            const uint32_t nreg = gccS0Regs[(kRcg + 0x9cu + 4u * l) / 4u];
++            if (qup4DfsLevelHz(cfg, mreg, nreg) == 19200000ULL) { level = l; break; }
++        }
++        if (level >= 8u) {
++            IOLog("BaldurTouch: gpi-dma 19.2 MHz DFS level not found\n");
++            return false;
++        }
++        dmaTxBuf = static_cast<uint8_t *>(IOMallocData(kDmaBufCap));
++        if (!dmaTxBuf) return false;
++        configureQup4Pins();
++        if (!baldur_gpi_spi_start(seRegs, level, 4u)) {
++            return false;
++        }
++        dmaActive = true;
++        setProperty("TouchSpiMode", "gpi-dma");
++        return true;
++    }
++    void writeByte(uint8_t tx) {
++        for (unsigned i = 0; i < 8u; ++i) {
++            bus[mosi - miso].setRaw((tx & 0x80u) != 0u);
++            waitHalfCycle();
++            bus[clk - miso].setRaw(true);
++            waitHalfCycle();
++            bus[clk - miso].setRaw(false);
++            tx <<= 1;
++        }
++    }
+     void selectPage(uint32_t address) {
+-        begin(); byte(0xff); byte(address >> 15); byte(address >> 7); end();
++        if (dmaActive) {
++            const uint8_t cmd[3] = {0xffu, uint8_t(address >> 15), uint8_t(address >> 7)};
++            if (baldur_gpi_spi_transfer(cmd, nullptr, sizeof(cmd)) == 0) return;
++            switchToBitbang("selectPage");
++        }
++        begin(); writeByte(0xff); writeByte(address >> 15); writeByte(address >> 7); end();
+     }
+     void write(uint32_t addr, const uint8_t *data, unsigned size) {
+         selectPage(addr);
+-        begin(); byte(0x80 | (addr & 0x7f));
+-        for (unsigned n = 0; n < size; ++n) byte(data[n]);
++        if (dmaActive && dmaTxBuf && size + 1u <= kDmaBufCap) {
++            dmaTxBuf[0] = uint8_t(0x80u | (addr & 0x7fu));
++            memcpy(dmaTxBuf + 1, data, size);
++            if (baldur_gpi_spi_transfer(dmaTxBuf, nullptr, size + 1u) == 0) return;
++            switchToBitbang("write");
++            selectPage(addr);
++        }
++        begin(); writeByte(0x80 | (addr & 0x7f));
++        for (unsigned n = 0; n < size; ++n) writeByte(data[n]);
+         end();
+     }
+     void word(uint32_t addr, uint32_t value, unsigned size = 1) {
+@@ -524,6 +665,19 @@ class BaldurTouchHID : public IOService {
+     }
+     void read(uint32_t addr, uint8_t *data, unsigned size) {
+         selectPage(addr);
++        if (dmaActive && dmaTxBuf && size + 2u <= kDmaBufCap) {
++            dmaTxBuf[0] = uint8_t(addr & 0x7fu);
++            bzero(dmaTxBuf + 1, size + 1u);
++            uint8_t rxSmall[128];
++            if (size + 2u <= sizeof(rxSmall)) {
++                if (baldur_gpi_spi_transfer(dmaTxBuf, rxSmall, size + 2u) == 0) {
++                    memcpy(data, rxSmall + 2, size);
++                    return;
++                }
++                switchToBitbang("read");
++                selectPage(addr);
++            }
++        }
+         begin(); byte(addr & 0x7f); byte(0);
+         for (unsigned n = 0; n < size; ++n) data[n] = byte(0);
+         end();
+@@ -545,7 +699,7 @@ class BaldurTouchHID : public IOService {
+         reset.log(panelReset, "panel RESET_N");
+         OSSafeReleaseNULL(reset.map);
+     }
+-    bool download(const uint8_t *image);
++    bool download(const uint8_t *image, bool isWake);
+     bool report();
+     void releaseBus();
+ 
+@@ -984,25 +1138,58 @@ IOReturn BaldurTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, v
+     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
+ }
+ 
+-bool BaldurTouchHID::download(const uint8_t *image) {
+-    // The active GOP panel owns the rails and the shared reset GPIO (nt36536.c msleep(500)).
+-    IOSleep(500);
++bool BaldurTouchHID::download(const uint8_t *image, bool isWake) {
++    // On display wake, Sm8750Dpu runs DCS 0x11 Sleep-Out (~135 ms); on cold boot, UEFI already lit the panel.
++    // Start probing after a short settle (160 ms wake / 20 ms boot) and retry trim ID up to 6x (60 ms step)
++    // instead of unconditionally stalling 500 ms every time.
++    IOSleep(isWake ? 160 : 20);
+     const uint64_t dlStartMs = nowMs();
+     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || shouldSleep()) return false;
+-    word(0x1fb43e, 0x69); IOSleep(5);
++    if (isWake && dmaActive) {
++        if (!ensureQup4Clocks()) switchToBitbang("wake-clocks");
++        else configureQup4Pins();
++    }
+     const uint8_t zeros[6]{}, expected[] = {0x15,0x0e,0x00,0x23,0x65,0x03};
+-    uint8_t id[6];
+-    write(0x1fb104, zeros, sizeof(zeros));
+-    // Linux leaves the trim page selected between the dummy write and read.
+-    sampleBus(8);
+-    begin();
+-    uint8_t addressRx = byte<true>(0x04);
+-    uint8_t dummyRx = byte(0);
+-    for (auto &v : id) v = byte(0);
+-    end();
+-    IOLog("BaldurTouch: trim %02x %02x %02x %02x %02x %02x\n", id[0],id[1],id[2],id[3],id[4],id[5]);
+-    // Byte two is unmasked in the silicon trim table.
+-    if (id[0]!=expected[0] || id[1]!=expected[1] || memcmp(id+3,expected+3,3)) {
++    uint8_t id[6]{};
++    uint8_t addressRx = 0, dummyRx = 0;
++    bool trimOk = false;
++    for (unsigned attempt = 0; attempt < 6u; ++attempt) {
++        if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || shouldSleep()) return false;
++        word(0x1fb43e, 0x69); IOSleep(5);
++        write(0x1fb104, zeros, sizeof(zeros));
++        if (dmaActive) {
++            const uint8_t tx[8] = {0x04u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
++            uint8_t rx[8]{};
++            if (baldur_gpi_spi_transfer(tx, rx, sizeof(tx)) == 0) {
++                addressRx = rx[0];
++                dummyRx = rx[1];
++                memcpy(id, rx + 2, sizeof(id));
++            } else {
++                switchToBitbang("trim");
++            }
++        }
++        if (!dmaActive) {
++            // Linux leaves the trim page selected between the dummy write and read.
++            sampleBus(8);
++            begin();
++            addressRx = byte<true>(0x04);
++            dummyRx = byte(0);
++            for (auto &v : id) v = byte(0);
++            end();
++        }
++        // Byte two is unmasked in the silicon trim table.
++        if (id[0] == expected[0] && id[1] == expected[1] && memcmp(id + 3, expected + 3, 3) == 0) {
++            trimOk = true;
++            break;
++        }
++        if (isWake && dmaActive && attempt == 1u) {
++            if (!baldur_gpi_spi_reinit()) switchToBitbang("wake-reinit");
++        }
++        IOSleep(60);
++    }
++    IOLog("BaldurTouch: trim %02x %02x %02x %02x %02x %02x (%s)\n",
++          id[0], id[1], id[2], id[3], id[4], id[5], dmaActive ? "gpi-dma" : "bitbang");
++    if (!trimOk) {
+         IOLog("BaldurTouch: trim prefix RX %02x %02x; GPIO48..51 high mask=%x low mask=%x output mismatch=%x\n",
+               addressRx, dummyRx, seenHigh, seenLow, mismatched);
+         return false;
+@@ -1037,10 +1224,11 @@ bool BaldurTouchHID::download(const uint8_t *image) {
+         word(reg, parts[i].addr, 3); word(reg+4, parts[i].size-1, 3); word(reg+8, parts[i].crc, 4);
+     }
+     word(0x1fc825, 0x56);
++    const unsigned chunk = dmaActive ? 4096u : 1024u;
+     for (const auto &part : parts) {
+         if (!part.size || part.offset + part.size > imageSize) return readFailed("part bounds", nullptr, 0);
+-        for (unsigned n=0; n<part.size; n+=1024)
+-            write(part.addr+n, image+part.offset+n, MIN(1024u,part.size-n));
++        for (unsigned n=0; n<part.size; n+=chunk)
++            write(part.addr+n, image+part.offset+n, MIN(chunk,part.size-n));
+     }
+     uint8_t state = 0xff;
+     for (unsigned n=0; n<200 && state; ++n) { read(0x1fc825,&state,1); if (state) IOSleep(1); }
+@@ -1059,8 +1247,10 @@ bool BaldurTouchHID::download(const uint8_t *image) {
+     bootFwVer = info[0];
+     wakeState.expectedFwVer = info[0];
+     wide = info[12] == 0xf1;
+-    IOLog("BaldurTouch: firmware %02x, %u-bit coordinates (%llu ms)\n",
+-          info[0], wide ? 16 : 12, (unsigned long long)(nowMs() - dlStartMs));
++    const uint64_t dlElapsedMs = nowMs() - dlStartMs;
++    setProperty("TouchLastDownloadMs", dlElapsedMs, 64);
++    IOLog("BaldurTouch: firmware %02x, %u-bit coordinates (%llu ms, %s)\n",
++          info[0], wide ? 16 : 12, (unsigned long long)dlElapsedMs, dmaActive ? "gpi-dma" : "bitbang");
+     IOSleep(35);
+     word(0x130950,0x017b,2);
+     for (unsigned n=0; n<10; ++n) { IOSleep(10); read(0x130950,&state,1); if (!state) {penKnown=false;applyPenScan();return true;} }
+@@ -1198,7 +1388,7 @@ bool BaldurTouchHID::reloadCascadeFirmware() {
+     IOBufferMemoryDescriptor *owned = nullptr;
+     IOBufferMemoryDescriptor *img = firmware;
+     if (!img) img = owned = loadImage();
+-    const bool ok = img && download(static_cast<const uint8_t *>(img->getBytesNoCopy()));
++    const bool ok = img && download(static_cast<const uint8_t *>(img->getBytesNoCopy()), true);
+     OSSafeReleaseNULL(owned);
+     if (ok && irqPin.ok) irqPin.clear();
+     recoveryPending = !ok;
+@@ -1369,6 +1559,12 @@ void BaldurTouchHID::releaseBus() {
+     }
+     OSSafeReleaseNULL(interrupt.map);
+     for (auto &pin : bus) OSSafeReleaseNULL(pin.map);
++    OSSafeReleaseNULL(seMap); seRegs = nullptr;
++    OSSafeReleaseNULL(gccS0Map); gccS0Regs = nullptr;
++    OSSafeReleaseNULL(gccHaltMap); gccHaltRegs = nullptr;
++    OSSafeReleaseNULL(gccVoteMap); gccVoteRegs = nullptr;
++    if (dmaTxBuf) { IOFreeData(dmaTxBuf, kDmaBufCap); dmaTxBuf = nullptr; }
++    dmaActive = false;
+ }
+ 
+ bool BaldurTouchHID::start(IOService *provider) {
+@@ -1388,23 +1584,22 @@ bool BaldurTouchHID::start(IOService *provider) {
+     for (unsigned i=0; ready && i<4; ++i) ready=bus[i].open(miso+i);
+     if (ready) {
+         configured=true;
+-        // Claim the GPIO mux as inputs, preload CS inactive first, then enable outputs.
+-        for (unsigned i=0; i<4; ++i) {
+-            bus[i].configure(i%2?1:2,false);
+-            // GPIO48..51 carry SPI, never an interrupt in this driver.
+-            bus[i].regs[2] = bus[i].intr & ~0x81u;
+-        }
+-        __builtin_arm_dsb(0xf);
+-        bus[cs-miso].set(true); bus[clk-miso].set(false); bus[mosi-miso].set(false);
+-        bus[cs-miso].configure(1,true);
+-        bus[clk-miso].configure(2,true);
+-        bus[mosi-miso].configure(1,true);
+         interrupt.configure(0,false);
+         __builtin_arm_dsb(0xf);
+         ready = interrupt.hasDirection(false);
+-        for (unsigned i=0; i<4; ++i) ready &= bus[i].hasDirection(i!=0);
+-        if (ready) ready=download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()));
+-        else IOLog("BaldurTouch: GPIO mux/direction readback failed\n");
++        const bool wantDma = bootArgU32("baldur-touch-dma", 1) != 0;
++        if (ready && wantDma && initGpiSpi()) {
++            ready = download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()), false);
++            if (!ready && dmaActive) {
++                switchToBitbang("boot-download");
++                ready = configureBitbangPins() &&
++                        download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()), false);
++            }
++        } else if (ready) {
++            ready = configureBitbangPins();
++            if (ready) ready = download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()), false);
++            else IOLog("BaldurTouch: GPIO mux/direction readback failed\n");
++        }
+     }
+     if (!ready) { dumpPins(); releaseBus(); IOLog("BaldurTouch: controller startup failed\n"); return false; }
+     interrupt.regs[2]=(interrupt.intr & ~0x1fu) | 0x16;
+diff --git a/xnu-kit/drivers/board/baldur/touch/tests/wake.cpp b/xnu-kit/drivers/board/baldur/touch/tests/wake.cpp
+index e99ee9b..71d1a63 100644
+--- a/xnu-kit/drivers/board/baldur/touch/tests/wake.cpp
++++ b/xnu-kit/drivers/board/baldur/touch/tests/wake.cpp
+@@ -212,5 +212,14 @@ int main()
+         assert(m.step(hw, false, false, false) == kFallbackPollMs && hw.frameReads == 0);
+     }
+ 
++    // 8. Built-in panel UUID selection must skip external-dp NativeGopDisplay instances.
++    {
++        assert(isExternalDisplayRole("external-dp"));
++        assert(!isExternalDisplayRole(nullptr));
++        assert(!isExternalDisplayRole(""));
++        assert(!isExternalDisplayRole("builtin"));
++        assert(!isExternalDisplayRole("external-dp2"));
++    }
++
+     return 0;
+ }
+diff --git a/xnu-kit/tools/build-support/drivers.py b/xnu-kit/tools/build-support/drivers.py
+index dfdb5ac..f073b0a 100644
+--- a/xnu-kit/tools/build-support/drivers.py
++++ b/xnu-kit/tools/build-support/drivers.py
+@@ -375,7 +375,7 @@ def touch_driver():
+     touch = DRIVERS / 'board/baldur/touch'
+     stage_common_headers()
+     run(sys.executable, touch / 'board-header.py', touch / 'baldur-board.toml', INCLUDE / 'TouchBoard.h')
+-    compile_driver('BaldurTouch', [touch / 'Nt36536.cpp'], [INCLUDE], common, touch / 'BaldurTouch.json')
++    compile_driver('BaldurTouch', [touch / 'Nt36536.cpp', touch / 'BaldurGpiSpi.cpp'], [INCLUDE], common, touch / 'BaldurTouch.json')
+ 
+ 
+ def extra_driver(name):

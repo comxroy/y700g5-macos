@@ -1,0 +1,58 @@
+diff --git a/xnu-kit/drivers/soc/power/PowerSourceMap.h b/xnu-kit/drivers/soc/power/PowerSourceMap.h
+index 6d2ab93..4333818 100644
+--- a/xnu-kit/drivers/soc/power/PowerSourceMap.h
++++ b/xnu-kit/drivers/soc/power/PowerSourceMap.h
+@@ -98,6 +98,16 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
+         p.systemPowerInMw = (uint64_t(p.systemVoltageInMv) * p.systemCurrentInMa + 500ULL) / 1000ULL;
+     }
+     p.batteryPowerMw = divRoundSigned(int64_t(p.voltageMv) * int64_t(p.amperageMa), 1000);
++    // MiaM1ku Issue #6: during high-voltage PD/PPS fast charging via charge pump on TB-323FU,
++    // the PMIC buck IBUS ADC reads 0 uA while VBUS (>=6 V) and BatteryPower (>0) are live.
++    // Derive lower-bound input power (+8% conversion margin, capped at negotiated contract)
++    // so SystemPowerIn/SystemCurrentIn never report 0 W while actively fast charging.
++    if (p.online && p.systemVoltageInMv >= 6000 && p.systemCurrentInMa == 0 && p.batteryPowerMw > 0) {
++        const uint64_t estInMw = (uint64_t(p.batteryPowerMw) * 108ULL + 50ULL) / 100ULL;
++        const uint64_t capMw = (p.mv > 0 && p.ma > 0) ? (uint64_t(p.mv) * p.ma + 500ULL) / 1000ULL : estInMw;
++        p.systemPowerInMw = estInMw <= capMw ? estInMw : capMw;
++        p.systemCurrentInMa = uint32_t((p.systemPowerInMw * 1000ULL + p.systemVoltageInMv / 2) / p.systemVoltageInMv);
++    }
+     const int64_t loadMw = int64_t(p.systemPowerInMw) - p.batteryPowerMw;
+     p.systemLoadMw = loadMw > 0 ? uint64_t(loadMw) : 0;
+     return p;
+diff --git a/xnu-kit/drivers/soc/power/tests/telemetry.cpp b/xnu-kit/drivers/soc/power/tests/telemetry.cpp
+index 8132ce2..ce56240 100644
+--- a/xnu-kit/drivers/soc/power/tests/telemetry.cpp
++++ b/xnu-kit/drivers/soc/power/tests/telemetry.cpp
+@@ -287,6 +287,25 @@ static void testCycleCount() {
+     puts("cycle count mapping: absent, zero, positive, negative sentinel rejected");
+ }
+ 
++static void testHighVoltagePpsBlindSpot() {
++    const uint64_t now = 10000;
++    // TB-323FU high-voltage PD/PPS fast charge: VBUS=9V, buck IBUS reads 0 uA, pack charging +24 W.
++    PbmState b = makeBattery(4000000, -6000000, true, 9000000, 0, 8);
++    Sm8750ChargeContract c = makeContract(now, true, SM8750_CONTRACT_PPS, 9000, 3000);
++    ChargeView view;
++    view.modelKnown = true;
++    view.online = true;
++    view.path = PathBase;
++    PowerValues p = mapPower(b, c, view, now);
++    assert(p.valid && p.online && p.charging);
++    assert(p.batteryPowerMw == 24000);
++    // 24000 * 1.08 = 25920 mW (<= 27000 mW contract), current = 2880 mA, load = 1920 mW.
++    assert(p.systemPowerInMw == 25920);
++    assert(p.systemCurrentInMa == 2880);
++    assert(p.systemLoadMw == 1920);
++    puts("HV PD/PPS blind spot: derived SystemPowerIn/SystemCurrentIn from BatteryPower");
++}
++
+ int main() {
+     testOffline();
+     testSupervoocPump();
+@@ -295,5 +314,6 @@ int main() {
+     testQc9();
+     testBasePaths();
+     testCycleCount();
++    testHighVoltagePpsBlindSpot();
+     return 0;
+ }
