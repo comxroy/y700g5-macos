@@ -1,8 +1,8 @@
 diff --git a/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
-index 9a90c0c..b25c114 100644
+index 600fd94..f8457dc 100644
 --- a/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 +++ b/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
-@@ -4907,6 +4907,53 @@ bool gAwdlDmaFailed;   // this radio pass could not give AWDL its DMA
+@@ -4910,6 +4910,53 @@ bool gAwdlDmaFailed;   // this radio pass could not give AWDL its DMA
  uint64_t gAwdlLastPropMs;
  uint32_t gAwdlLastPropState = 0xffffffffu;
  
@@ -56,7 +56,7 @@ index 9a90c0c..b25c114 100644
  void awdlWakeLadder()
  {
    if (!gTxLock) return;
-@@ -5030,7 +5077,7 @@ __attribute__((noinline)) void awdlDrainInbox()
+@@ -5056,7 +5103,7 @@ __attribute__((noinline)) void awdlDrainInbox()
    }
    while (gAwdlInbox->dataCount > 0) {
      const AwdlDataItem &d = gAwdlInbox->dataQ[gAwdlInbox->dataHead];
@@ -65,7 +65,7 @@ index 9a90c0c..b25c114 100644
      gAwdlInbox->dataHead = (gAwdlInbox->dataHead + 1) % kAwdlInboxDataCap;
      --gAwdlInbox->dataCount;
    }
-@@ -5079,7 +5126,9 @@ __attribute__((noinline)) void awdlTurn(IOService *owner, uint64_t now)
+@@ -5106,7 +5153,9 @@ __attribute__((noinline)) void awdlTurn(IOService *owner, uint64_t now)
      note("level 8: AWDL DMA allocation failed (arena %u/%u)", gArena.used, gArena.bytes);
    }
    const AwdlBridgeIo io = awdlBridgeIo();
@@ -76,7 +76,7 @@ index 9a90c0c..b25c114 100644
    awdlPublishProperty(owner, now, false);
  }
  
-@@ -5615,7 +5664,11 @@ __attribute__((noinline)) void psTurn()
+@@ -5643,7 +5692,11 @@ __attribute__((noinline)) void psTurn()
      gPs.applied = 0;
      gPs.step = 0;
    }
@@ -90,11 +90,11 @@ index 9a90c0c..b25c114 100644
    WmiWriter w;
    uint32_t n = 0;
 diff --git a/xnu-kit/drivers/soc/wifi/Sm8750Wifi/WifiAwdlBridge.h b/xnu-kit/drivers/soc/wifi/Sm8750Wifi/WifiAwdlBridge.h
-index 17c2d02..2e3dd61 100644
+index 5472627..50a3cd3 100644
 --- a/xnu-kit/drivers/soc/wifi/Sm8750Wifi/WifiAwdlBridge.h
 +++ b/xnu-kit/drivers/soc/wifi/Sm8750Wifi/WifiAwdlBridge.h
-@@ -58,6 +58,37 @@ constexpr uint32_t kAwdlReoqBytes = kReoQueueQosBytes + kReoQueueNonQosBytes;
- constexpr uint32_t kAwdlReoqSlots = 4u;
+@@ -62,6 +62,37 @@ constexpr uint32_t kAwdlTclTxBatchMax = 64u;
+ constexpr uint32_t kAwdlPeerStepTimeoutMs = 500u;
  constexpr uint8_t kAwdlRxFilterAllRadios = (1u << kRxRadios) - 1u;
  
 +// STA-first coexistence timing (mirrors juniorWee/UniXNU 0001-awdl-station-first.patch):
@@ -131,7 +131,7 @@ index 17c2d02..2e3dd61 100644
  inline bool awdlIsMgmtDesc(uint32_t descId)
  {
    return (descId & 0xffff0000u) == 0u && descId >= (kAwdlMgmtDescBase + 1u) &&
-@@ -221,6 +252,13 @@ struct WifiAwdlBridge {
+@@ -259,6 +290,13 @@ struct WifiAwdlBridge {
    uint32_t rxAmsduSubframes = 0;
    uint32_t txDataRetries = 0;
  
@@ -145,7 +145,7 @@ index 17c2d02..2e3dd61 100644
    // HW TSF calibration anchor (updated from WmiMgmtRx words 13-14 when non-zero).
    bool hwTsfValid = false;
    uint64_t anchorHwTsf = 0;
-@@ -294,6 +332,10 @@ struct WifiAwdlBridge {
+@@ -337,6 +375,10 @@ struct WifiAwdlBridge {
      stats.vdev_up = 0;
      stats.freq_mhz = 0;
      stats.peers_active = 0;
@@ -156,7 +156,7 @@ index 17c2d02..2e3dd61 100644
    }
  
    bool initDma(Arena &arena)
-@@ -394,7 +436,8 @@ struct WifiAwdlBridge {
+@@ -437,7 +479,8 @@ struct WifiAwdlBridge {
      return true;
    }
  
@@ -166,7 +166,7 @@ index 17c2d02..2e3dd61 100644
    {
      if (!dstMac || len > SM8750_WIFI_AWDL_MAX_PAYLOAD || (len && !payload)) return false;
      if (dataCount >= kAwdlDataQueueCap) {
-@@ -407,6 +450,12 @@ struct WifiAwdlBridge {
+@@ -450,6 +493,12 @@ struct WifiAwdlBridge {
      it.length = uint16_t(len);
      if (len) __builtin_memcpy(it.payload, payload, len);
      ++dataCount;
@@ -179,9 +179,9 @@ index 17c2d02..2e3dd61 100644
      return true;
    }
  
-@@ -457,8 +506,21 @@ struct WifiAwdlBridge {
-     if (dataCount > 0 && hasFreeDataSlot()) return true;
-     return false;
+@@ -513,9 +562,22 @@ struct WifiAwdlBridge {
+     return radioReady && dmaReady && desiredEnabled && !shuttingDown && !vdevDeleteStuck &&
+            bringupFailures < kAwdlMaxBringupFailures;
    }
 +  bool hasQueuedSessionData() const
 +  {
@@ -195,13 +195,14 @@ index 17c2d02..2e3dd61 100644
 +  {
 +    return (sessionUntilMs != 0 && nowMs < sessionUntilMs) || hasQueuedSessionData();
 +  }
+   // The queues say nothing here: only a running vdev empties them, and step() drops them when none is coming.
    bool needsFastWake() const
    {
 +    if (state == AwdlState::Off && staYielding && !hasQueuedSessionData()) return false;
-     return state != AwdlState::Off || desiredEnabled || rxFilterMask != 0u || actionCount > 0 || dataCount > 0 ||
-            peerCmdCount > 0 || mgmtInFlight > 0 || dataWmiInFlight > 0 || hasRetryWaitSlot();
+     return state != AwdlState::Off || bringupDue() || rxFilterMask != 0u || mgmtInFlight > 0 || dataWmiInFlight > 0;
    }
-@@ -673,6 +735,11 @@ struct WifiAwdlBridge {
+ 
+@@ -731,6 +793,11 @@ struct WifiAwdlBridge {
        ++stats.rx_data;
        if (view.strippedRfc1042) ++stats.rx_rfc1042_stripped;
        if (view.fromAmsdu) ++rxAmsduSubframes;
@@ -213,7 +214,7 @@ index 17c2d02..2e3dd61 100644
        if (io.onRxData) {
          sm8750_wifi_awdl_rx_data dmeta{};
          macCopy(dmeta.dst_mac, view.dstMac);
-@@ -697,11 +764,26 @@ struct WifiAwdlBridge {
+@@ -755,12 +822,27 @@ struct WifiAwdlBridge {
    }
  
    // ---- Main ladder step (non-blocking, bounded work per call) ----
@@ -222,6 +223,7 @@ index 17c2d02..2e3dd61 100644
 +            const AwdlStaCoex &staCoex = AwdlStaCoex{})
    {
      lastStepMs = nowMs;
+     if (state == AwdlState::Off && !bringupDue()) dropQueued();   // awdl0 may be up, and send, with AWDL off
      if (!radioReady || !dmaReady || !io.sendWmi) return;
  
 +    const bool activeSession = sessionActive(nowMs);
@@ -241,10 +243,10 @@ index 17c2d02..2e3dd61 100644
      // 1. Drain any new HTT peer map/unmap events into our deterministic peer table.
      if (htt) {
        const uint32_t cur = htt->peerEvents;
-@@ -740,6 +822,16 @@ struct WifiAwdlBridge {
+@@ -799,6 +881,16 @@ struct WifiAwdlBridge {
        // Retry restoring FP-only HTT RX filters per radio if teardown could not send both commands.
        if (rxFilterMask != 0u) syncRxFilter(io, false);
-       if (!desiredEnabled || shuttingDown || vdevDeleteStuck) return;
+       if (!bringupDue() || nowMs < bringupBackoffUntilMs) return;
 +      if (heavySta) {
 +        if (staBackoffUntilMs == 0) staBackoffUntilMs = nowMs + staGapMs;
 +        if (nowMs < staBackoffUntilMs) {
@@ -255,10 +257,10 @@ index 17c2d02..2e3dd61 100644
 +        staVisitUntilMs = nowMs + kAwdlStaVisitWindowMs;
 +        staYielding = false;
 +      }
-       if (bringupFailures >= kAwdlMaxBringupFailures || nowMs < bringupBackoffUntilMs) return;
        uint8_t macOr = 0;
        for (unsigned i = 0; i < 6; ++i) macOr |= desiredSelfMac[i];
-@@ -887,6 +979,16 @@ struct WifiAwdlBridge {
+       if (!macOr) return;
+@@ -966,6 +1058,16 @@ struct WifiAwdlBridge {
          enterState(AwdlState::TeardownPeers, nowMs);
          return;
        }
@@ -272,15 +274,16 @@ index 17c2d02..2e3dd61 100644
 +          return;
 +        }
 +      }
-       if (rxFilterMask != kAwdlRxFilterAllRadios) syncRxFilter(io, true);
+       if (peerHeard && rxFilterMask != kAwdlRxFilterAllRadios) syncRxFilter(io, true);
        if (configDirty) {
          configDirty = false;
-@@ -904,10 +1006,11 @@ struct WifiAwdlBridge {
+@@ -983,11 +1085,12 @@ struct WifiAwdlBridge {
          }
        }
        // At most one WMI command per ladder turn so we never exhaust the 2-credit HTC endpoint.
 +      const uint32_t minSyncMs = quietSta ? kAwdlStaQuietSyncMs : 0u;
-       bool wmiUsed = processPeerCommands(io);
+       bool wmiUsed = processPeerCommands(io, nowMs);
+       if (!wmiUsed && activeVdevType == kWmiVdevTypeAp) wmiUsed = stepHwPeers(io, nowMs, false);
        if (!wmiUsed) wmiUsed = drainActions(io, nowMs, hostUs);
 -      if (!wmiUsed) wmiUsed = maybeSendMifTemplate(io, nowMs, hostUs);
 -      if (!wmiUsed) wmiUsed = maybeSendSyncTemplate(io, nowMs, hostUs);
@@ -289,7 +292,7 @@ index 17c2d02..2e3dd61 100644
        drainData(io, nowMs, wmiUsed);
        break;
      }
-@@ -1522,7 +1625,7 @@ struct WifiAwdlBridge {
+@@ -1853,7 +1956,7 @@ struct WifiAwdlBridge {
      return true;
    }
  
@@ -298,7 +301,7 @@ index 17c2d02..2e3dd61 100644
    {
      if (!desiredSyncEnabled || mifTemplateLen < 40 || nowMs < nextMifTxMs) return false;
      if (mifTemplateLen > kAwdlMgmtBufBytes || mifTemplateLen > sizeof txScratch) return false;
-@@ -1533,12 +1636,13 @@ struct WifiAwdlBridge {
+@@ -1864,12 +1967,13 @@ struct WifiAwdlBridge {
      stampAwdlActionTiming(txScratch, mifTemplateLen, nextSeq, hostUs);
      if (!submitMgmtFrame(io, txScratch, mifTemplateLen, activeFreq, nowMs)) return false;
      mgmtSeq = nextSeq;
@@ -315,7 +318,7 @@ index 17c2d02..2e3dd61 100644
    {
      if (!desiredSyncEnabled || syncTemplateLen < 40 || nowMs < nextSyncTxMs) return false;
      if (syncTemplateLen > kAwdlMgmtBufBytes || syncTemplateLen > sizeof txScratch) return false;
-@@ -1549,7 +1653,8 @@ struct WifiAwdlBridge {
+@@ -1880,7 +1984,8 @@ struct WifiAwdlBridge {
      stampAwdlActionTiming(txScratch, syncTemplateLen, nextSeq, hostUs);
      if (!submitMgmtFrame(io, txScratch, syncTemplateLen, activeFreq, nowMs)) return false;
      mgmtSeq = nextSeq;
@@ -326,10 +329,10 @@ index 17c2d02..2e3dd61 100644
    }
  
 diff --git a/xnu-kit/drivers/soc/wifi/Sm8750Wifi/tests/awdl_bridge_host.cpp b/xnu-kit/drivers/soc/wifi/Sm8750Wifi/tests/awdl_bridge_host.cpp
-index 6ad8808..f4f73f7 100644
+index 003f6fd..acc516c 100644
 --- a/xnu-kit/drivers/soc/wifi/Sm8750Wifi/tests/awdl_bridge_host.cpp
 +++ b/xnu-kit/drivers/soc/wifi/Sm8750Wifi/tests/awdl_bridge_host.cpp
-@@ -963,6 +963,123 @@ static void testUnicastNoAckRetryAndAmsduRx()
+@@ -1000,6 +1000,122 @@ static void testUnicastNoAckRetryAndAmsduRx()
    std::free(mem);
  }
  
@@ -356,12 +359,11 @@ index 6ad8808..f4f73f7 100644
 +  assert(awdlIsSessionPayload(unicastMac, 0x86ddu, udp6, sizeof udp6));
 +
 +  // 2. Bulk off-channel STA traffic suspends Running AWDL VDEV 1 and enforces 8 s home backoff.
-+  void *mem = std::aligned_alloc(4096, 256 * 1024);
++  uint8_t *mem = static_cast<uint8_t *>(std::aligned_alloc(4096, 256 * 1024));
 +  assert(mem != nullptr);
-+  Arena arena = {};
-+  arena.va = static_cast<uint8_t *>(mem);
-+  arena.bus = 0x90000000ull;
-+  arena.bytes = 256 * 1024;
++  std::memset(mem, 0, 256 * 1024);
++  Arena arena;
++  arenaInit(arena, mem, 0x90000000ull, 256 * 1024);
 +  auto *bridge = new WifiAwdlBridge();
 +  assert(bridge->initDma(arena));
 +  bridge->setRadioReady(true, 2, 0);
@@ -452,13 +454,15 @@ index 6ad8808..f4f73f7 100644
 +
  }  // namespace
  
- int main()
-@@ -973,6 +1090,7 @@ int main()
+ // The ladder's thread sleeps until something happens unless needsFastWake(): frames that no vdev will ever send must not count.
+@@ -1204,8 +1320,9 @@ int main()
    testAuditSafetyGuards();
    testMifTemplateSchedule();
    testUnicastNoAckRetryAndAmsduRx();
--  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
 +  testStaFirstCoexBackoffAndSessionWake();
-+  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, STA-first coex, and teardown PASS");
+   testQueuedFramesWithoutAVdev();
+   testApRawTclBatchedTxAndPeerLifecycle();
+-  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, AP RAW TCL batched TX, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
++  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, AP RAW TCL batched TX, A-MSDU RX, RX filter retry, timeouts, audit guards, STA-first coex, and teardown PASS");
    return 0;
  }

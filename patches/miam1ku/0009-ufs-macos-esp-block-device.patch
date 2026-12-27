@@ -1,0 +1,357 @@
+diff --git a/xnu-kit/drivers/common/ramblock/NativeRamBlock.cpp b/xnu-kit/drivers/common/ramblock/NativeRamBlock.cpp
+index 49cd74e..ed7b022 100644
+--- a/xnu-kit/drivers/common/ramblock/NativeRamBlock.cpp
++++ b/xnu-kit/drivers/common/ramblock/NativeRamBlock.cpp
+@@ -55,6 +55,12 @@ uint8_t native_ram_block_seed_sha256[32];
+ // Optional persistence of the changed pages through a board-provided store window (see PersistOverlay.h). All weak: a build
+ // without the provider keeps the volatile disk.
+ unsigned native_ufs_store_mode(void);
++// macos_esp (NativeUfs.cpp, native-ufs-esp=1): the ESP slice of LUN 0 as a block device (BaldurEspBlock below). Weak imports so
++// a build without the provider links and simply publishes no ESP disk.
++int native_ufs_esp_info(uint64_t *blocks) __attribute__((weak_import));
++int native_ufs_esp_read(uint64_t rel, uint32_t blocks, void *dst) __attribute__((weak_import));
++int native_ufs_esp_write(uint64_t rel, uint32_t blocks, const void *src) __attribute__((weak_import));
++int native_ufs_esp_sync(void) __attribute__((weak_import));
+ int native_ufs_store_open(uint64_t, uint64_t *, const char **);
+ int native_ufs_store_header(void *, uint64_t *);
+ int native_ufs_store_read(uint64_t, uint32_t, void *);
+@@ -929,6 +935,89 @@ public:
+ };
+ OSDefineMetaClassAndStructors(NativeProjectDisk, IOBlockStorageDevice)
+ 
++// macos_esp (NativeUfs.cpp, native-ufs-esp=1): the ESP slice of LUN 0, the FAT32 volume macOS boots from, as a block device of
++// its own (a sibling of the Data disk and the project image under the same provider). 4096-byte sectors: the ESP is FAT32
++// formatted with 4 KiB logical sectors. Reads and writes go through native_ufs_esp_read/write, confined to the partition by
++// NativeUfs (gAllowedEsp). Nothing outside that slice is reachable from this disk.
++class BaldurEspBlock : public IOBlockStorageDevice {
++  OSDeclareDefaultStructors(BaldurEspBlock)
++  static constexpr uint32_t kChunkBlocks = 64;   // 256 KiB bounce per command (hostRead4k/hostWrite4k take <= 256 blocks)
++  uint64_t fBlocks = 0;
++public:
++  bool setBlocks(uint64_t blocks) { fBlocks = blocks; return blocks != 0; }
++  IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
++  IOReturn doFormatMedia(UInt64) override { return kIOReturnUnsupported; }
++  UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
++  char *getVendorString() override { return const_cast<char *>("Baldur"); }
++  char *getProductString() override { return const_cast<char *>("macos_esp"); }
++  char *getRevisionString() override { return const_cast<char *>("1.0"); }
++  char *getAdditionalDeviceInfoString() override { return const_cast<char *>("LUN 0 macos_esp, 4096-byte sectors"); }
++  IOReturn reportBlockSize(UInt64 *value) override { *value = 4096; return kIOReturnSuccess; }
++  IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
++  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = fBlocks ? fBlocks - 1 : 0; return kIOReturnSuccess; }
++  IOReturn reportMediaState(bool *present, bool *changed) override {
++    *present = fBlocks != 0; if (changed) *changed = false; return kIOReturnSuccess;
++  }
++  IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
++  IOReturn reportWriteProtection(bool *value) override { *value = false; return kIOReturnSuccess; }
++  IOReturn doSynchronizeCache() override {
++    if (!native_ufs_esp_sync) return kIOReturnNotReady;
++    return native_ufs_esp_sync() ? kIOReturnSuccess : kIOReturnIOError;
++  }
++  IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) override { return doSynchronizeCache(); }
++  IOReturn getWriteCacheState(bool *value) override { *value = true; return kIOReturnSuccess; }
++  IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
++  IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
++      IOStorageAttributes *, IOStorageCompletion *completion) override;
++};
++OSDefineMetaClassAndStructors(BaldurEspBlock, IOBlockStorageDevice)
++
++IOReturn BaldurEspBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
++    IOStorageAttributes *, IOStorageCompletion *completion)
++{
++  if (!buffer || !completion || !completion->action || !count || block >= fBlocks || count > fBlocks - block ||
++      buffer->getLength() < count * 4096ULL) return kIOReturnBadArgument;
++  const bool write = buffer->getDirection() == kIODirectionOut;
++  if (!write && buffer->getDirection() != kIODirectionIn) return kIOReturnBadArgument;
++  if (!native_ufs_esp_read || !native_ufs_esp_write) return kIOReturnNotReady;
++  uint8_t *bounce = static_cast<uint8_t *>(IOMallocAligned(kChunkBlocks * 4096ULL, 4096));
++  if (!bounce) return kIOReturnNoMemory;
++  IOReturn status = kIOReturnSuccess;
++  uint64_t done = 0;
++  while (done < count) {
++    const uint32_t n = count - done > kChunkBlocks ? kChunkBlocks : static_cast<uint32_t>(count - done);
++    const IOByteCount at = static_cast<IOByteCount>(done * 4096ULL);
++    const IOByteCount len = static_cast<IOByteCount>(n) * 4096ULL;
++    if (write) {
++      if (buffer->readBytes(at, bounce, len) != len) { status = kIOReturnError; break; }
++      if (!native_ufs_esp_write(block + done, n, bounce)) { status = kIOReturnIOError; break; }
++    } else {
++      if (!native_ufs_esp_read(block + done, n, bounce)) { status = kIOReturnIOError; break; }
++      if (buffer->writeBytes(at, bounce, len) != len) { status = kIOReturnError; break; }
++    }
++    done += n;
++  }
++  IOFreeAligned(bounce, kChunkBlocks * 4096ULL);
++  IOStorage::complete(completion, status, done * 4096ULL);
++  return kIOReturnSuccess;
++}
++
++static void publishEspBlock(IOService *provider, uint64_t blocks)
++{
++  BaldurEspBlock *disk = OSTypeAlloc(BaldurEspBlock);
++  bool attached = false;
++  if (disk && disk->init(nullptr) && disk->setBlocks(blocks) && (attached = disk->attach(provider)) && disk->start(provider)) {
++    markInternalStorage(disk, "UFS");
++    disk->registerService();
++    IOLog("NativeRamBlock: macos_esp %llu blocks of 4096 bytes (native-ufs-esp=1) published as a block device\n", blocks);
++    disk->release();
++    return;
++  }
++  IOLog("NativeRamBlock: macos_esp: the block device could not be published\n");
++  if (attached) disk->detach(provider);
++  if (disk) disk->release();
++}
++
+ // The attached and started disk, not yet registered; nullptr (and a log line) when the bytes are no packed disk.
+ static IOService *prepareProjectDisk(IOService *provider, const uint8_t *image, uint64_t bytes)
+ {
+@@ -969,6 +1058,18 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
+     const char *why = nullptr;
+     if (native_ufs_store_result(&why) < 0) ram->storeUnavailable(why ? why : "native-ufs-root=0");
+   }
++  // macos_esp (native-ufs-esp=1): NativeUfs has parsed the GPT by the time NativeUfsRoot is published (the wait above when the
++  // store is on; otherwise wait for it here). Nothing is published when native-ufs-esp is not set.
++  if (native_ufs_esp_info) {
++    if (!native_ufs_store_mode()) {
++      if (OSDictionary *matching = IOService::resourceMatching("NativeUfsRoot")) {
++        if (IOService *resources = IOService::waitForMatchingService(matching)) resources->release();
++        matching->release();
++      }
++    }
++    uint64_t espBlocks = 0;
++    if (native_ufs_esp_info(&espBlocks) && espBlocks) publishEspBlock(ram, espBlocks);
++  }
+   ram->attachStore();
+   ram->joinPower();   // UniXNU-piano: native-ufs-suspend=1 with the store open read-write (PowerHold.h); else nothing
+   ram->registerService();
+diff --git a/xnu-kit/drivers/soc/ufs/Baldur.h b/xnu-kit/drivers/soc/ufs/Baldur.h
+index 2a06322..aa461e5 100644
+--- a/xnu-kit/drivers/soc/ufs/Baldur.h
++++ b/xnu-kit/drivers/soc/ufs/Baldur.h
+@@ -42,4 +42,6 @@ constexpr unsigned kUfsStream = 0x60;
+ constexpr unsigned kUfsSpi = 265;
+ // The partition that holds the system disk (Apple APFS type). Nothing else on the device is written.
+ constexpr char kMacosName[] = "macos";
++// The ESP partition beside it (GPT name, EFI system type): only exposed when native-ufs-esp=1 arms the whitelist.
++constexpr char kEspName[] = "macos_esp";
+ #endif
+diff --git a/xnu-kit/drivers/soc/ufs/NativeUfs.cpp b/xnu-kit/drivers/soc/ufs/NativeUfs.cpp
+index 844a31d..79fcd91 100644
+--- a/xnu-kit/drivers/soc/ufs/NativeUfs.cpp
++++ b/xnu-kit/drivers/soc/ufs/NativeUfs.cpp
+@@ -1133,6 +1133,15 @@ static unsigned storeMode (void)
+   }
+   return static_cast<unsigned> (cached);
+ }
++static unsigned espMode (void)
++{
++  static int cached = -1;
++  if (cached < 0) {
++    uint32_t value = 0;
++    cached = PE_parse_boot_argn ("native-ufs-esp", &value, sizeof (value)) && value == 1 ? 1 : 0;
++  }
++  return static_cast<unsigned> (cached);
++}
+ }
+ 
+ extern "C" unsigned native_ufs_store_mode (void) { return storeMode (); }
+@@ -1321,6 +1330,45 @@ extern "C" int native_ufs_store_sync (void)
+   return ok;
+ }
+ 
++// ---- macos_esp: the ESP the macOS boot files live on (native-ufs-esp=1) --------------------------------------------
++// Armed only by native-ufs-esp=1. The range is the LUN 0 GPT partition named macos_esp (RootLayout.h: 64 MiB..2 GiB, not
++// overlapping macos): 4096-byte blocks, reads and writes confined to gAllowedEsp, plus SYNCHRONIZE CACHE. Anything outside
++// the range is refused (espRange: kIOReturnNotPermitted; the exported wrappers return 0). No other LUN or range is reachable.
++static IOReturn espRange (uint64_t rel, uint32_t blocks)
++{
++  if (espMode () != 1 || !layoutReady () || !gHost.ready) return kIOReturnNotReady;
++  if (!gAllowedEsp.first) return kIOReturnNotPermitted;
++  const uint64_t total = gAllowedEsp.last - gAllowedEsp.first + 1;
++  if (!blocks || rel >= total || blocks > total - rel) return kIOReturnNotPermitted;
++  if (!ufsRangeFitsRead10 (gAllowedEsp.first + rel, blocks)) return kIOReturnNotPermitted;
++  return kIOReturnSuccess;
++}
++
++extern "C" int native_ufs_esp_info (uint64_t *blocks)
++{
++  if (!blocks || espMode () != 1 || !layoutReady () || !gAllowedEsp.first) return 0;
++  *blocks = gAllowedEsp.last - gAllowedEsp.first + 1;
++  return 1;
++}
++
++extern "C" int native_ufs_esp_read (uint64_t rel, uint32_t blocks, void *dst)
++{
++  if (!dst || espRange (rel, blocks) != kIOReturnSuccess) return 0;
++  return hostRead4k (0, gAllowedEsp.first + rel, blocks, dst) == kIOReturnSuccess ? 1 : 0;
++}
++
++extern "C" int native_ufs_esp_write (uint64_t rel, uint32_t blocks, const void *src)
++{
++  if (!src || espRange (rel, blocks) != kIOReturnSuccess) return 0;
++  return hostWrite4k (0, gAllowedEsp.first + rel, blocks, src, true) == kIOReturnSuccess ? 1 : 0;
++}
++
++extern "C" int native_ufs_esp_sync (void)
++{
++  if (espMode () != 1 || !layoutReady () || !gAllowedEsp.first) return 0;
++  return hostSyncCache () == kIOReturnSuccess ? 1 : 0;
++}
++
+ // Unmap of the store's freed pages (RootUnmap.h). native_ufs_store_unmap_open asks LUN 0, once the window is open read-write, what
+ // Linux's sd asks it: READ CAPACITY(16), the Block Limits and the Logical Block Provisioning VPD pages. When the LU supports UNMAP
+ // it returns 1 with the blocks per command in *maxBlocks, and native_ufs_store_unmap may then unmap the window's blocks from `floor`
+@@ -2027,6 +2075,7 @@ bool NativeUfs::startRoot (IOService *provider)
+   publishUnitSeed (layout);
+   native_ufs_root_step = 3;
+   gAllowedData = layout.macos;
++  if (layout.esp.first && espMode () == 1) gAllowedEsp = layout.esp;   // native-ufs-esp=1 arms the macos_esp window
+   gStoreGeometry = { layout.gptEntriesLba, layout.gptHeaderCrc, layout.gptEntriesCrc, layout.gptEntryCount };
+   if (!IOService::start (provider)) {
+     rootDiagnosticFailure ("IOService start failed");
+diff --git a/xnu-kit/drivers/soc/ufs/RootCommands.h b/xnu-kit/drivers/soc/ufs/RootCommands.h
+index 6824dbb..3c0c4e4 100644
+--- a/xnu-kit/drivers/soc/ufs/RootCommands.h
++++ b/xnu-kit/drivers/soc/ufs/RootCommands.h
+@@ -101,6 +101,7 @@ struct PartitionRange {
+ // Published only after the complete LUN 0 GPT has been validated and its macos partition found.
+ static PartitionRange gAllowedData;
+ static PartitionRange gAllowedDiag;
++static PartitionRange gAllowedEsp;   // macos_esp: armed only by native-ufs-esp=1 (RootLayout's GPT name), LUN 0 only
+ static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
+ // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
+ static uint64_t gStoreUnmapFloor;
+@@ -148,14 +149,14 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
+           !baldur_slot::lun4WriteAllowed (armed, gLun4GptRanges, lba, blocks)) {
+         return kIOReturnNotWritable;
+       }
+-    } else if (slot.ucd[2] != 0 || storeMode () != 2) {
++    } else if (slot.ucd[2] != 0) {
+       return kIOReturnNotWritable;
+     } else if (cdb[0] == 0x42) {
+       // UNMAP (RootUnmap.h): its blocks are named in the parameter list, which is sent from the slot's data area (never a caller's
+       // pages: what is checked here is what the controller sends), and they must lie in the window's page area.
+       uint64_t lba = 0;
+       uint32_t blocks = 0;
+-      if (prds || !gStoreUnmapFloor ||
++      if (storeMode () != 2 || prds || !gStoreUnmapFloor ||
+           !ufsUnmapAllowed (cdb, slot.data, dataBytes, gStoreRegionFirst + gStoreUnmapFloor, gStoreRegionFirst + gStoreRegionBlocks,
+                             &lba, &blocks) ||
+           !gAllowedData.contains (lba, blocks)) return kIOReturnNotWritable;
+@@ -163,11 +164,12 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
+       const uint64_t lba = (uint32_t (cdb[2]) << 24) | (uint32_t (cdb[3]) << 16) |
+                            (uint32_t (cdb[4]) << 8) | cdb[5];
+       const uint32_t blocks = (uint32_t (cdb[7]) << 8) | cdb[8];
+-      const bool inStore = gAllowedData.contains (lba, blocks) && lba >= gStoreRegionFirst &&
++      const bool inStore = storeMode () == 2 && gAllowedData.contains (lba, blocks) && lba >= gStoreRegionFirst &&
+                            lba - gStoreRegionFirst < gStoreRegionBlocks &&
+                            blocks <= gStoreRegionBlocks - (lba - gStoreRegionFirst);
+-      const bool inDiag = gAllowedDiag.contains (lba, blocks);
+-      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || !(inStore || inDiag)) return kIOReturnNotWritable;
++      const bool inDiag = storeMode () == 2 && gAllowedDiag.contains (lba, blocks);
++      const bool inEsp = gAllowedEsp.contains (lba, blocks);   // macos_esp: GA in the GPT name, no store window needed
++      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || !(inStore || inDiag || inEsp)) return kIOReturnNotWritable;
+     }
+ #else
+     return kIOReturnNotWritable;
+@@ -750,7 +752,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+   return kIOReturnNotWritable;
+ #else
+   if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
+-      !(gAllowedData.contains (lba, blocks) || gAllowedDiag.contains (lba, blocks))) {
++      !(gAllowedData.contains (lba, blocks) || gAllowedDiag.contains (lba, blocks) || gAllowedEsp.contains (lba, blocks))) {
+     return kIOReturnBadArgument;
+   }
+   bool pooled;
+@@ -971,7 +973,7 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
+ #if !NATIVE_UFS_DATA_WRITES
+     return kIOReturnNotWritable;
+ #else
+-    if (!gAllowedData.contains (lba, blocks)) return kIOReturnNotWritable;
++    if (!gAllowedData.contains (lba, blocks) && !gAllowedEsp.contains (lba, blocks)) return kIOReturnNotWritable;
+ #endif
+   }
+   const uint32_t dataBytes = blocks * 4096U;
+diff --git a/xnu-kit/drivers/soc/ufs/RootLayout.h b/xnu-kit/drivers/soc/ufs/RootLayout.h
+index 47e9ce3..dbd0c59 100644
+--- a/xnu-kit/drivers/soc/ufs/RootLayout.h
++++ b/xnu-kit/drivers/soc/ufs/RootLayout.h
+@@ -6,9 +6,11 @@
+ // ---- LUN 0 GPT: the macos partition, which holds the system disk's store ------------------------------------------------
+ struct StoreLayout {
+   PartitionRange macos;                   // 4096-byte LBAs on LUN 0
++  PartitionRange esp;                     // macos_esp (GPT name; 64 MiB..2 GiB; empty when absent), see espGuid
+   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
+   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
+   uint8_t macosGuid[16];                  // UniquePartitionGUID, as stored (BaldurUnitSeed.h)
++  uint8_t espGuid[16];                    // UniquePartitionGUID of macos_esp, as stored
+ };
+ 
+ // UniXNU-piano: allocated in NativeUfs::start (k27 links native kexts into gaps of the kernel collection, where a 128 KiB
+@@ -121,6 +123,16 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
+     IOLog ("NativeUfs: GPT LUN0 entry=%u name=%s type=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x first=%llu last=%llu\n",
+            index + 1, label, le32 (entry), entry[4] | (entry[5] << 8), entry[6] | (entry[7] << 8),
+            entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14], entry[15], entryFirst, entryLast);
++    if (!strcmp (label, kEspName)) {
++      // The ESP the macOS boot files live on: the name on our own GPT, 64 MiB..2 GiB, never
++      // the system disk (the overlap check above already rejects any range shared with macos).
++      const uint64_t blocks = entryLast - entryFirst + 1;
++      // A malformed or repeated macos_esp is skipped, never fatal: the system disk still works without the window.
++      if (blocks < (64ULL << 20) / 4096 || blocks > (2ULL << 30) / 4096 || layout->esp.first) continue;
++      layout->esp = { entryFirst, entryLast };
++      memcpy (layout->espGuid, entry + 16, sizeof (layout->espGuid));
++      continue;
++    }
+     if (memcmp (entry, apfs, sizeof (apfs)) || strcmp (label, kMacosName)) continue;
+     if (layout->macos.first) {
+       *why = "duplicate macos partition";
+diff --git a/xnu-kit/drivers/soc/ufs/tests/root_publication.cpp b/xnu-kit/drivers/soc/ufs/tests/root_publication.cpp
+index 4ac9f97..7d6c955 100644
+--- a/xnu-kit/drivers/soc/ufs/tests/root_publication.cpp
++++ b/xnu-kit/drivers/soc/ufs/tests/root_publication.cpp
+@@ -151,6 +151,8 @@ void testTabletLayout ()
+   assert (gLogLines - lines == gpt.parts.size ());  // one console line per used entry
+   assert (found.layout.macos.first == 98254848 && found.layout.macos.last == 124196858);
+   assert (gRootDiagnostic.first == 98254848 && gRootDiagnostic.last == 124196858);
++  // The macos_esp partition beside it (the native-ufs-esp=1 window): GPT name, 1 GiB here.
++  assert (found.layout.esp.first == 97990656 && found.layout.esp.last == 98252799);
+   // The persistent store compares these GPT facts before and after it writes.
+   assert (found.layout.gptEntriesLba == 2 && found.layout.gptEntryCount == 128);
+   assert (found.layout.gptHeaderCrc == le32 (gBlocks[1].data () + 16));
+@@ -191,6 +193,23 @@ void testNoSystemDisk ()
+   assert (refused (gpt, "no macos partition"));
+ }
+ 
++void testEspLayout ()
++{
++  Gpt gpt;
++  Found found = find (gpt);
++  assert (found.ok && found.layout.esp.first == 97990656 && found.layout.esp.last == 98252799);
++  // Without a macos_esp partition (an older layout) the system disk still works: no window.
++  gpt = {};
++  gpt.parts.erase (gpt.parts.begin () + 4);
++  found = find (gpt);
++  assert (found.ok && found.layout.macos.first == 98254848 && !found.layout.esp.first);
++  // Outside 64 MiB..2 GiB the partition is not exposed (and never fails the layout).
++  gpt = {};
++  gpt.parts[4] = {kEsp, 97990656, 97990656 + (32ULL << 20) / 4096 - 1, "macos_esp"};
++  found = find (gpt);
++  assert (found.ok && !found.layout.esp.first);
++}
++
+ void testEntryCount ()
+ {
+   // Every entry of the declared count is searched, in each of the four entry blocks.
+@@ -304,10 +323,12 @@ int main ()
+   assert (rootCrc32 (reinterpret_cast<const uint8_t *> ("123456789"), 9) == 0xcbf43926U);
+   assert (crc32 (reinterpret_cast<const uint8_t *> ("123456789"), 9) == 0xcbf43926U);
+   assert (!strcmp (kMacosName, "macos"));
++  assert (!strcmp (kEspName, "macos_esp"));
+   // The scratch the driver allocates; the parser reads at most four blocks (128 entries) into it.
+   std::vector<uint8_t> scratch (4 * 4096);
+   gScratch = scratch.data ();
+   testTabletLayout ();
++  testEspLayout ();
+   testNoSystemDisk ();
+   testEntryCount ();
+   testDuplicate ();

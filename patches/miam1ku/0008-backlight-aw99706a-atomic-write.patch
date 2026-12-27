@@ -1,0 +1,63 @@
+diff --git a/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp b/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp
+index f62647d..ebba760 100644
+--- a/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp
++++ b/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp
+@@ -124,6 +124,12 @@ struct Lamp {
+         const uint8_t tx[] = {reg, value};
+         return bus.write(addr, tx, sizeof(tx)) == I2c::ok;
+     }
++    // One burst: register pointer + two data bytes (AW99706A CFG4/CFG5 as a single 16-bit brightness word).
++    bool write2(uint8_t reg, uint8_t first, uint8_t second) {
++        ensureMuxed();
++        const uint8_t tx[] = {reg, first, second};
++        return bus.write(addr, tx, sizeof(tx)) == I2c::ok;
++    }
+     bool read(uint8_t reg, uint8_t &value) {
+         ensureMuxed();
+         return bus.writeRead(addr, &reg, 1, &value, 1) == I2c::ok;
+@@ -202,6 +208,8 @@ class BaldurBacklight : public IOService {
+     bool pmJoined = false;
+     bool baldurMode = false;
+     uint8_t baldurOnCfgD = 0xf8u;
++    uint8_t awCfgD = 0;                 // last CFGD written to the AW99706A (0x0D is written only on a change)
++    bool awCfgDKnown = false;
+     baldurbacklight::PolicyState policy{};
+     uint64_t failures = 0;
+     static void applyCall(thread_call_param_t self, thread_call_param_t);
+@@ -298,20 +306,30 @@ bool BaldurBacklight::baldurSyncNow(Lamp::State readback[2], bool *okOut) {
+         uint8_t rb4 = 0, rb5 = 0, rbD = 0;
+         for (unsigned attempt = 0; attempt <= 2u; ++attempt) {
+             bool wrOk = false;
+-            if (!on || code == 0u) {
+-                wrOk = lamps[0].write(0x0du, 0x00u) && lamps[0].write(0x04u, 0x00u) && lamps[0].write(0x05u, 0x00u);
++            const bool expectOn = on && code != 0u;
++            // CFG4 (MSB [3:0]) and CFG5 (LSB [7:0]) are one 2-byte burst: one transaction per brightness update,
++            // so crossing a 256 level boundary can never put the mixed (old, new) word on the panel. CFGD (0x0D)
++            // is written only when the on/off state changes (and on a retry); the brightness word repeats every time.
++            if (!expectOn) {
++                wrOk = true;
++                if (attempt || !awCfgDKnown || awCfgD != 0u) {
++                    wrOk = lamps[0].write(0x0du, 0x00u);
++                    if (wrOk) { awCfgD = 0u; awCfgDKnown = true; }
++                }
++                wrOk = wrOk && lamps[0].write2(0x04u, 0x00u, 0x00u);
+             } else {
+                 unsigned code12 = code;
+                 if (code12 < baldurbacklight::kBaldurMinCode12) code12 = baldurbacklight::kBaldurMinCode12;
+                 if (code12 > baldurbacklight::kBaldurMaxCode12) code12 = baldurbacklight::kBaldurMaxCode12;
+-                wrOk = lamps[0].write(0x04u, uint8_t((code12 >> 8) & 0x0fu)) &&
+-                       lamps[0].write(0x05u, uint8_t(code12 & 0xffu)) &&
+-                       lamps[0].write(0x0du, baldurOnCfgD);
++                wrOk = lamps[0].write2(0x04u, uint8_t((code12 >> 8) & 0x0fu), uint8_t(code12 & 0xffu));
++                if (wrOk && (attempt || !awCfgDKnown || awCfgD != baldurOnCfgD)) {
++                    wrOk = lamps[0].write(0x0du, baldurOnCfgD);
++                    if (wrOk) { awCfgD = baldurOnCfgD; awCfgDKnown = true; }
++                }
+             }
+             lamps[0].finishBurst();
+             if (wrOk && baldurReadAw(readback[0], rb4, rb5, rbD)) {
+                 readback[1] = readback[0];
+-                const bool expectOn = on && code != 0u;
+                 if (bool(rbD & 0x80u) == expectOn) {
+                     done = true;
+                     break;

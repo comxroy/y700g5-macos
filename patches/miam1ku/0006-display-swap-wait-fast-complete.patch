@@ -1,0 +1,226 @@
+diff --git a/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
+index c3fbb2a..9ec54e7 100644
+--- a/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
++++ b/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
+@@ -2194,8 +2194,12 @@ IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapI
+ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned int swapID, unsigned int options, unsigned int timeout)
+ {
+     IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
++    // System or API power off means the display is going (or gone) even while kHardwarePowered still reads on: the power
++    // change gate in do_power_state_change_gated runs later than set_all_layers_to_null's swap_wait.
+     const bool offline = (__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u) != 0 &&
+-                         __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0;
++                         (__atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0 ||
++                          __atomic_load_n(&at<uint32_t>(this, kSystemPowerState), __ATOMIC_ACQUIRE) == 0 ||
++                          __atomic_load_n(&at<uint32_t>(this, kAPIPowerState), __ATOMIC_ACQUIRE) == 0);
+     if (!waitLock || offline || gopswap::isPowerWaitOption(options)) {
+         const IOReturn familyResult = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
+         BALDUR_TRACE(fTrace, kBaldurTraceSwapWait, swapID, goprefresh::packSwapWaitB(familyResult, familyResult),
+@@ -2219,20 +2223,24 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
+     uint64_t deadlineAbs = 0;   // timeout 0: none, as the family
+     if (timeout)
+         clock_interval_to_deadline(timeout, kMillisecondScale, &deadlineAbs);
++    uint32_t lastDone = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
+     for (;;) {
+         if (fSwapWaitStopping) {
+             result = kIOReturnOffline;
+             break;
+         }
+         if ((__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u) != 0 &&
+-            __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0) {
++            (__atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0 ||
++             __atomic_load_n(&at<uint32_t>(this, kSystemPowerState), __ATOMIC_ACQUIRE) == 0 ||
++             __atomic_load_n(&at<uint32_t>(this, kAPIPowerState), __ATOMIC_ACQUIRE) == 0)) {
+             delegateOffline = true;
+             break;
+         }
+         const bool queueActive = anySwapQueueActive() || fSubmittingSwaps != 0;
+         const bool deadlinePassed = deadlineAbs && mach_absolute_time() >= deadlineAbs;
++        lastDone = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
+         const gopswap::WaitDecision decision =
+-            fSwapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive, deadlinePassed);
++            fSwapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive, deadlinePassed, lastDone);
+         if (decision.verdict == gopswap::WaitVerdict::CompleteNow) {
+             fWaitReleased++;
+             result = kIOReturnSuccess;
+@@ -2276,7 +2284,7 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
+     if (delegateOffline)
+         return IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
+ 
+-    const uint32_t lastDone = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
++    lastDone = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
+     BALDUR_TRACE(fTrace, kBaldurTraceSwapWait, swapID, goprefresh::packSwapWaitB(result, result),
+                 goprefresh::packSwapWaitC(lastDone, options));
+     if (unexpectedFailure && (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
+@@ -2852,6 +2860,9 @@ bool NativeGopDisplay::completeInFlight()
+         if (!fInFlight.popDone(done, &e))
+             break;
+         completed = true;
++        // Publish the shrunk count before the family's completion wakes a swap_wait waiter: it reads this count through
++        // queueActive, and finishSwap below runs inside swap_complete_gated before the loop's own store.
++        __atomic_store_n(&fInFlightCount, fInFlight.count, __ATOMIC_RELEASE);
+         uint64_t waited = 0;
+         absolutetime_to_nanoseconds(mach_absolute_time() - e.start, &waited);
+         fDeferred++;
+diff --git a/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp b/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
+index 8ea0673..0309763 100644
+--- a/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
++++ b/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
+@@ -2446,6 +2446,27 @@ void testExternalDpContract()
+     CHECK(std::strcmp(pname, "Baldur External Display") == 0);
+ }
+ 
++// The completion rule the deferred pipeline relies on (GopCompose.h InFlight): swaps complete in the order they were programmed,
++// a younger swap's finished job never retires an older one, and lastSerial() is the newest queued job.
++static void testInFlightCompletionOrder()
++{
++  InFlight<int, 4> f;
++  int a = 1, b = 2, c = 3;
++  CHECK(f.empty() && !f.full() && f.lastSerial() == 0);
++  f.push({&a, 10, 5, 0});
++  f.push({&b, 11, 6, 0});
++  f.push({&c, 12, 7, 0});
++  CHECK(f.lastSerial() == 7 && f.front().id == 10 && !f.full());
++  InFlight<int, 4>::Entry e;
++  CHECK(!f.popDone(4, &e));                          // nothing has finished
++  CHECK(f.popDone(5, &e) && e.id == 10);
++  CHECK(!f.popDone(5, &e) && f.front().id == 11);    // a younger entry needs its own serial
++  CHECK(f.popDone(7, &e) && e.id == 11);             // a newer job's completion retires the head
++  CHECK(f.popDone(7, &e) && e.id == 12);
++  CHECK(f.empty() && f.lastSerial() == 0);
++  CHECK(!f.popDone(99, &e));
++}
++
+ int main()
+ {
+     testExternalDpContract();
+@@ -2465,6 +2486,7 @@ int main()
+   testCompose();
+   testLayers();
+   testJobs();
++  testInFlightCompletionOrder();
+   testPanel();
+   testRefresh();
+   testDamage();
+diff --git a/xnu-kit/drivers/soc/display/SwapChainTimeline.h b/xnu-kit/drivers/soc/display/SwapChainTimeline.h
+index c02ccc3..3155c60 100644
+--- a/xnu-kit/drivers/soc/display/SwapChainTimeline.h
++++ b/xnu-kit/drivers/soc/display/SwapChainTimeline.h
+@@ -163,10 +163,18 @@ struct SwapChainTimeline {
+ 
+     static constexpr uint64_t computeWaitBudgetNs(uint32_t timeoutMs) { return uint64_t(timeoutMs) * kNsPerMs; }
+ 
++    // lastCompletedSwap is the family's own kLastCompletedSwap high-water mark, the second opinion to the timeline's
++    // per-swap bookkeeping. finishSwap runs from notify_swap_done_gated, which the work loop calls before it stores the
++    // in-flight count that a waiter reads through queueActive (and a drop path could finish a swap without our note at
++    // all). A waiter woken in that window sees the queue busy with every submitted swap already retired and would sleep
++    // again for a 5 s slice with nothing left to wake it. A swap is retired when the timeline says so, or when the queue
++    // is quiet and the family's mark has reached the target; "all completed" also completes when nothing is outstanding
++    // any more and the mark has reached the last submit.
+     constexpr WaitDecision evaluate(uint32_t targetSwapID, uint32_t options, uint32_t timeoutMs,
+-                                    uint64_t entryVblankCount, bool queueActive, bool deadlinePassed = false) const
++                                    uint64_t entryVblankCount, bool queueActive, bool deadlinePassed = false,
++                                    uint32_t lastCompletedSwap = 0) const
+     {
+-        WaitDecision out = decide(targetSwapID, options, timeoutMs, entryVblankCount, queueActive);
++        WaitDecision out = decide(targetSwapID, options, timeoutMs, entryVblankCount, queueActive, lastCompletedSwap);
+         if (out.verdict == WaitVerdict::BlockForRetirement && deadlinePassed)
+             out.verdict = WaitVerdict::TimedOut;
+         return out;
+@@ -174,7 +182,7 @@ struct SwapChainTimeline {
+ 
+ private:
+     constexpr WaitDecision decide(uint32_t targetSwapID, uint32_t options, uint32_t timeoutMs,
+-                                  uint64_t entryVblankCount, bool queueActive) const
++                                  uint64_t entryVblankCount, bool queueActive, uint32_t lastCompletedSwap = 0) const
+     {
+         WaitDecision out{};
+         out.vblankCount = vblankCount;
+@@ -194,6 +202,12 @@ private:
+                 out.verdict = WaitVerdict::CompleteNow;
+                 return out;
+             }
++            // The family's mark shows this swap retired although our note was missed: with the queue quiet there is
++            // nothing that could still retire it, so the wait ends now instead of blocking on a wakeup that never comes.
++            if (!queueActive && lastCompletedSwap != 0 && seqAtLeast(lastCompletedSwap, targetSwapID)) {
++                out.verdict = WaitVerdict::CompleteNow;
++                return out;
++            }
+             const bool inFlight = isOutstanding(targetSwapID) ||
+                                   (queueActive && (!hasSubmitted || seqAtLeast(submittedSwapID, targetSwapID)));
+             if (inFlight) {
+@@ -210,8 +224,14 @@ private:
+         }
+ 
+         const bool pipelineIdle = !queueActive && !outstandingCount;
++        // Every submitted swap is finished and the family's mark has reached the last submit. queueActive can still
++        // read busy: the work loop calls notify_swap_done_gated (which notes the finish) before it stores the in-flight
++        // count. Out-of-order completions (a cursor swap at the head of the queue) only matter while something is
++        // outstanding; an empty timeline plus the mark at the last submit retires everything.
++        const bool familyRetiredSubmitted = !outstandingCount && hasSubmitted && lastCompletedSwap != 0 &&
++                                            seqAtLeast(lastCompletedSwap, submittedSwapID);
+         if (mode == kSwapWaitAllCompleted) {
+-            if (pipelineIdle) {
++            if (pipelineIdle || familyRetiredSubmitted) {
+                 out.verdict = WaitVerdict::CompleteNow;
+                 return out;
+             }
+diff --git a/xnu-kit/drivers/soc/display/tests/swap-timeline.cpp b/xnu-kit/drivers/soc/display/tests/swap-timeline.cpp
+index 2479c39..88bf03d 100644
+--- a/xnu-kit/drivers/soc/display/tests/swap-timeline.cpp
++++ b/xnu-kit/drivers/soc/display/tests/swap-timeline.cpp
+@@ -275,6 +275,47 @@ void testConcurrentInFlightWakeup()
+     CHECK(observedTsNs == 816666666ULL);
+ }
+ 
++// The family's kLastCompletedSwap high-water mark (evaluate's lastCompletedSwap): finishSwap runs from
++// notify_swap_done_gated, which the work loop calls before it stores the in-flight count a waiter reads through queueActive.
++// A waiter woken in that window sees the queue busy with every submitted swap already finished; without the mark it would
++// sleep another 5 s slice with nothing left to wake it (the 5.18 s set_all_layers_to_null stall).
++void testFamilyHighWaterMark()
++{
++    SwapChainTimeline tl;
++    tl.noteSubmit(530281u);
++    tl.noteFinished(530281u, 1000ULL);
++    CHECK(tl.outstandingCount == 0);
++
++    // queueActive stale-busy: the timeline alone can only block; the family's mark retires the last submit at once.
++    CHECK(tl.evaluate(0u, kSwapWaitAllCompleted, 0, 0, true).verdict == WaitVerdict::BlockForRetirement);
++    CHECK(tl.evaluate(0u, kSwapWaitAllCompleted, 0, 0, true, false, 530281u).verdict == WaitVerdict::CompleteNow);
++    CHECK(tl.evaluate(0u, kSwapWaitNonBlocking | kSwapWaitAllCompleted, 0, 0, true, false, 530281u).verdict ==
++          WaitVerdict::CompleteNow);
++
++    // A mark behind the last submit keeps the wait blocked.
++    CHECK(tl.evaluate(0u, kSwapWaitAllCompleted, 0, 0, true, false, 530280u).verdict == WaitVerdict::BlockForRetirement);
++    // A newer submit outstanding keeps it blocked too, even with a mark at the previous submit.
++    tl.noteSubmit(530282u);
++    CHECK(tl.evaluate(0u, kSwapWaitAllCompleted, 0, 0, true, false, 530281u).verdict == WaitVerdict::BlockForRetirement);
++
++    // Completions can come out of submission order (a cursor swap finishing before an older frame): while anything is
++    // outstanding the mark never retires an "all completed" wait, whatever the mark reads.
++    SwapChainTimeline outOfOrder;
++    outOfOrder.noteSubmit(10u);
++    outOfOrder.noteSubmit(11u);
++    outOfOrder.noteFinished(11u, 1000ULL);
++    CHECK(outOfOrder.evaluate(0u, kSwapWaitAllCompleted, 0, 0, false, false, 11u).verdict ==
++          WaitVerdict::BlockForRetirement);
++
++    // A swap the timeline still holds outstanding, the queue quiet and the family's mark past it: the wait completes
++    // instead of blocking on a completion that already happened.
++    SwapChainTimeline missed;
++    missed.noteSubmit(42u);
++    CHECK(missed.evaluate(42u, kSwapWaitCompleted, 0, 0, true, false, 42u).verdict == WaitVerdict::BlockForRetirement);
++    CHECK(missed.evaluate(42u, kSwapWaitCompleted, 0, 0, false, false, 42u).verdict == WaitVerdict::CompleteNow);
++    CHECK(missed.evaluate(42u, kSwapWaitCompleted, 0, 0, false, false, 41u).verdict == WaitVerdict::BlockForRetirement);
++}
++
+ }  // namespace
+ 
+ int main()
+@@ -285,5 +326,6 @@ int main()
+     testAbortEvictionAndIdleReconciliation();
+     testOptionsAndBudgetBounds();
+     testConcurrentInFlightWakeup();
++    testFamilyHighWaterMark();
+     return 0;
+ }

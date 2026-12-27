@@ -1,0 +1,80 @@
+diff --git a/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m b/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m
+index 825a139..5f9ea18 100644
+--- a/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m
++++ b/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m
+@@ -272,65 +272,6 @@ static int mpBool(id display, SEL sel, int fallback)
+     return ((BOOL (*)(id, SEL))objc_msgSend)(display, sel) ? 1 : 0;
+ }
+ 
+-static void baldurApplyHiDpiScale(CGDirectDisplayID d)
+-{
+-    int pct = 200;
+-    CFPropertyListRef pref = CFPreferencesCopyAppValue(CFSTR("BaldurScalePercentV2"), CFSTR("org.baldur.osk"));
+-    if (pref) {
+-        if (CFGetTypeID(pref) == CFNumberGetTypeID()) {
+-            int v = 0;
+-            if (CFNumberGetValue((CFNumberRef)pref, kCFNumberIntType, &v) && v >= 100 && v <= 250) pct = v;
+-        }
+-        CFRelease(pref);
+-    }
+-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
+-    if (!cur) return;
+-    const size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
+-    const bool landscape = (cw > ch);
+-    CGDisplayModeRelease(cur);
+-
+-    const double shortTarget = 1904.0 * 100.0 / (double)pct;
+-    const double longTarget  = 3040.0 * 100.0 / (double)pct;
+-    const double tw = landscape ? longTarget : shortTarget;
+-    const double th = landscape ? shortTarget : longTarget;
+-
+-    NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+-    CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
+-    if (!modes) return;
+-
+-    CGDisplayModeRef best = NULL;
+-    double bestDiff = 1e9;
+-    const bool wantNative1x = (pct <= 105);
+-    const CFIndex cnt = CFArrayGetCount(modes);
+-    for (CFIndex i = 0; i < cnt; ++i) {
+-        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+-        const size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
+-        const size_t pw = CGDisplayModeGetPixelWidth(m);
+-        if (wantNative1x) {
+-            if (pw != w) continue;
+-        } else {
+-            if (pw < w * 2) continue;
+-        }
+-        if ((landscape && w <= h) || (!landscape && h <= w)) continue;
+-        const double diff = fabs((double)w - tw) + fabs((double)h - th);
+-        if (diff < bestDiff) {
+-            bestDiff = diff;
+-            best = m;
+-        }
+-    }
+-    if (best && bestDiff < 40.0) {
+-        const size_t bw = CGDisplayModeGetWidth(best), bh = CGDisplayModeGetHeight(best);
+-        if (bw != cw || bh != ch) {
+-            CGDisplayConfigRef cfg = NULL;
+-            if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
+-                CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
+-                CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently);
+-            }
+-        }
+-    }
+-    CFRelease(modes);
+-}
+-
+ static int applyRotation(CGDirectDisplayID d, int degrees, char *why, size_t cap)
+ {
+     if (!gMp.ready) {
+@@ -361,7 +302,8 @@ static int applyRotation(CGDirectDisplayID d, int degrees, char *why, size_t cap
+             if (degreesShown(d) == degrees) break;
+             usleep(15000);
+         }
+-        baldurApplyHiDpiScale(d);
++        // baldurApplyHiDpiScale(d) removed: re-applying a display mode after setOrientation breaks
++        // every later rotation in this process (baldur-osk re-applies the user scale itself).
+         usleep(50000);
+     }
+     if (doFade) {

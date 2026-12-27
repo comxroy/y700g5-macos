@@ -1,0 +1,172 @@
+diff --git a/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h b/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
+index 40203f8..be5d527 100644
+--- a/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
++++ b/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
+@@ -105,7 +105,8 @@ enum {
+     Sm8750ContractStatus, Sm8750ContractPdos0, Sm8750ContractPdos4,
+     Sm8750ContractVerify, Sm8750ContractAck, Sm8750ContractCommit, Sm8750ContractNotifyRead,
+     Sm8750ContractClearReset, Sm8750ContractReset, Sm8750ContractEnableBasic, Sm8750ContractEnableEvents,
+-    Sm8750ContractRejected
++    Sm8750ContractRejected,
++    Sm8750ContractForeignStatus, Sm8750ContractForeignAck
+ };
+ typedef struct {
+     /* Published snapshot. valid means PD sink + complete source list + decoded
+@@ -128,6 +129,10 @@ typedef struct {
+     uint8_t notify_pending;          /* unknown notification; last snapshot cannot authorize more current */
+     uint8_t initialized, timeout_layer; /* 1 transport, 2 command, 3 notification, 4 reset */
+     uint8_t connector_event, stage_connected, stage_sink, stage_pd, stage_pdos;
++    /* Another connector's change event being drained: its connector number (0 none), whether
++     * that CCI also carried command complete to acknowledge, and the consecutive real CCI
++     * error count (quarantine on the third). */
++    uint8_t foreign_connector, foreign_complete, cci_errors;
+     uint16_t stage_change, features;
+     uint32_t stage_flags, stage_rdo, stage_pdo[7];
+     uint32_t notifies, failures, timeouts, reads, writes, read_replies, write_replies, resets;
+@@ -175,6 +180,12 @@ static inline void sm8750_contract_fail(Sm8750ChargeContract *c, int error, int
+     c->in_flight = c->wire = c->wanted = c->notify_pending = 0; c->stage = Sm8750ContractIdle;
+     if (quarantine) c->quarantined = 1;
+ }
++/* A real CCI error (UCSI error bits 25/26/27/30) is retried; the third consecutive one
++ * quarantines the contract so the owner rebuilds the link (BaldurPower's relink). */
++static inline void sm8750_contract_cci_fail(Sm8750ChargeContract *c) {
++    if (++c->cci_errors >= 3u) { c->cci_errors = 0; sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 1); }
++    else sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0);
++}
+ static inline void sm8750_contract_timeout(Sm8750ChargeContract *c, uint64_t now_ms) {
+     (void)now_ms; ++c->timeouts; sm8750_contract_fail(c, SM8750_CONTRACT_TIMEOUT, 1);
+ }
+@@ -204,6 +215,8 @@ static inline uint64_t sm8750_contract_stage_command(const Sm8750ChargeContract
+         case Sm8750ContractPdos0: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)3 << 32) | ((uint64_t)1 << 34);
+         case Sm8750ContractPdos4: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)4 << 24) | ((uint64_t)2 << 32) | ((uint64_t)1 << 34);
+         case Sm8750ContractAck: return c->command;
++        case Sm8750ContractForeignStatus: return 0x12u | ((uint64_t)c->foreign_connector << 16);
++        case Sm8750ContractForeignAck: return c->command;
+         default: return 0;
+     }
+ }
+@@ -298,6 +311,7 @@ static inline void sm8750_contract_publish(Sm8750ChargeContract *c, uint64_t now
+     c->protocol = valid ? d.protocol : 0; c->object = valid ? d.object : 0;
+     c->mv = valid ? d.mv : 0; c->ma = valid ? d.ma : 0; c->source_ma = valid ? d.source_ma : 0;
+     c->last_error = valid || !c->stage_pd ? SM8750_CONTRACT_OK : SM8750_CONTRACT_RDO;
++    c->cci_errors = 0;   /* a published sample breaks a CCI error streak */
+     c->updated_ms = now_ms; ++c->seq; c->stage = Sm8750ContractIdle; c->wire = 0;
+ }
+ /* Return 0 not this owner/unexpected late transport ACK; 1 consumed; 2 new
+@@ -369,23 +383,33 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+     /* When BUSY, the other CCI fields are not authoritative (UCSI CCI
+      * semantics); in particular they must not invent a connector event. */
+     if (cci & (1u << 28)) {
+-        if (c->stage == Sm8750ContractProbe) { sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1; }
++        if (c->stage == Sm8750ContractProbe) { sm8750_contract_cci_fail(c); return -1; }
+         c->wire = 2; c->poll_ms = now_ms + 200; return 1;
+     }
+     payload = (cci >> 8) & 255u;
+-    /* This tablet has one connector. Never acknowledge an event for a
+-     * connector whose status/source PDOs we did not query. */
+-    if (((cci >> 1) & 127u) && ((cci >> 1) & 127u) != c->connector) {
+-        sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
++    /* The Y700 has two USB-C connectors (1 short edge, 2 long edge); the contract observes
++     * c->connector. A connector-change event on the other connector is not a failure: its
++     * status is read (UCSI: GET_CONNECTOR_STATUS before ACK_CC_CI), its connector-change
++     * bit (and command complete if that CCI carried bit 31) is acknowledged, and the normal
++     * refresh resumes. It never touches our snapshot or connector_event. */
++    if (c->stage != Sm8750ContractForeignStatus && c->stage != Sm8750ContractForeignAck &&
++        ((cci >> 1) & 127u) && ((cci >> 1) & 127u) != c->connector) {
++        if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) { sm8750_contract_cci_fail(c); return -1; }
++        c->foreign_connector = (uint8_t)((cci >> 1) & 127u);
++        c->foreign_complete = (uint8_t)((cci & (1u << 31)) != 0);
++        c->stage = Sm8750ContractForeignStatus; c->wire = 0;
++        c->notify_pending = 0;   /* this CCI read is the notification's resolution */
++        return 1;
+     }
+-    if (((cci >> 1) & 127u) && !c->connector_event) {
++    if (c->stage != Sm8750ContractForeignStatus && c->stage != Sm8750ContractForeignAck &&
++        ((cci >> 1) & 127u) && !c->connector_event) {
+         c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
+     }
+     notify_resolved = c->notify_pending;
+     c->notify_pending = 0;
+     if (c->stage == Sm8750ContractNotifyRead) {
+         if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
+-            sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
++            sm8750_contract_cci_fail(c); return -1;
+         }
+         if (cci & (1u << 31)) {
+             /* A command-complete indication left to drain. Connector change
+@@ -405,7 +429,21 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+      * completion advances us. Keep the original deadline across CCI=0 polls;
+      * a transport timeout still quarantines late, unsequenced responses. */
+     if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
+-        sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
++        sm8750_contract_cci_fail(c); return -1;
++    }
++    if (c->stage == Sm8750ContractForeignStatus) {
++        /* The foreign connector's status was read: acknowledge its connector change, and the
++         * command completion only when that event carried it. */
++        if (!(cci & (1u << 31))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
++        c->command = 0x04u | ((uint64_t)1 << 16) | (c->foreign_complete ? ((uint64_t)1 << 17) : 0u);
++        c->stage = Sm8750ContractForeignAck; c->wire = 0;
++        return notify_resolved ? 2 : 1;
++    }
++    if (c->stage == Sm8750ContractForeignAck) {
++        if (!(cci & (1u << 29))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
++        c->foreign_connector = 0; c->foreign_complete = 0;
++        c->stage = Sm8750ContractIdle; c->wire = 0; c->wanted = 1;   /* back to the normal refresh */
++        return notify_resolved ? 2 : 1;
+     }
+     if (c->stage == Sm8750ContractAck) {
+         if (!(cci & (1u << 29))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
+@@ -488,7 +526,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+             sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1;
+         }
+         next = !offset && n == 4 ? Sm8750ContractPdos4 : Sm8750ContractVerify;
+-    } else { sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1; }
++    } else { sm8750_contract_cci_fail(c); return -1; }
+     sm8750_contract_ack_stage(c, next, c->connector_event && (c->stage == Sm8750ContractStatus || c->stage == Sm8750ContractVerify));
+     return notify_resolved ? 2 : 1;
+ }
+diff --git a/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp b/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
+index 7f482ec..721584d 100644
+--- a/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
++++ b/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
+@@ -187,6 +187,16 @@ static void invalidation() {
+     assert(reject.c.last_error==SM8750_CONTRACT_RETURN && !reject.c.valid);
+     Ppm ppmError; ppmError.step(); ppmError.step(); ppmError.ucsiError=true; assert(ppmError.step()==-1);
+     assert(ppmError.c.last_error==SM8750_CONTRACT_CCI);
++    // A real CCI error (bit 30) is retried twice; the third consecutive one quarantines the contract so the
++    // owner relinks it, and the link rebuild recovers (no stuck UCSIError loop on one connector's error).
++    Ppm cci; cci.step(); cci.step(); cci.ucsiError=true;
++    for (unsigned i=0; i<200 && !cci.c.quarantined; ++i) {
++        sm8750_contract_refresh(&cci.c);
++        assert(cci.step()!=-1 || cci.c.last_error==SM8750_CONTRACT_CCI);
++    }
++    assert(cci.c.quarantined && cci.c.failures==3 && cci.c.last_error==SM8750_CONTRACT_CCI);
++    sm8750_contract_link(&cci.c,1); cci.c.initialized=1; cci.ucsiError=false; cci.snapshots=0; cci.complete();
++    assert(cci.c.valid && cci.c.last_error==0 && !cci.c.quarantined);
+     Ppm echo; echo.echoControl=true; echo.complete(); assert(echo.c.valid); // echo is permitted, never required
+     Ppm payload; payload.step(); payload.step(); payload.shortPayload=true; assert(payload.step()==1);
+     payload.shortPayload=false; payload.complete(); // drain the rejected command before stopping
+@@ -196,11 +206,18 @@ static void invalidation() {
+     assert(feature.c.last_error==SM8750_CONTRACT_RDO); // status is useful, PD authority remains withheld
+     Ppm count; count.connectorCount=2; count.complete();
+     assert(count.c.cap_connectors==2 && count.c.valid && count.c.status_valid);
+-    Ppm connector; connector.cciConnector=2; assert(connector.step()==-1);
+-    assert(connector.c.last_error==SM8750_CONTRACT_CCI && !connector.c.valid && !connector.acks);
++    // Y700's second USB-C connector: an event on the connector we do not observe is drained (its
++    // GET_CONNECTOR_STATUS, then ACK_CC_CI for its change: connectorAcks), not failed.
++    Ppm connector; connector.cciConnector=2; assert(connector.step()==1);
++    assert(connector.c.last_error==0 && !connector.c.valid && connector.c.stage==Sm8750ContractForeignStatus &&
++           connector.c.foreign_connector==2 && !connector.acks);
++    for (unsigned i=0; i<100 && !connector.c.valid; ++i) assert(connector.step()>=0);
++    assert(connector.c.valid && connector.c.last_error==0 && connector.c.connectorAcks>=1);
+     Ppm connectorChange; connectorChange.step(); connectorChange.step(); connectorChange.cciConnector=2;
+-    assert(connectorChange.step()==-1);
+-    assert(connectorChange.c.last_error==SM8750_CONTRACT_CCI && !connectorChange.c.valid && !connectorChange.acks);
++    assert(connectorChange.step()==1);   // the capability wait sees the foreign change: drained, the snapshot follows
++    assert(connectorChange.c.last_error==0 && !connectorChange.c.valid && connectorChange.c.stage==Sm8750ContractForeignStatus);
++    for (unsigned i=0; i<100 && !connectorChange.c.valid; ++i) assert(connectorChange.step()>=0);
++    assert(connectorChange.c.valid && connectorChange.c.last_error==0 && connectorChange.c.connectorAcks>=1);
+     Ppm notifyCommand; notifyCommand.step(); notifyCommand.step();
+     auto initialGeneration=notifyCommand.c.generation;
+     assert(sm8750_contract_receive(&notifyCommand.c,notifyCommand.now,notify,24)==1);

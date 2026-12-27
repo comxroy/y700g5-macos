@@ -12,7 +12,7 @@ on:
       miam1ku_ref:
         description: MiaM1ku/Y700-5th-Gen-macOS commit SHA or tag
         type: string
-        default: 73aedc2b050942b67836b0e61f954333b5cd4b04
+        default: 0cb3f6e18cb2b7274d3203b7b31be21b1e0dfe5f
       apply_patch:
         description: Apply patches/miam1ku/*.patch
         type: boolean
@@ -27,7 +27,7 @@ concurrency:
 
 env:
   MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
-  MIAM1KU_REF: ${{ inputs.miam1ku_ref || '73aedc2b050942b67836b0e61f954333b5cd4b04' }}
+  MIAM1KU_REF: ${{ inputs.miam1ku_ref || '0cb3f6e18cb2b7274d3203b7b31be21b1e0dfe5f' }}
 
 jobs:
   build-collection:
@@ -109,7 +109,7 @@ jobs:
           fi
           echo "97ae5a34df87637eb7b68e92dbfedf1930253a1843c0140389d9fb0ae09d1ac7  $ACF" | sha256sum -c -
 
-      - name: Run host unit tests (AWDL + Haptics + Touch + Power, ASan + UBSan + -Werror)
+      - name: Run host unit tests (AWDL + Haptics + Touch + Power + Display + UFS + Backlight, ASan + UBSan + -Werror)
         run: |
           set -euo pipefail
           WIFI="$CI_SRC/xnu-kit/drivers/soc/wifi/Sm8750Wifi"
@@ -156,13 +156,44 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0 "$HOUT/haptics"
           rm -rf "$HOUT"
 
+          # v3: 0006 swap_wait (display) + 0007 ChargeContract CCI drain + 0008 backlight + 0009 macos_esp whitelist
+          DISP="$CI_SRC/xnu-kit/drivers/soc/display"
+          c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$DISP" "$DISP/tests/swap-timeline.cpp" -o /tmp/swap_timeline_host
+          /tmp/swap_timeline_host
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$DISP/NativeGopDisplay" "$DISP/NativeGopDisplay/tests/gop_host.cpp" -o /tmp/gop_host
+          /tmp/gop_host
+          rm -f /tmp/swap_timeline_host /tmp/gop_host
+
+          c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$PWR/Sm8750Power" "$PWR/Sm8750Power/tests/contract_host.cpp" -o /tmp/contract_host
+          /tmp/contract_host
+          c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$PWR/Sm8750Power" -I"$CI_SRC/xnu-kit/drivers/common/include" \
+            "$PWR/Sm8750Power/tests/contract_init_host.cpp" -o /tmp/contract_init_host
+          /tmp/contract_init_host
+          rm -f /tmp/contract_host /tmp/contract_init_host
+
+          UFS="$CI_SRC/xnu-kit/drivers/soc/ufs"
+          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$UFS" "$UFS/tests/root_publication.cpp" -o /tmp/root_publication_host
+          /tmp/root_publication_host
+          rm -f /tmp/root_publication_host
+
+          BL="$CI_SRC/xnu-kit/drivers/board/baldur/backlight"
+          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$BL" "$BL/tests/backlight.cpp" -o /tmp/backlight_host
+          /tmp/backlight_host
+          rm -f /tmp/backlight_host
+
       - name: Restore MiaM1ku product cache
         uses: actions/cache@v4
         with:
           path: ${{ env.CI_INPUTS }}/products
-          key: miam1ku-products-v2-73aedc2-${{ hashFiles('patches/miam1ku/**') }}
+          key: miam1ku-products-v3-0cb3f6e-${{ hashFiles('patches/miam1ku/**') }}
           restore-keys: |
-            miam1ku-products-v2-73aedc2-
+            miam1ku-products-v3-0cb3f6e-
 
       - name: Stage public Apple SDKs and KDK (SHA-256 verified)
         run: |
@@ -203,7 +234,7 @@ jobs:
 
           ls -lh "$CI_INPUTS"
 
-      - name: Build MiaM1ku kernelcollection-persistent.bin and baldur-osk
+      - name: Build MiaM1ku kernelcollection-persistent.bin, baldur-osk and sm8750-rotated
         run: |
           set -euo pipefail
           # When XNU is restored from product cache, tools/build skips container_image(); ensure it exists first.
@@ -229,7 +260,35 @@ jobs:
           '
           ls -lh "$CI_OUT/baldur-osk"
 
-      - name: Verify and package kernelcollection-persistent.bin and baldur-osk
+          # v3: cross-compile sm8750-rotated (rotation daemon without the HiDPI re-apply that broke later rotations)
+          python3 "$CI_SRC/xnu-kit/drivers/soc/sensors/board-header.py" \
+            "$CI_SRC/xnu-kit/boards/baldur/board.toml" "$CI_OUT/BaldurSensorsBoard.h"
+          docker run --rm -v "$CI_BASE:/work" "$TAG" bash -lc '
+            set -euo pipefail
+            XK=/work/src/xnu-kit
+            ROT=$XK/drivers/soc/sensors/Sm8750Rotate
+            SENS=$XK/drivers/soc/sensors/Sm8750Sensors
+            OBJ=/tmp/rot-obj
+            rm -rf "$OBJ" && mkdir -p "$OBJ"
+            for s in "$ROT/daemon/sm8750-rotated.m" "$ROT/AutoRotate.c" \
+                     "$SENS/SensorsPolicy.c" "$SENS/SensorsOrient.c" "$SENS/SensorsFixed.c"; do
+              case "$s" in
+                *.m) extra="-fobjc-arc -fblocks" ;;
+                *)   extra="" ;;
+              esac
+              clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
+                -O2 -Wall -Wextra $extra \
+                -I$ROT -I$SENS -I$XK/drivers/common/include -I/work/out \
+                -c "$s" -o "$OBJ/$(basename "$s").o"
+            done
+            clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
+              -O2 -framework Foundation -framework CoreGraphics -framework IOKit -framework CoreFoundation \
+              -Wl,-adhoc_codesign \
+              -o /work/out/sm8750-rotated "$OBJ"/*
+          '
+          ls -lh "$CI_OUT/sm8750-rotated"
+
+      - name: Verify and package kernelcollection-persistent.bin, baldur-osk and sm8750-rotated
         run: |
           set -euo pipefail
           KC="$CI_OUT/kernelcollection-persistent.bin"
@@ -247,13 +306,15 @@ jobs:
           cp "$CI_OUT/collection-persistent.log" "$PKG/"
           cp "$CI_OUT/kernelcollection-persistent.natives.json" "$PKG/"
           cp "$CI_OUT/baldur-osk" "$PKG/"
-          python3 - "$CI_SRC/xnu-kit/tools/build-support" "$PKG/baldur-osk" "$PKG/baldur-osk.cdhash" <<'PY'
+          cp "$CI_OUT/sm8750-rotated" "$PKG/"
+          python3 - "$CI_SRC/xnu-kit/tools/build-support" "$PKG/baldur-osk" "$PKG/baldur-osk.cdhash" "$PKG/sm8750-rotated" "$PKG/sm8750-rotated.cdhash" <<'PY'
           import sys, pathlib
           sys.path.insert(0, sys.argv[1])
           import trustcache
-          h = trustcache.cdhash(pathlib.Path(sys.argv[2]))
-          pathlib.Path(sys.argv[3]).write_text(h.hex() + "\n")
-          print("baldur-osk cdhash:", h.hex())
+          for binary, out in ((sys.argv[2], sys.argv[3]), (sys.argv[4], sys.argv[5])):
+              h = trustcache.cdhash(pathlib.Path(binary))
+              pathlib.Path(out).write_text(h.hex() + "\n")
+              print(pathlib.Path(binary).name + " cdhash:", h.hex())
           PY
           (
             cd "$CI_OUT"
@@ -261,7 +322,7 @@ jobs:
           )
           (
             cd "$PKG"
-            sha256sum kernelcollection-persistent.bin.zst baldur-osk >> SHA256SUMS.txt
+            sha256sum kernelcollection-persistent.bin.zst baldur-osk sm8750-rotated >> SHA256SUMS.txt
           )
           cat "$PKG/SHA256SUMS.txt"
           ls -lh "$PKG"
