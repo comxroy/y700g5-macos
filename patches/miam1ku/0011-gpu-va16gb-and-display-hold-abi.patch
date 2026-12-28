@@ -1,0 +1,508 @@
+diff --git a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp
+index 8209056..fa80634 100644
+--- a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp
++++ b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp
+@@ -69,6 +69,7 @@
+ #include <libkern/c++/OSSymbol.h>
+ #include "BaldurGpuDiag.h"
+ #include "BaldurGlSurface.h"
++#include "DisplayHold.h"
+ #include <os/cpp_util.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+@@ -209,10 +210,195 @@ void opd2515_gpu_agx_status(uint32_t * lost, uint32_t * back, uint32_t * issued,
+ int opd2515_gpu_wait(uint32_t fence, uint32_t ms);
+ }
+ 
++static IOLock * agx_dh_lock;
++static uint32_t agx_dh_wait_chan;
++static DisplayHoldTracker agx_dh_tracker;
++
++static bool
++agx_display_hold_on(void)
++{
++	static int cached = -1;
++	int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++
++	if (v < 0) {
++		uint32_t arg = 1;
++		(void)PE_parse_boot_argn("agx-display-hold", &arg, sizeof(arg));
++		v = arg != 0 ? 1 : 0;
++		__atomic_store_n(&cached, v, __ATOMIC_RELEASE);
++	}
++	return v != 0;
++}
++
++static IOLock *
++agx_dh_lock_get(void)
++{
++	if (agx_dh_lock == NULL) {
++		IOLock * lock = IOLockAlloc();
++		if (lock == NULL) {
++			return NULL;
++		}
++		if (!OSCompareAndSwapPtr(NULL, lock, (void * volatile *)&agx_dh_lock)) {
++			IOLockFree(lock);
++		}
++	}
++	return agx_dh_lock;
++}
++
++static void
++agx_dh_note_submit(int32_t pid, uint32_t fence)
++{
++	if (fence == 0 || !agx_display_hold_on()) {
++		return;
++	}
++	IOLock * lock = agx_dh_lock_get();
++	if (lock == NULL) {
++		return;
++	}
++	IOLockLock(lock);
++	agx_dh_tracker.noteSubmit(pid, 0u, fence);
++	IOLockUnlock(lock);
++}
++
++static void
++agx_dh_release_owner(const void * owner)
++{
++	IOLock * lock = agx_dh_lock;
++	if (lock == NULL || owner == NULL) {
++		return;
++	}
++	IOLockLock(lock);
++	const uint32_t removed = agx_dh_tracker.releaseOwner(owner);
++	if (removed != 0) {
++		IOLockWakeup(lock, &agx_dh_wait_chan, false);
++	}
++	IOLockUnlock(lock);
++}
++
++static IOReturn
++agx_dh_handle_call(const void * owner, int32_t pid, const NativeAdrenoAbiDisplayHold * req,
++    NativeAdrenoAbiDisplayHoldReply * rep)
++{
++	if (req == NULL || rep == NULL || req->reserved != 0) {
++		return kIOReturnBadArgument;
++	}
++	rep->ticket = 0;
++	IOLock * lock = agx_dh_lock_get();
++	if (lock == NULL) {
++		return kIOReturnNoMemory;
++	}
++	IOReturn r = kIOReturnSuccess;
++	bool wake = false;
++	IOLockLock(lock);
++	if (req->op == kDisplayHoldOpTakeOrEnd) {
++		if (req->ticket == 0) {
++			const uint64_t t = agx_dh_tracker.take(owner, pid);
++			if (t == 0) {
++				r = kIOReturnNoResources;
++			} else {
++				rep->ticket = t;
++			}
++		} else if (!agx_dh_tracker.end(owner, pid, req->ticket, nullptr)) {
++			r = kIOReturnBadArgument;
++		} else {
++			rep->ticket = req->ticket;
++			wake = true;
++		}
++	} else if (req->op == kDisplayHoldOpAbandon) {
++		if (!agx_dh_tracker.abandon(owner, req->ticket)) {
++			r = kIOReturnBadArgument;
++		} else {
++			rep->ticket = req->ticket;
++			wake = true;
++		}
++	} else if (req->op == kDisplayHoldOpNoteSync) {
++		if (req->ticket != 0) {
++			r = kIOReturnBadArgument;
++		} else {
++			rep->ticket = 0;
++		}
++	} else {
++		r = kIOReturnBadArgument;
++	}
++	if (wake) {
++		IOLockWakeup(lock, &agx_dh_wait_chan, false);
++	}
++	IOLockUnlock(lock);
++	return r;
++}
++
++static bool
++agx_dh_snapshot(DisplayHoldSnapshot * out)
++{
++	if (out == NULL) {
++		return false;
++	}
++	*out = DisplayHoldSnapshot{};
++	if (!agx_display_hold_on() || !opd2515_gpu_agx_up()) {
++		return false;
++	}
++	IOLock * lock = agx_dh_lock_get();
++	if (lock == NULL) {
++		return false;
++	}
++	IOLockLock(lock);
++	*out = agx_dh_tracker.snapshot();
++	IOLockUnlock(lock);
++	return true;
++}
++
++static IOReturn
++agx_dh_wait(uint64_t watermark, uint32_t timeoutMs, DisplayHoldWaitResult * out)
++{
++	if (out == NULL || watermark == 0) {
++		return kIOReturnBadArgument;
++	}
++	*out = DisplayHoldWaitResult{};
++	out->watermark = watermark;
++	if (!agx_display_hold_on() || !opd2515_gpu_agx_up()) {
++		out->timedOut = true;
++		return kIOReturnNotReady;
++	}
++	IOLock * lock = agx_dh_lock_get();
++	if (lock == NULL) {
++		out->timedOut = true;
++		return kIOReturnNotReady;
++	}
++	const uint32_t clampedMs = timeoutMs > 2000u ? 2000u : (timeoutMs == 0u ? 1u : timeoutMs);
++	AbsoluteTime deadline = 0;
++	clock_interval_to_deadline(clampedMs, kMillisecondScale, &deadline);
++	IOLockLock(lock);
++	while (!agx_dh_tracker.drained(watermark) && opd2515_gpu_agx_up()) {
++		if (IOLockSleepDeadline(lock, &agx_dh_wait_chan, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++			break;
++		}
++	}
++	const bool ok = agx_dh_tracker.drained(watermark) && opd2515_gpu_agx_up();
++	out->timedOut = !ok;
++	agx_dh_tracker.collectFences(watermark, out->fences, &out->fenceCount);
++	IOLockUnlock(lock);
++	return ok ? kIOReturnSuccess : kIOReturnTimeout;
++}
++
+ IOReturn
+ AGXAccelerator::callPlatformFunction(const OSSymbol * functionName, bool waitForFunction,
+     void * param1, void * param2, void * param3, void * param4)
+ {
++	if (functionName && functionName->isEqualTo("native-adreno-display-hold")) {
++		const uintptr_t op = reinterpret_cast<uintptr_t>(param1);
++		if (op == 0) {
++			auto * snap = static_cast<DisplayHoldSnapshot *>(param2);
++			if (!snap) {
++				return kIOReturnBadArgument;
++			}
++			return agx_dh_snapshot(snap) ? kIOReturnSuccess : kIOReturnNotReady;
++		}
++		if (op == 1) {
++			auto * res = static_cast<DisplayHoldWaitResult *>(param4);
++			return agx_dh_wait(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2)),
++			    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param3)), res);
++		}
++		return kIOReturnBadArgument;
++	}
+ 	if (functionName && functionName->isEqualTo("native-adreno-fences")) {
+ 		if (!param1 || !param2) {
+ 			return kIOReturnBadArgument;
+@@ -2352,6 +2538,9 @@ AGXDeviceUserClient::stop(void)
+ 		unmapAll(true);
+ 	}
+ 	IOLockUnlock(lock_);
++	if (live_) {
++		agx_dh_release_owner(this);
++	}
+ }
+ 
+ /* the connection's end, once (close, or free without one): its GPU state given back, its buffers released, unlisted */
+@@ -2392,6 +2581,7 @@ AGXDeviceUserClient::shut(void)
+ 		IODelete(gone, AGXBo, cap);
+ 	}
+ 	if (live_) {
++		agx_dh_release_owner(this);
+ 		IOLockLock(agx_clients_lock);
+ 		for (AGXDeviceUserClient ** at = &agx_clients; *at != NULL; at = &(*at)->link_) {
+ 			if (*at == this) {
+@@ -2506,6 +2696,18 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
+ 
+ 		if (method >= mSubmitManifest && method <= mSubmitManifestFlex && (kfp_ & 2) != 0) {
+ 			r = manifest(method, in, inSize, out, outSize);      /* KFP: its own size rules */
++		} else if (method == mSetPriority && inSize == sizeof(NativeAdrenoAbiDisplayHold) &&
++		    *outSize == sizeof(NativeAdrenoAbiDisplayHoldReply) && in != NULL && out != NULL) {
++			/* Dual-ABI selector 17: Turnip sends SetPriority (8B->0B); NativeMetal V2 sends DisplayHold (16B->8B). */
++			if (!agx_display_hold_on()) {
++				r = kIOReturnUnsupported;
++			} else {
++				r = agx_dh_handle_call(this, pid_, static_cast<const NativeAdrenoAbiDisplayHold *>(in),
++				    static_cast<NativeAdrenoAbiDisplayHoldReply *>(out));
++				if (r == kIOReturnSuccess) {
++					*outSize = sizeof(NativeAdrenoAbiDisplayHoldReply);
++				}
++			}
+ 		} else if (method < 1 || method > kAGXMethods) {
+ 			/* exact records both ways; an unknown method is unsupported (NativeAdrenoUserClient.cpp:562-565) */
+ 			r = kIOReturnUnsupported;
+@@ -2559,6 +2761,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
+ {
+ 	IOReturn r = kIOReturnSuccess;
+ 	AGXBo * bo;
++	uint32_t submittedFence = 0;
+ 
+ 	switch (method) {
+ 	case mQuery: {
+@@ -3449,6 +3652,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
+ 			}
+ 		}
+ 		((AGXAbiU64 *)out)->value = fence;
++		submittedFence = fence;
+ 		break;
+ 	}
+ 	default:
+@@ -3456,6 +3660,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
+ 		break;
+ 	}
+ 	IOLockUnlock(lock_);
++	if (submittedFence != 0) {
++		agx_dh_note_submit(pid_, submittedFence);
++	}
+ 	if (drop != NULL) {
+ 		dropViews(drop);
+ 		drop->release();
+diff --git a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp
+index 3955dfc..d0ca555 100644
+--- a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp
++++ b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp
+@@ -263,8 +263,9 @@ constexpr uint64_t kPteCore         = kPteGmu | kPteUnprivileged;
+ constexpr uint64_t kPteCoreWb       = (1ULL << 2) | (3ULL << 8) | kPteAccessed | kPteNotGlobal | kPteUnprivileged;
+ constexpr uint64_t kPteAddrMask     = 0x0000fffffffff000ULL;
+ constexpr uint64_t kPhysMask36      = 0x0000000ffffff000ULL;  // 36-bit IPA, 4 KiB aligned
+-constexpr uint64_t kWindowBase      = 0x100000000ULL;         // 4 GiB .. 8 GiB per-process GPU VA window
+-constexpr uint64_t kWindowSize      = 0x100000000ULL;
++constexpr uint64_t kWindowBase      = 0x100000000ULL;         // 4 GiB .. 20 GiB per-process GPU VA window
++constexpr uint64_t kWindowSize      = 0x400000000ULL;         // 16 GiB: prevents VaSpaceExhausted under heavy Metal/Unity
++                                                              // streaming; SMMU TCR is 39-bit VA (512 GiB L1 reach).
+ constexpr uint32_t kGmemBytesA829   = 18u * 1024u * 1024u;    // Adreno 840v2 (gen80200): 18 MiB GMEM
+ 
+ constexpr uint32_t kRingIova        = 0x02000000u;
+@@ -2390,7 +2391,8 @@ volatile uint32_t *gRingView = nullptr;
+ // push past 32. SMMU CB0 has 16-bit ASIDs (2..129), so 128 spaces eliminates busy aborts.
+ constexpr uint32_t kMaxSpaces    = 128u;
+ constexpr uint32_t kSpaceKernel  = 0xffffffffu;
+-constexpr uint32_t kL3Slots      = 2048u;  // 4 GiB window / 2 MiB per L3 table
++constexpr uint32_t kL3Slots      = 8192u;  // 16 GiB window / 2 MiB per L3 table (was 2048 = 4 GiB)
++constexpr unsigned kNumL2        = 16u;    // 16x 1 GiB L2 tables cover [4 GiB, 20 GiB)
+ 
+ struct SharedStatLine {
+     uint32_t magic;
+@@ -2410,11 +2412,11 @@ static_assert(sizeof(SharedStatLine) == 64, "NativeAdrenoSharedStatus parity");
+ struct GpuSpace {
+     bool used;
+     uint32_t asid;
+-    IOBufferMemoryDescriptor *l1l2Desc;   // 5 contiguous pages: L1 + 4x L2 (4..8 GiB)
++    IOBufferMemoryDescriptor *l1l2Desc;   // (1+kNumL2) contiguous pages: L1 + 16x L2 (4..20 GiB)
+     uint64_t *l1;
+-    uint64_t *l2[4];
++    uint64_t *l2[kNumL2];
+     uint64_t l1Pa;
+-    uint64_t l2Pa[4];
++    uint64_t l2Pa[kNumL2];
+     IOBufferMemoryDescriptor *l3Descs[kL3Slots];
+     uint64_t *l3Va[kL3Slots];
+     uint64_t l3Pa[kL3Slots];
+@@ -4303,7 +4305,7 @@ void spaceFreeResources(GpuSpace &s) {
+     }
+     s.l1 = nullptr;
+     s.l1Pa = 0;
+-    for (unsigned k = 0; k < 4; ++k) { s.l2[k] = nullptr; s.l2Pa[k] = 0; }
++    for (unsigned k = 0; k < kNumL2; ++k) { s.l2[k] = nullptr; s.l2Pa[k] = 0; }
+     s.used = false;
+     s.asid = 0;
+ }
+@@ -4333,20 +4335,21 @@ int opd2515_gpu_space_create(uint32_t *space) {
+ 
+     GpuSpace &s = gSpaces[slot];
+     bzero(&s, sizeof(s));
++    constexpr unsigned kL1L2Pages = 1u + kNumL2;  // L1 + 16x L2 covering [4 GiB, 20 GiB)
+     s.l1l2Desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+         kernel_task,
+         static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+-        5u * kTableBytes, kPhysMask36);
++        kL1L2Pages * kTableBytes, kPhysMask36);
+     if (!s.l1l2Desc || s.l1l2Desc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+         if (s.l1l2Desc) { s.l1l2Desc->release(); s.l1l2Desc = nullptr; }
+         IOLockUnlock(gSpaceLock);
+         return -1;
+     }
+     const vm_offset_t baseVa = reinterpret_cast<vm_offset_t>(s.l1l2Desc->getBytesNoCopy());
+-    bzero(reinterpret_cast<void *>(baseVa), 5u * kTableBytes);
++    bzero(reinterpret_cast<void *>(baseVa), kL1L2Pages * kTableBytes);
+     IOByteCount segLen = 0;
+     const uint64_t basePa = s.l1l2Desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+-    if (!basePa || segLen < 5u * kTableBytes || (basePa >> 36) != 0) {
++    if (!basePa || segLen < kL1L2Pages * kTableBytes || (basePa >> 36) != 0) {
+         s.l1l2Desc->complete(kIODirectionInOut);
+         s.l1l2Desc->release();
+         s.l1l2Desc = nullptr;
+@@ -4359,13 +4362,13 @@ int opd2515_gpu_space_create(uint32_t *space) {
+     // Share kernel 0..2 GiB (ring, SQE, scratch, pwrup, GMU)
+     s.l1[0] = gTables[0][0];
+     s.l1[1] = gTables[0][1];
+-    // Pre-populate L1[4..7] -> 4x L2 tables covering GPU VA [4 GiB, 8 GiB)
+-    for (unsigned k = 0; k < 4; ++k) {
++    // Pre-populate L1[4..19] -> 16x L2 tables covering GPU VA [4 GiB, 20 GiB)
++    for (unsigned k = 0; k < kNumL2; ++k) {
+         s.l2[k] = reinterpret_cast<uint64_t *>(baseVa + (1u + k) * kTableBytes);
+         s.l2Pa[k] = basePa + (1u + k) * kTableBytes;
+         s.l1[4u + k] = s.l2Pa[k] | kPteValid;
+     }
+-    toMemory(baseVa, 5u * kTableBytes);
++    toMemory(baseVa, kL1L2Pages * kTableBytes);
+ 
+     s.asid = 2u + static_cast<uint32_t>(slot);
+     s.used = true;
+@@ -4477,7 +4480,7 @@ int gpuAgxMapAttr(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages,
+         toMemory(reinterpret_cast<vm_offset_t>(s->l3Va[lastL3]), kTableBytes);
+     }
+     if (l2Dirty) {
+-        toMemory(reinterpret_cast<vm_offset_t>(s->l1), 5u * kTableBytes);
++        toMemory(reinterpret_cast<vm_offset_t>(s->l1), (1u + kNumL2) * kTableBytes);
+     }
+     IOLockUnlock(gSpaceLock);
+ 
+diff --git a/xnu-kit/drivers/soc/gpu/BaldurGpu/tests/agx_display_hold_host.cpp b/xnu-kit/drivers/soc/gpu/BaldurGpu/tests/agx_display_hold_host.cpp
+new file mode 100644
+index 0000000..e1443e1
+--- /dev/null
++++ b/xnu-kit/drivers/soc/gpu/BaldurGpu/tests/agx_display_hold_host.cpp
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit test for BaldurGpu DisplayHold dual-ABI selector 17 dispatch and 16 GiB VA geometry.
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include "DisplayHold.h"
++
++namespace {
++
++constexpr uint32_t kSelector17 = 17u;
++constexpr uint32_t kPriorityInBytes = 8u;
++constexpr uint32_t kPriorityOutBytes = 0u;
++
++enum class Sel17Kind { Invalid, SetPriority, DisplayHold };
++
++Sel17Kind classifySelector17(uint32_t method, uint32_t inSize, uint32_t outSize) {
++    if (method != kSelector17) return Sel17Kind::Invalid;
++    if (inSize == kPriorityInBytes && outSize == kPriorityOutBytes) return Sel17Kind::SetPriority;
++    if (inSize == sizeof(NativeAdrenoAbiDisplayHold) && outSize == sizeof(NativeAdrenoAbiDisplayHoldReply))
++        return Sel17Kind::DisplayHold;
++    return Sel17Kind::Invalid;
++}
++
++int dispatchDisplayHold(DisplayHoldTracker &tr, const void *owner, int32_t pid,
++                        const NativeAdrenoAbiDisplayHold &req, NativeAdrenoAbiDisplayHoldReply &rep) {
++    rep.ticket = 0;
++    if (req.reserved != 0) return -1;
++    if (req.op == kDisplayHoldOpTakeOrEnd) {
++        if (req.ticket == 0) {
++            uint64_t t = tr.take(owner, pid);
++            if (!t) return -2;
++            rep.ticket = t;
++            return 0;
++        }
++        if (!tr.end(owner, pid, req.ticket, nullptr)) return -1;
++        rep.ticket = req.ticket;
++        return 0;
++    }
++    if (req.op == kDisplayHoldOpAbandon) {
++        if (!tr.abandon(owner, req.ticket)) return -1;
++        rep.ticket = req.ticket;
++        return 0;
++    }
++    if (req.op == kDisplayHoldOpNoteSync) {
++        if (req.ticket != 0) return -1;
++        rep.ticket = 0;
++        return 0;
++    }
++    return -1;
++}
++
++}  // namespace
++
++int main() {
++    // 1. Selector 17 wire sizes are disjoint between Turnip SetPriority (8->0) and NMV2 DisplayHold (16->8).
++    assert(classifySelector17(17, 8, 0) == Sel17Kind::SetPriority);
++    assert(classifySelector17(17, 16, 8) == Sel17Kind::DisplayHold);
++    assert(classifySelector17(17, 16, 0) == Sel17Kind::Invalid);
++    assert(classifySelector17(17, 8, 8) == Sel17Kind::Invalid);
++    assert(classifySelector17(16, 16, 8) == Sel17Kind::Invalid);
++
++    // 2. DisplayHold lifecycle: take -> submit -> snapshot -> end -> drained + fence collected.
++    DisplayHoldTracker tr;
++    const int clientA = 1, clientB = 2;
++    NativeAdrenoAbiDisplayHold req{};
++    NativeAdrenoAbiDisplayHoldReply rep{};
++
++    req = NativeAdrenoAbiDisplayHold{0, kDisplayHoldOpTakeOrEnd, 0};
++    assert(dispatchDisplayHold(tr, &clientA, 100, req, rep) == 0);
++    const uint64_t t1 = rep.ticket;
++    assert(t1 == 1);
++
++    tr.noteSubmit(100, 0, 42);
++    DisplayHoldSnapshot snap = tr.snapshot();
++    assert(snap.activeCount == 1 && snap.watermark == t1);
++    assert(!tr.drained(snap.watermark));
++
++    // Client B cannot end client A's ticket
++    req = NativeAdrenoAbiDisplayHold{t1, kDisplayHoldOpTakeOrEnd, 0};
++    assert(dispatchDisplayHold(tr, &clientB, 200, req, rep) == -1);
++
++    // Client A ends its ticket
++    assert(dispatchDisplayHold(tr, &clientA, 100, req, rep) == 0);
++    assert(rep.ticket == t1);
++    assert(tr.drained(snap.watermark));
++
++    DisplayHoldFence fences[kDisplayHoldMaxRings]{};
++    uint32_t fenceCount = 0;
++    tr.collectFences(snap.watermark, fences, &fenceCount);
++    assert(fenceCount == 1 && fences[0].ring == 0 && fences[0].seqno == 42);
++
++    // 3. Abandon & NOTE_SYNC & invalid op / reserved rejection
++    req = NativeAdrenoAbiDisplayHold{0, kDisplayHoldOpTakeOrEnd, 0};
++    assert(dispatchDisplayHold(tr, &clientA, 100, req, rep) == 0);
++    const uint64_t t2 = rep.ticket;
++    req = NativeAdrenoAbiDisplayHold{t2, kDisplayHoldOpAbandon, 0};
++    assert(dispatchDisplayHold(tr, &clientA, 100, req, rep) == 0 && rep.ticket == t2);
++    assert(tr.drained(t2));
++
++    req = NativeAdrenoAbiDisplayHold{0, kDisplayHoldOpNoteSync, 0};
++    assert(dispatchDisplayHold(tr, &clientA, 100, req, rep) == 0 && rep.ticket == 0);
++
++    req = NativeAdrenoAbiDisplayHold{0, kDisplayHoldOpNoteSync, 1};
++    assert(dispatchDisplayHold(tr, &clientA, 100, req, rep) == -1);
++    req = NativeAdrenoAbiDisplayHold{0, 99, 0};
++    assert(dispatchDisplayHold(tr, &clientA, 100, req, rep) == -1);
++
++    // 4. Crash cleanup releases all outstanding tickets owned by a disconnected client
++    for (int i = 0; i < 4; ++i) {
++        req = NativeAdrenoAbiDisplayHold{0, kDisplayHoldOpTakeOrEnd, 0};
++        assert(dispatchDisplayHold(tr, &clientB, 200, req, rep) == 0);
++    }
++    const uint64_t wm = tr.snapshot().watermark;
++    assert(!tr.drained(wm));
++    assert(tr.releaseOwner(&clientB) == 4);
++    assert(tr.drained(wm));
++
++    // 5. 16 GiB GPU VA geometry invariants
++    constexpr uint64_t kWindowBase = 0x100000000ULL;
++    constexpr uint64_t kWindowSize = 0x400000000ULL;
++    constexpr uint32_t kNumL2 = 16u;
++    constexpr uint32_t kL3Slots = 8192u;
++    static_assert(kWindowSize == uint64_t(kNumL2) * (1ULL << 30), "16x 1 GiB L2 tables");
++    static_assert(kWindowSize == uint64_t(kL3Slots) * (2ULL << 20), "8192x 2 MiB L3 tables");
++    static_assert(((kL3Slots - 1u) >> 9) == kNumL2 - 1u, "max l3Idx maps to last L2");
++    static_assert((kWindowBase >> 30) + kNumL2 <= 512u, "fits in 39-bit SMMU L1");
++
++    std::printf("PASS agx_display_hold_host\n");
++    return 0;
++}

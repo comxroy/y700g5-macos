@@ -1,4 +1,4 @@
-name: MiaM1ku Baldur Kernel (AWDL STA-First)
+name: MiaM1ku Baldur Kernel (v4 + AWDL STA-First + NMV2 Ready)
 
 on:
   push:
@@ -82,7 +82,7 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "Workspace BASE=$BASE, JOBS=$(nproc)"
 
-      - name: Check out MiaM1ku/Y700-5th-Gen-macOS and apply AWDL STA-first patch
+      - name: Check out MiaM1ku/Y700-5th-Gen-macOS and apply v1..v4 patches
         run: |
           set -euo pipefail
           git init -q "$CI_SRC"
@@ -109,7 +109,7 @@ jobs:
           fi
           echo "97ae5a34df87637eb7b68e92dbfedf1930253a1843c0140389d9fb0ae09d1ac7  $ACF" | sha256sum -c -
 
-      - name: Run host unit tests (AWDL + Haptics + Touch + Power + Display + UFS + Backlight, ASan + UBSan + -Werror)
+      - name: Run host unit tests (v1..v4 ASan + UBSan + -Werror)
         run: |
           set -euo pipefail
           WIFI="$CI_SRC/xnu-kit/drivers/soc/wifi/Sm8750Wifi"
@@ -130,7 +130,10 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
             -I"$TOUCH" "$TOUCH/tests/wake.cpp" -o /tmp/touch_wake_host
           /tmp/touch_wake_host
-          rm -f /tmp/touch_wake_host
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$TOUCH" "$TOUCH/tests/vkbd_voice_hid_host.cpp" -o /tmp/vkbd_voice_hid_host
+          /tmp/vkbd_voice_hid_host
+          rm -f /tmp/touch_wake_host /tmp/vkbd_voice_hid_host
 
           PWR="$CI_SRC/xnu-kit/drivers/soc/power"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -187,12 +190,41 @@ jobs:
           /tmp/backlight_host
           rm -f /tmp/backlight_host
 
+          # v4: 0011 GPU 16GB VA & DisplayHold + 0012 Speaker HPF/EQ/Limiter + 0013 ALS Calm + 0014 OSK core
+          GPU="$CI_SRC/xnu-kit/drivers/soc/gpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$GPU" "$GPU/BaldurGpu/tests/agx_display_hold_host.cpp" -o /tmp/agx_display_hold_host
+          /tmp/agx_display_hold_host
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$GPU" "$GPU/tests/display-hold.cpp" -o /tmp/gpu_display_hold_host
+          /tmp/gpu_display_hold_host
+          rm -f /tmp/agx_display_hold_host /tmp/gpu_display_hold_host
+
+          AUD="$CI_SRC/xnu-kit/drivers/soc/audio"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$AUD" "$AUD/tests/speaker_filter_host.cpp" -lm -o /tmp/speaker_filter_host
+          /tmp/speaker_filter_host
+          rm -f /tmp/speaker_filter_host
+
+          SENS="$CI_SRC/xnu-kit/drivers/soc/sensors"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$SENS/Sm8750Sensors" "$SENS/tests/als_calm_host.cpp" -o /tmp/als_calm_host
+          /tmp/als_calm_host
+          rm -f /tmp/als_calm_host
+
+          OSK="$CI_SRC/tools/baldur-osk"
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$OSK" "$OSK/tests/baldur_osk_core_test.c" -lm -o /tmp/baldur_osk_core_test
+          /tmp/baldur_osk_core_test
+          rm -f /tmp/baldur_osk_core_test
+
       - name: Restore MiaM1ku product cache
         uses: actions/cache@v4
         with:
           path: ${{ env.CI_INPUTS }}/products
-          key: miam1ku-products-v3-0cb3f6e-${{ hashFiles('patches/miam1ku/**') }}
+          key: miam1ku-products-v4-0cb3f6e-${{ hashFiles('patches/miam1ku/**') }}
           restore-keys: |
+            miam1ku-products-v4-0cb3f6e-
             miam1ku-products-v3-0cb3f6e-
 
       - name: Stage public Apple SDKs and KDK (SHA-256 verified)
@@ -247,7 +279,7 @@ jobs:
             --inputs "$CI_INPUTS" \
             --output "$CI_OUT"
 
-          # Cross-compile upgraded baldur-osk (v0.2.11 Liquid Glass bypass charging UI + fast screen wake)
+          # Cross-compile upgraded v4 baldur-osk (zero-TCC voice key + GUI GPU driver switcher)
           docker run --rm -v "$CI_BASE:/work" "$TAG" bash -lc '
             set -euo pipefail
             clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
@@ -260,7 +292,7 @@ jobs:
           '
           ls -lh "$CI_OUT/baldur-osk"
 
-          # v3: cross-compile sm8750-rotated (rotation daemon without the HiDPI re-apply that broke later rotations)
+          # Cross-compile sm8750-rotated
           python3 "$CI_SRC/xnu-kit/drivers/soc/sensors/board-header.py" \
             "$CI_SRC/xnu-kit/boards/baldur/board.toml" "$CI_OUT/BaldurSensorsBoard.h"
           docker run --rm -v "$CI_BASE:/work" "$TAG" bash -lc '
@@ -302,6 +334,8 @@ jobs:
 
           PKG="$CI_BASE/artifact"
           mkdir -p "$PKG"
+          # Provide gzip as well as zstd so vanilla macOS without Homebrew zstd can unpack natively!
+          gzip -6 -c "$KC" > "$PKG/kernelcollection-persistent.bin.gz"
           zstd -9 -T0 "$KC" -o "$PKG/kernelcollection-persistent.bin.zst"
           cp "$CI_OUT/collection-persistent.log" "$PKG/"
           cp "$CI_OUT/kernelcollection-persistent.natives.json" "$PKG/"
@@ -322,7 +356,7 @@ jobs:
           )
           (
             cd "$PKG"
-            sha256sum kernelcollection-persistent.bin.zst baldur-osk sm8750-rotated >> SHA256SUMS.txt
+            sha256sum kernelcollection-persistent.bin.gz kernelcollection-persistent.bin.zst baldur-osk sm8750-rotated >> SHA256SUMS.txt
           )
           cat "$PKG/SHA256SUMS.txt"
           ls -lh "$PKG"

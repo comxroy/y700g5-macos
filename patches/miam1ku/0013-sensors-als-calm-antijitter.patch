@@ -1,0 +1,207 @@
+diff --git a/xnu-kit/drivers/soc/sensors/Sm8750Sensors/SensorsAlsCalm.h b/xnu-kit/drivers/soc/sensors/Sm8750Sensors/SensorsAlsCalm.h
+new file mode 100644
+index 0000000..617da7d
+--- /dev/null
++++ b/xnu-kit/drivers/soc/sensors/Sm8750Sensors/SensorsAlsCalm.h
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Calm anti-jitter ambient light filter for Sm8750Sensors' native IOHIDEventService (CoreBrightness).
++ * Prevents small sensor fluctuations and passing hand shadows from triggering continuous 165 fps
++ * CoreBrightness 5-second fades while keeping instant response on wake/session start.
++ * Portable C++, integer only (-mgeneral-regs-only safe), host-tested in tests/als_calm_host.cpp. */
++#pragma once
++#include <stdint.h>
++
++namespace sm8750als {
++
++constexpr uint32_t kDefaultCalmPercent = 20u;  // +/- 20% + 3 lux deadband
++constexpr uint32_t kBrighterDwellMs    = 1500u;
++constexpr uint32_t kDarkerDwellMs      = 3000u;
++constexpr uint32_t kMinChangeGapMs     = 100u;
++constexpr uint32_t kRepeatHeartbeatMs  = 2000u;
++constexpr uint32_t kMaxLux             = 200000u;
++
++class CalmFilter {
++  uint32_t settledLux_ = 0;
++  uint64_t pendingSinceMs_ = 0;
++  bool hasSettled_ = false;
++  bool pendingBrighter_ = false;
++
++  uint32_t toldLux_ = 0;
++  uint64_t toldAtMs_ = 0;
++  bool hasTold_ = false;
++
++ public:
++  void forget()
++  {
++    hasSettled_ = false;
++    pendingSinceMs_ = 0;
++    pendingBrighter_ = false;
++    hasTold_ = false;
++    toldAtMs_ = 0;
++  }
++
++  uint32_t currentLux() const { return settledLux_; }
++
++  // Feed a calibrated raw lux sample at monotonic timestamp nowMs.
++  // percent == 0 disables hysteresis (passes every sample through the Teller rate limiter).
++  // Returns true if a HID ALS event should be dispatched with *outLux.
++  bool step(uint32_t rawLux, uint64_t nowMs, uint32_t percent, uint32_t *outLux)
++  {
++    const uint32_t lux = rawLux > kMaxLux ? kMaxLux : rawLux;
++    if (!hasSettled_ || percent == 0u) {
++      hasSettled_ = true;
++      pendingSinceMs_ = 0;
++      settledLux_ = lux;
++    } else {
++      const uint32_t room = static_cast<uint32_t>((uint64_t(settledLux_) * percent) / 100u) + 3u;
++      const bool brighter = lux > settledLux_;
++      const uint32_t diff = brighter ? (lux - settledLux_) : (settledLux_ - lux);
++      if (diff <= room) {
++        pendingSinceMs_ = 0;
++      } else if (!pendingSinceMs_ || pendingBrighter_ != brighter) {
++        pendingSinceMs_ = nowMs ? nowMs : 1u;
++        pendingBrighter_ = brighter;
++      } else {
++        const uint64_t elapsed = nowMs >= pendingSinceMs_ ? (nowMs - pendingSinceMs_) : 0u;
++        const uint32_t need = brighter ? kBrighterDwellMs : kDarkerDwellMs;
++        if (elapsed >= need) {
++          settledLux_ = lux;
++          pendingSinceMs_ = 0;
++        }
++      }
++    }
++
++    if (outLux) *outLux = settledLux_;
++
++    const uint64_t sinceTold = (hasTold_ && nowMs >= toldAtMs_) ? (nowMs - toldAtMs_) : 0u;
++    if (hasTold_ && sinceTold < (settledLux_ == toldLux_ ? kRepeatHeartbeatMs : kMinChangeGapMs)) {
++      return false;
++    }
++    toldLux_ = settledLux_;
++    toldAtMs_ = nowMs;
++    hasTold_ = true;
++    return true;
++  }
++};
++
++}  // namespace sm8750als
+diff --git a/xnu-kit/drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp b/xnu-kit/drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp
+index 889ba47..ddfe370 100644
+--- a/xnu-kit/drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp
++++ b/xnu-kit/drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp
+@@ -65,6 +65,7 @@ extern "C" {
+ #include "SensorsHealth.h"
+ #include "SensorsLoad.h"
+ #include "SensorsPolicy.h"
++#include "SensorsAlsCalm.h"
+ #include "SensorsRpc.h"
+ #include "SensorsStream.h"
+ #include "SensorsText.h"
+@@ -120,7 +121,7 @@ struct Args {
+   uint64_t rpcPa;
+   uint32_t rpcFrame, rpcLadder, rpcDeadline;   // the file service's framing, its ladder, the attach -> listening deadline (s)
+   // level 4 (sensors.md §5c), and the consumers' own arguments it follows
+-  uint32_t als, rotate, accelHz, accelBatch, accelCover, conditionTrace;
++  uint32_t als, alsCalm, rotate, accelHz, accelBatch, accelCover, conditionTrace;
+   uint32_t rotateAgent, rotateTest;
+   char axesText[32];
+   SfxAxes axes;
+@@ -158,6 +159,8 @@ void readArgs()
+   if (gArgs.rpcDeadline < 5) gArgs.rpcDeadline = 5;
+   if (gArgs.rpcDeadline > 45) gArgs.rpcDeadline = 45;   // the sensor PD's watchdog fired 59 s after an attach left unserved
+   gArgs.als = bootArg("sm8750-sensors-als", 1) ? 1 : 0;
++  gArgs.alsCalm = bootArg("sm8750-sensors-als-calm", sm8750als::kDefaultCalmPercent);
++  if (gArgs.alsCalm > 100) gArgs.alsCalm = 100;
+   gArgs.rotate = bootArg("sm8750-sensors-rotate", 1);
+   gArgs.accelCover = bootArg("sm8750-sensors-accel-cover", 0) == 1 && gArgs.rotate >= 2;
+   gArgs.accelHz = bootArg("sm8750-sensors-accel-hz", SS_ACCEL_HZ);
+@@ -889,10 +892,12 @@ int gStreamPort[SS_STREAMS] = {-1, -1};
+ Sm8750QrtrServer gStreamServer[SS_STREAMS];
+ IOService *gSelf;
+ Sm8750AlsService *gAlsService;
++sm8750als::CalmFilter gAlsCalm;
+ bool gAlsFailed;
+ 
+ void stopAlsService()
+ {
++  gAlsCalm.forget();
+   if (!gAlsService) return;
+   gAlsService->clearReading();
+   gAlsService->terminate();
+@@ -965,8 +970,15 @@ void ssPublish(void *, const SsOutputs *o)
+     d->release();
+   }
+   if (gAlsService && (o->changed & (SS_OUT_LIGHT_STATE | SS_OUT_LUX))) {
+-    if (valid) gAlsService->publishReading(o->lux);
+-    else gAlsService->clearReading();
++    if (valid) {
++      uint32_t calmLux = o->lux;
++      const bool emit = gAlsCalm.step(o->lux, nowMs(), gArgs.alsCalm, &calmLux);
++      gSelf->setProperty("sm8750-sensors-als-calm-lux", uint64_t(calmLux), 32);
++      if (emit) gAlsService->publishReading(calmLux);
++    } else {
++      gAlsCalm.forget();
++      gAlsService->clearReading();
++    }
+   }
+   gSelf->setProperty("sm8750-sensors-seq", o->seq, 64);
+   if (o->changed & SS_OUT_EDGE) gSelf->messageClients(kIOMessageServicePropertyChange);   // sm8750-rotated's interest notification
+diff --git a/xnu-kit/drivers/soc/sensors/tests/als_calm_host.cpp b/xnu-kit/drivers/soc/sensors/tests/als_calm_host.cpp
+new file mode 100644
+index 0000000..8673fc8
+--- /dev/null
++++ b/xnu-kit/drivers/soc/sensors/tests/als_calm_host.cpp
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit test for Sm8750Sensors/SensorsAlsCalm.h.
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include "SensorsAlsCalm.h"
++
++int main() {
++    sm8750als::CalmFilter f;
++    uint32_t out = 0;
++
++    // 1. First sample after boot/wake publishes immediately
++    assert(f.step(100, 1000, 20, &out) == true && out == 100);
++
++    // 2. Small fluctuations within 20% + 3 lux (77..123) never change settled lux
++    assert(f.step(115, 1500, 20, &out) == false && out == 100);
++    assert(f.step(85, 2500, 20, &out) == false && out == 100);
++    // Heartbeat at >= 2000 ms repeats settled 100 without changing brightness target
++    assert(f.step(92, 3100, 20, &out) == true && out == 100);
++
++    // 3. Passing hand shadow (drops to 10 lux for 2.5 s < 3.0 s darker dwell) is ignored
++    assert(f.step(10, 3500, 20, &out) == false && out == 100);
++    assert(f.step(10, 5000, 20, &out) == false && out == 100);
++    assert(f.step(10, 6000, 20, &out) == true && out == 100);  // heartbeat still 100
++    assert(f.step(100, 6200, 20, &out) == false && out == 100); // hand moved away, timer reset
++
++    // 4. Genuine darkening sustained >= 3000 ms updates settled lux
++    assert(f.step(20, 7000, 20, &out) == false && out == 100);
++    assert(f.step(20, 9999, 20, &out) == true && out == 100);  // heartbeat at 9999, still 100
++    assert(f.step(20, 10000, 20, &out) == false && out == 20); // changed to 20, rate-limited 100 ms from 9999
++    assert(f.step(20, 10100, 20, &out) == true && out == 20);  // emitted after 100 ms min gap
++
++    // 5. Genuine brightening sustained >= 1500 ms updates faster than darkening
++    assert(f.step(400, 11000, 20, &out) == false && out == 20);
++    assert(f.step(400, 12499, 20, &out) == true && out == 20);  // heartbeat at +2399 ms, still 20
++    assert(f.step(400, 12500, 20, &out) == false && out == 400); // settled to 400, rate-limited 100 ms
++    assert(f.step(400, 12600, 20, &out) == true && out == 400);
++
++    // 6. forget() resets state so next wake sample jumps instantaneously
++    f.forget();
++    assert(f.step(5, 20000, 20, &out) == true && out == 5);
++
++    // 7. percent == 0 disables hysteresis (passes through immediately after 100 ms Teller gap)
++    assert(f.step(6, 20200, 0, &out) == true && out == 6);
++
++    // 8. Clamp absurd sensor readings to kMaxLux
++    f.forget();
++    assert(f.step(9999999u, 30000, 20, &out) == true && out == sm8750als::kMaxLux);
++
++    std::printf("PASS als_calm_host\n");
++    return 0;
++}

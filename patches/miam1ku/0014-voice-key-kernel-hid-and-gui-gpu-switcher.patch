@@ -1,0 +1,734 @@
+diff --git a/tools/baldur-osk/BaldurControlCenter.h b/tools/baldur-osk/BaldurControlCenter.h
+index 2ab3821..995ff62 100644
+--- a/tools/baldur-osk/BaldurControlCenter.h
++++ b/tools/baldur-osk/BaldurControlCenter.h
+@@ -45,6 +45,9 @@
+ @property (nonatomic, assign) int bypassLimitPct;
+ @property (nonatomic, assign) BOOL bypassChargeHeld;
+ @property (nonatomic, assign) BOOL bypassExternalPower;
++@property (nonatomic, assign) int voiceKeyMode;          // 0 = Auto (tap Dictation / hold Fn), 1 = Dictation, 2 = Fn PTT
++@property (nonatomic, copy) NSString *gpuActiveDriver;   // @"turnip", @"nmv2", or @"unknown"
++@property (nonatomic, assign) BOOL gpuDualSlotReady;
+ @end
+ 
+ @implementation BaldurControlCenterState
+@@ -79,6 +82,8 @@
+ - (void)ccSelectRefreshRateHz:(int)hz;
+ - (void)ccSelectScalePercent:(int)pct;
+ - (void)ccSelectBypassLimitPct:(int)pct;
++- (void)ccSelectVoiceKeyMode:(int)mode;
++- (void)ccSwitchGpuDriver:(NSString *)target;
+ - (void)ccRequestRestartToAndroid;
+ @end
+ 
+@@ -152,6 +157,9 @@ typedef enum {
+     kCCActRefreshRate,
+     kCCActScalePct,
+     kCCActBypassLimit,
++    kCCActVoiceMode,
++    kCCActGpuSwitchTurnip,
++    kCCActGpuSwitchNmv2,
+     kCCActLockNowBottom,
+     kCCActRestartAndroid,
+ } BaldurCCActionId;
+@@ -347,10 +355,10 @@ typedef struct {
+ @end
+ 
+ @implementation BaldurCCInteractiveView {
+-    BaldurCCHitZone _zones[64];
++    BaldurCCHitZone _zones[88];
+     int _zoneCount;
+-    NSRect _cardRects[16];
+-    CGFloat _cardRadii[16];
++    NSRect _cardRects[24];
++    CGFloat _cardRadii[24];
+     int _cardCount;
+     NSRect _trackSliderBar;
+     NSRect _scrollSliderBar;
+@@ -367,7 +375,7 @@ typedef struct {
+ }
+ 
+ + (CGFloat)preferredWidth { return 344.0; }
+-+ (CGFloat)preferredHeight { return 686.0; }
+++ (CGFloat)preferredHeight { return 816.0; }
+ 
+ - (instancetype)initWithFrame:(NSRect)frame {
+     self = [super initWithFrame:frame];
+@@ -390,7 +398,7 @@ typedef struct {
+ }
+ 
+ - (void)addCard:(NSRect)r radius:(CGFloat)rad {
+-    if (_cardCount < 16) {
++    if (_cardCount < 24) {
+         _cardRects[_cardCount] = r;
+         _cardRadii[_cardCount] = rad;
+         _cardCount++;
+@@ -398,7 +406,7 @@ typedef struct {
+ }
+ 
+ - (void)addZone:(NSRect)r action:(BaldurCCActionId)act param:(int)param {
+-    if (_zoneCount < 64) {
++    if (_zoneCount < 88) {
+         _zones[_zoneCount++] = (BaldurCCHitZone){ r, act, param };
+     }
+ }
+@@ -520,7 +528,25 @@ typedef struct {
+     }
+     y += 56.0 + gap;
+ 
+-    // 9. Row 9: Lock Now | Restart to Android (y=644..680, bottom pad=6 -> total 686pt)
++    // 8C. Row 8C: Voice Key Mode (y=644..700)
++    NSRect rVoice = NSMakeRect(pad, y, cw, 56.0);
++    [self addCard:rVoice radius:18.0];
++    CGFloat vmPillW = (cw - 24.0 - 6.0 * 2.0) / 3.0;
++    for (int i = 0; i < 3; ++i) {
++        [self addZone:NSMakeRect(pad + 12.0 + i * (vmPillW + 6.0), y + 25.0, vmPillW, 24.0)
++               action:kCCActVoiceMode param:i];
++    }
++    y += 56.0 + gap;
++
++    // 8D. Row 8D: GPU Driver Switcher (Turnip <-> NativeMetal V2, y=706..768)
++    NSRect rGpu = NSMakeRect(pad, y, cw, 62.0);
++    [self addCard:rGpu radius:18.0];
++    CGFloat gpuBtnW = (cw - 24.0 - 8.0) * 0.5;
++    [self addZone:NSMakeRect(pad + 12.0, y + 27.0, gpuBtnW, 27.0) action:kCCActGpuSwitchTurnip param:0];
++    [self addZone:NSMakeRect(pad + 12.0 + gpuBtnW + 8.0, y + 27.0, gpuBtnW, 27.0) action:kCCActGpuSwitchNmv2 param:1];
++    y += 62.0 + gap;
++
++    // 9. Row 9: Lock Now | Restart to Android (y=774..810, bottom pad=6 -> total 816pt)
+     NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
+     NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
+     [self addCard:rLockNow radius:18.0];
+@@ -898,6 +924,79 @@ typedef struct {
+     }
+     y += 56.0 + gap;
+ 
++    // Row 8C: Voice Key Mode
++    NSRect rVoice = NSMakeRect(pad, y, cw, 56.0);
++    baldurDrawGlassCard(rVoice, 18.0, 0.46, 0.20);
++    [@"语音输入键" drawAtPoint:NSMakePoint(pad + 14.0, y + 6.0) withAttributes:hAttr];
++    NSString *vmRight = (st.voiceKeyMode == 1) ? @"F5 系统听写" : ((st.voiceKeyMode == 2) ? @"按住 Fn (微信)" : @"短按听写 · 长按 Fn");
++    NSSize vmRSz = [vmRight sizeWithAttributes:rAttr];
++    [vmRight drawAtPoint:NSMakePoint(pad + cw - 14.0 - vmRSz.width, y + 6.0) withAttributes:rAttr];
++    NSArray<NSString *> *vmLbls = @[ @"自动(推荐)", @"系统听写", @"微信 Fn" ];
++    CGFloat vmPillW = (cw - 24.0 - 6.0 * 2.0) / 3.0;
++    for (int i = 0; i < 3; ++i) {
++        NSRect vr = NSMakeRect(pad + 12.0 + i * (vmPillW + 6.0), y + 25.0, vmPillW, 24.0);
++        BOOL sel = (st.voiceKeyMode == i);
++        NSBezierPath *vp = [NSBezierPath bezierPathWithRoundedRect:vr xRadius:8.5 yRadius:8.5];
++        [(sel ? baldurAccentBlue() : [NSColor colorWithWhite:1.0 alpha:0.12]) setFill];
++        [vp fill];
++        NSDictionary *la = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:(sel ? NSFontWeightSemibold : NSFontWeightMedium)],
++                              NSForegroundColorAttributeName: [NSColor whiteColor] };
++        NSSize lsz = [vmLbls[(NSUInteger)i] sizeWithAttributes:la];
++        [vmLbls[(NSUInteger)i] drawAtPoint:NSMakePoint(round(NSMidX(vr) - lsz.width * 0.5), round(NSMidY(vr) - lsz.height * 0.5)) withAttributes:la];
++    }
++    y += 56.0 + gap;
++
++    // Row 8D: GPU Rendering Backend Switcher (Turnip <-> NativeMetal V2)
++    BOOL isNmv2 = [st.gpuActiveDriver isEqualToString:@"nmv2"];
++    BOOL isTurnip = [st.gpuActiveDriver isEqualToString:@"turnip"] || (!isNmv2 && st.gpuDualSlotReady);
++    NSRect rGpu = NSMakeRect(pad, y, cw, 62.0);
++    baldurDrawGlassCard(rGpu, 18.0, isNmv2 ? 0.52 : 0.46, isNmv2 ? 0.26 : 0.20);
++    [@"显卡渲染后端" drawAtPoint:NSMakePoint(pad + 14.0, y + 6.0) withAttributes:hAttr];
++    NSString *gpuRight = nil;
++    NSColor *gpuRightColor = [NSColor colorWithWhite:1.0 alpha:0.68];
++    if (!st.gpuDualSlotReady) {
++        gpuRight = @"未安装双槽工具";
++    } else if (isNmv2) {
++        gpuRight = @"当前: NativeMetal V2";
++        gpuRightColor = [NSColor colorWithSRGBRed:0.35 green:0.92 blue:0.58 alpha:0.96];
++    } else {
++        gpuRight = @"当前: Turnip (稳定)";
++        gpuRightColor = [NSColor colorWithSRGBRed:0.45 green:0.78 blue:1.0 alpha:0.95];
++    }
++    NSDictionary *gpuRAttr = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium],
++                                NSForegroundColorAttributeName: gpuRightColor };
++    NSSize gpuRSz = [gpuRight sizeWithAttributes:gpuRAttr];
++    [gpuRight drawAtPoint:NSMakePoint(pad + cw - 14.0 - gpuRSz.width, y + 6.0) withAttributes:gpuRAttr];
++
++    CGFloat gpuBtnW = (cw - 24.0 - 8.0) * 0.5;
++    NSRect rTurnipBtn = NSMakeRect(pad + 12.0, y + 27.0, gpuBtnW, 27.0);
++    NSRect rNmv2Btn   = NSMakeRect(pad + 12.0 + gpuBtnW + 8.0, y + 27.0, gpuBtnW, 27.0);
++    NSRect gRects[2]  = { rTurnipBtn, rNmv2Btn };
++    BOOL gSel[2]      = { isTurnip, isNmv2 };
++    NSArray<NSString *> *gLbls = @[ @"Turnip · 稳定", @"NativeMetal V2" ];
++    NSArray<NSString *> *gSyms = @[ @"shield.lefthalf.filled", @"bolt.fill" ];
++    for (int i = 0; i < 2; ++i) {
++        NSBezierPath *gp = [NSBezierPath bezierPathWithRoundedRect:gRects[i] xRadius:9.5 yRadius:9.5];
++        NSColor *gFill = gSel[i]
++            ? (i == 1 ? [NSColor colorWithSRGBRed:0.16 green:0.72 blue:0.42 alpha:0.92] : baldurAccentBlue())
++            : [NSColor colorWithWhite:1.0 alpha:0.12];
++        [gFill setFill];
++        [gp fill];
++        NSImage *gi = baldurSymbolImage(gSyms[(NSUInteger)i], 10.5, NSFontWeightSemibold, [NSColor whiteColor]);
++        NSDictionary *ga = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.8 weight:(gSel[i] ? NSFontWeightSemibold : NSFontWeightMedium)],
++                              NSForegroundColorAttributeName: [NSColor whiteColor] };
++        NSSize gsz = [gLbls[(NSUInteger)i] sizeWithAttributes:ga];
++        CGFloat tot = (gi ? gi.size.width + 4.0 : 0.0) + gsz.width;
++        CGFloat sx = round(NSMidX(gRects[i]) - tot * 0.5);
++        if (gi) {
++            [gi drawInRect:NSMakeRect(sx, round(NSMidY(gRects[i]) - gi.size.height * 0.5), gi.size.width, gi.size.height)
++                  fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
++            sx += gi.size.width + 4.0;
++        }
++        [gLbls[(NSUInteger)i] drawAtPoint:NSMakePoint(sx, round(NSMidY(gRects[i]) - gsz.height * 0.5)) withAttributes:ga];
++    }
++    y += 62.0 + gap;
++
+     // Row 9: Lock Now | Restart to Android
+     NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
+     NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
+@@ -980,6 +1079,9 @@ typedef struct {
+         case kCCActRefreshRate:     [self.delegate ccSelectRefreshRateHz:z.param]; break;
+         case kCCActScalePct:        [self.delegate ccSelectScalePercent:z.param]; break;
+         case kCCActBypassLimit:     [self.delegate ccSelectBypassLimitPct:z.param]; break;
++        case kCCActVoiceMode:       [self.delegate ccSelectVoiceKeyMode:z.param]; break;
++        case kCCActGpuSwitchTurnip: [self.delegate ccSwitchGpuDriver:@"turnip"]; break;
++        case kCCActGpuSwitchNmv2:   [self.delegate ccSwitchGpuDriver:@"nmv2"]; break;
+         case kCCActLockNowBottom:   [self.delegate ccTriggerLockNow]; break;
+         case kCCActRestartAndroid:  [self.delegate ccRequestRestartToAndroid]; break;
+         default: break;
+diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
+index 02f6bdb..051981c 100644
+--- a/tools/baldur-osk/baldur-osk.m
++++ b/tools/baldur-osk/baldur-osk.m
+@@ -94,6 +94,8 @@ typedef struct {
+ @property (nonatomic, copy) void (^onConnectionChanged)(BOOL connected);
+ - (void)start;
+ - (void)sendMods:(uint8_t)mods key:(uint8_t)hid;
++- (void)sendAppleFnDown:(BOOL)down;
++- (void)sendDictationTap;
+ @end
+ 
+ @implementation BaldurHidKbd {
+@@ -187,6 +189,33 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
+     return rc;
+ }
+ 
++- (IOReturn)writeVoiceCmd:(uint8_t)cmd {
++    if (!_dev) return kIOReturnNotAttached;
++    uint8_t pkt[8] = { 7, 0, 0, 0, 0, 0, 0xFE, cmd };
++    IOReturn rc = IOHIDDeviceSetReport(_dev, kIOHIDReportTypeFeature, 7, pkt, sizeof(pkt));
++    if (rc != kIOReturnSuccess) {
++        rc = IOHIDDeviceSetReport(_dev, kIOHIDReportTypeFeature, 7, pkt + 1, sizeof(pkt) - 1);
++    }
++    return rc;
++}
++
++- (void)sendAppleFnDown:(BOOL)down {
++    IOReturn rc = [self writeVoiceCmd:(down ? 0x01 : 0x00)];
++    oskLog("BaldurHidKbd: kernel AppleFn down=%d rc=0x%x", down ? 1 : 0, (unsigned)rc);
++}
++
++- (void)sendDictationTap {
++    IOReturn rc = [self writeVoiceCmd:0x11];
++    oskLog("BaldurHidKbd: kernel Consumer Dictation (0x00CF) tap rc=0x%x", (unsigned)rc);
++    __weak typeof(self) weakSelf = self;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)),
++                   dispatch_get_main_queue(), ^{
++        BaldurHidKbd *s = weakSelf;
++        if (!s) return;
++        (void)[s writeVoiceCmd:0x10];
++    });
++}
++
+ - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
+     if (!_dev) {
+         if (_logCount < 20) {
+@@ -421,9 +450,11 @@ typedef struct {
+ @interface BaldurGlassKeyView : NSView
+ @property (nonatomic, strong) BaldurHidKbd *hid;
+ @property (nonatomic, assign) BOOL dockedMode;
++@property (nonatomic, assign) int voiceMode; // 0=auto (tap Dictation / hold Fn), 1=Dictation only, 2=Fn PTT only
+ @property (nonatomic, copy) void (^onHideRequested)(void);
+ @property (nonatomic, copy) void (^onToggleDockMode)(void);
+ @property (nonatomic, copy) void (^onUserResized)(NSSize newSize);
++@property (nonatomic, copy) void (^onVoiceHud)(NSString *title, NSString *sub, NSString *sym);
+ - (void)handleDirectTouchEvent:(NSEvent *)event phase:(NSTouchPhase)phase;
+ - (BOOL)hasActiveDirectContact;
+ @end
+@@ -470,7 +501,9 @@ typedef struct {
+ 
+     int _pressedIdx;
+     BOOL _flickEngaged;
+-    BOOL _voiceHeld;     // voice PTT key is being held: synthetic Fn keyDown is outstanding
++    BOOL _voiceHeld;     // voice key is currently pressed
++    BOOL _voiceFnSent;   // kernel Apple Fn down was emitted and needs release
++    NSTimer *_voiceHoldTimer;
+     NSPoint _downViewPt;
+     NSTimer *_repeatTimer;
+ 
+@@ -618,7 +651,11 @@ typedef struct {
+             stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
+             fg = [NSColor whiteColor];
+         } else if (active) {
+-            fill = [NSColor colorWithSRGBRed:0.08 green:0.52 blue:1.00 alpha:0.78];
++            if (sp->action == kActVoice && _voiceFnSent) {
++                fill = [NSColor colorWithSRGBRed:0.96 green:0.24 blue:0.22 alpha:0.90];
++            } else {
++                fill = [NSColor colorWithSRGBRed:0.08 green:0.52 blue:1.00 alpha:0.78];
++            }
+             stroke = [NSColor colorWithWhite:1.0 alpha:0.35];
+             fg = [NSColor whiteColor];
+         } else if (sp->style == kStyleTopBar) {
+@@ -745,34 +782,86 @@ typedef struct {
+     _repeatTimer = nil;
+ }
+ 
+-// Voice input key (PTT): hold = synthetic Fn keyDown (keyCode 63 + kCGEventFlagMaskSecondaryFn), release = keyUp.
+-// WeType's "hold Fn to talk" hotkey ignores Fn+Space toggles and bare Fn without the flag (verified on device).
+-- (void)postVoiceFnKey:(BOOL)down {
+-    CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)63, down ? true : false);
++// Voice input key (Zero-TCC kernel HID):
++//   - Apple Fn / Globe (Usage Page 0x00FF, Usage 0x03) via BaldurVirtualKbdHID Report ID 2
++//   - Consumer Dictation (Usage Page 0x000C, Usage 0x00CF) via BaldurVirtualKbdHID Report ID 3
++// Also posts kCGEventFlagsChanged (keyCode 63) as an optional secondary fallback when TCC is granted.
++- (void)postVoiceFnFallback:(BOOL)down {
++    CGEventRef ev = CGEventCreate(NULL);
+     if (!ev) return;
++    CGEventSetType(ev, kCGEventFlagsChanged);
++    CGEventSetIntegerValueField(ev, kCGKeyboardEventKeycode, 63);
+     CGEventSetFlags(ev, down ? kCGEventFlagMaskSecondaryFn : (CGEventFlags)0);
+     CGEventPost(kCGHIDEventTap, ev);
+     CFRelease(ev);
+ }
+ 
++- (void)engageVoiceFnPtt {
++    if (_voiceFnSent) return;
++    _voiceFnSent = YES;
++    [self.hid sendAppleFnDown:YES];
++    [self postVoiceFnFallback:YES];
++    oskLog("baldur-osk: voice PTT engaged (kernel AppleFn 0xFF:0x03)");
++    [self setNeedsDisplay:YES];
++}
++
+ - (void)voiceKeyDown {
+     if (_voiceHeld) return;
+     _voiceHeld = YES;
+-    [self postVoiceFnKey:YES];
+-    oskLog("baldur-osk: voice PTT down (Fn 63)");
++    _voiceFnSent = NO;
++    [_voiceHoldTimer invalidate];
++    _voiceHoldTimer = nil;
++
++    if (self.voiceMode == 2) {
++        // Fn PTT only: engage immediately on press (WeType hold-Fn-to-talk)
++        [self engageVoiceFnPtt];
++    } else if (self.voiceMode == 0) {
++        // Auto mode: tap (<0.22s) triggers macOS Dictation (0x0C:0x00CF); hold (>=0.22s) engages Fn PTT
++        __weak typeof(self) weakSelf = self;
++        _voiceHoldTimer = [NSTimer scheduledTimerWithTimeInterval:0.22 repeats:NO block:^(NSTimer *t) {
++            (void)t;
++            BaldurGlassKeyView *s = weakSelf;
++            if (!s || !s->_voiceHeld) return;
++            s->_voiceHoldTimer = nil;
++            [s engageVoiceFnPtt];
++        }];
++    }
+     [self setNeedsDisplay:YES];
+ }
+ 
+ - (void)voiceKeyUp {
+-    if (!_voiceHeld) return;
++    if (!_voiceHeld && !_voiceFnSent) return;
++    BOOL wasHeld = _voiceHeld;
++    BOOL wasFnSent = _voiceFnSent;
+     _voiceHeld = NO;
+-    [self postVoiceFnKey:NO];
+-    oskLog("baldur-osk: voice PTT up");
++    _voiceFnSent = NO;
++    [_voiceHoldTimer invalidate];
++    _voiceHoldTimer = nil;
++
++    if (wasFnSent) {
++        [self.hid sendAppleFnDown:NO];
++        [self postVoiceFnFallback:NO];
++        oskLog("baldur-osk: voice PTT released (kernel AppleFn up)");
++    } else if (wasHeld && (self.voiceMode == 0 || self.voiceMode == 1)) {
++        // Short tap in Auto mode, or any tap in System Dictation mode -> F5 Voice Command (0x0C:0x00CF)
++        [self.hid sendDictationTap];
++        if (self.onVoiceHud) {
++            self.onVoiceHud(@"语音听写", @"已发送系统听写键 (F5)", @"mic.fill");
++        }
++    }
+     [self setNeedsDisplay:YES];
+ }
+ 
+ - (void)releaseVoiceKeyIfHeld {
+-    [self voiceKeyUp];
++    [_voiceHoldTimer invalidate];
++    _voiceHoldTimer = nil;
++    if (_voiceFnSent) {
++        _voiceFnSent = NO;
++        [self.hid sendAppleFnDown:NO];
++        [self postVoiceFnFallback:NO];
++    }
++    _voiceHeld = NO;
++    [self setNeedsDisplay:YES];
+ }
+ 
+ - (void)emitKeySpec:(const KeySpec *)sp useFlick:(BOOL)useFlick {
+@@ -1430,6 +1519,7 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
+     BOOL _rotLocked;
+     BOOL _autoPopupEnabled;
+     int _autoPopupMode;                  // 0 = off, 1 = click-gated (default), 2 = always
++    int _voiceKeyMode;                   // 0 = auto, 1 = dictation (F5), 2 = Fn PTT
+     NSTimeInterval _lastPointerClickAt;  // last global left-click (click-gated auto-popup)
+     BOOL _hideOskOnExternalKbd;
+     BOOL _dynamicVolumeKeys;
+@@ -1603,6 +1693,16 @@ static BOOL baldurApplyBypassChargeLimit(int pct) {
+     st.bypassLimitPct = bpLim;
+     st.bypassChargeHeld = bpHeld;
+     st.bypassExternalPower = bpExt;
++    st.voiceKeyMode = _voiceKeyMode;
++    st.gpuDualSlotReady = [[NSFileManager defaultManager] isExecutableFileAtPath:@"/usr/local/libexec/baldur-gpu-switch.sh"];
++    NSString *gpuState = [NSString stringWithContentsOfFile:@"/usr/local/share/baldur-gpu/active-driver"
++                                                   encoding:NSUTF8StringEncoding error:nil];
++    gpuState = [gpuState stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
++    if ([gpuState isEqualToString:@"nmv2"] || [gpuState isEqualToString:@"turnip"]) {
++        st.gpuActiveDriver = gpuState;
++    } else {
++        st.gpuActiveDriver = st.gpuDualSlotReady ? @"turnip" : @"unknown";
++    }
+     return st;
+ }
+ 
+@@ -2099,6 +2199,111 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
+     });
+ }
+ 
++- (void)ccSelectVoiceKeyMode:(int)mode {
++    if (mode < 0 || mode > 2) mode = 0;
++    _voiceKeyMode = mode;
++    _kbdView.voiceMode = mode;
++    [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:@"BaldurOskVoiceModeV1"];
++    [self refreshControlCenter];
++    NSString *sub = (mode == 1) ? @"点击直接发送 F5 听写键"
++                  : ((mode == 2) ? @"按住发送内核硬件 Fn 键" : @"短按系统听写 · 长按微信 Fn");
++    [self showRotationHud:@"语音输入键模式已更新" subtitle:sub symbol:@"mic.fill"];
++}
++
++- (void)ccSwitchGpuDriver:(NSString *)target {
++    if (![target isEqualToString:@"turnip"] && ![target isEqualToString:@"nmv2"]) return;
++    [_controlCenter hide];
++    NSString *switcher = @"/usr/local/libexec/baldur-gpu-switch.sh";
++    __weak typeof(self) weakSelf = self;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        BaldurOskApp *s = weakSelf;
++        if (!s) return;
++        [NSApp activateIgnoringOtherApps:YES];
++        if (![[NSFileManager defaultManager] isExecutableFileAtPath:switcher]) {
++            NSAlert *miss = [[NSAlert alloc] init];
++            miss.messageText = @"尚未安装双显卡热切工具";
++            miss.informativeText = @"请先双击套件中的「一键安装 v4 内核与双显卡.app」，完成安装后即可在此一键切换 Turnip 与 NativeMetal V2。";
++            [miss addButtonWithTitle:@"好"];
++            [miss layout];
++            miss.window.level = NSPopUpMenuWindowLevel + 4;
++            [miss runModal];
++            return;
++        }
++        BOOL toNmv2 = [target isEqualToString:@"nmv2"];
++        NSAlert *alert = [[NSAlert alloc] init];
++        alert.messageText = toNmv2 ? @"切换到 NativeMetal V2（加速版）？" : @"切回 Turnip（稳定默认）？";
++        alert.informativeText = toNmv2
++            ? @"将把 MACOS_ESP 上的显卡驱动切换为 NativeMetal V2（保留所有 v4 内核补丁与序列号不变）。\n\n提示：NMV2 为实验性加速驱动，建议避免同时打开多个重度 GPU 应用；如遇卡死可随时一键切回 Turnip。"
++            : @"将把 MACOS_ESP 上的显卡驱动切回官方稳定版 Turnip（保留所有 v4 内核补丁与序列号不变）。";
++        [alert addButtonWithTitle:@"切换并立即重启"];
++        [alert addButtonWithTitle:@"仅切换（稍后重启）"];
++        [alert addButtonWithTitle:@"取消"];
++        alert.alertStyle = toNmv2 ? NSAlertStyleInformational : NSAlertStyleWarning;
++        [alert layout];
++        alert.window.level = NSPopUpMenuWindowLevel + 4;
++        NSModalResponse resp = [alert runModal];
++        if (resp == NSAlertThirdButtonReturn) return;
++        BOOL rebootNow = (resp == NSAlertFirstButtonReturn);
++
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++            NSString *asCmd = [NSString stringWithFormat:
++                @"do shell script \"/usr/local/libexec/baldur-gpu-switch.sh %@\" with administrator privileges",
++                target];
++            NSTask *t = [[NSTask alloc] init];
++            t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
++            t.arguments = @[ @"-e", asCmd ];
++            NSPipe *outPipe = [NSPipe pipe];
++            NSPipe *errPipe = [NSPipe pipe];
++            t.standardOutput = outPipe;
++            t.standardError = errPipe;
++            NSError *launchErr = nil;
++            BOOL ok = [t launchAndReturnError:&launchErr];
++            if (ok) [t waitUntilExit];
++            NSData *errData = [[errPipe fileHandleForReading] readDataToEndOfFile];
++            NSString *errStr = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] ?: @"";
++            int status = ok ? t.terminationStatus : -1;
++
++            dispatch_async(dispatch_get_main_queue(), ^{
++                BaldurOskApp *s2 = weakSelf;
++                if (!s2) return;
++                if (status == 0) {
++                    [s2 refreshControlCenter];
++                    if (rebootNow) {
++                        [s2 showRotationHud:(toNmv2 ? @"已切换至 NativeMetal V2" : @"已切回 Turnip 稳定版")
++                                   subtitle:@"正在重启以应用新显卡驱动…"
++                                     symbol:@"bolt.fill"];
++                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
++                                       dispatch_get_main_queue(), ^{
++                            [s2 triggerGuaranteedDirectReboot];
++                        });
++                    } else {
++                        [NSApp activateIgnoringOtherApps:YES];
++                        NSAlert *done = [[NSAlert alloc] init];
++                        done.messageText = toNmv2 ? @"已切换至 NativeMetal V2" : @"已切回 Turnip（稳定版）";
++                        done.informativeText = @"MACOS_ESP 已写入并通过 SHA-256 校验，下次重启 macOS 后生效。";
++                        [done addButtonWithTitle:@"好"];
++                        [done layout];
++                        done.window.level = NSPopUpMenuWindowLevel + 4;
++                        [done runModal];
++                    }
++                } else if ([errStr containsString:@"-128"] || [errStr containsString:@"User canceled"]) {
++                    // User cancelled admin prompt silently
++                } else {
++                    [NSApp activateIgnoringOtherApps:YES];
++                    NSAlert *fail = [[NSAlert alloc] init];
++                    fail.messageText = @"切换显卡驱动失败";
++                    fail.informativeText = errStr.length ? errStr : (launchErr.localizedDescription ?: @"未知错误");
++                    fail.alertStyle = NSAlertStyleCritical;
++                    [fail addButtonWithTitle:@"好"];
++                    [fail layout];
++                    fail.window.level = NSPopUpMenuWindowLevel + 4;
++                    [fail runModal];
++                }
++            });
++        });
++    });
++}
++
+ - (void)ccRequestRestartToAndroid {
+     [_controlCenter hide];
+     // Defer modal alert to next main-queue turn so touch/mouse event handling & popover teardown finish cleanly.
+@@ -2678,6 +2883,9 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
+     }
+     _autoPopupMode = (int)autoMode;
+     _autoPopupEnabled = (_autoPopupMode != 0);
++    NSInteger vMode = ([ud objectForKey:@"BaldurOskVoiceModeV1"] != nil) ? [ud integerForKey:@"BaldurOskVoiceModeV1"] : 0;
++    if (vMode < 0 || vMode > 2) vMode = 0;
++    _voiceKeyMode = (int)vMode;
+     _hideOskOnExternalKbd = ([ud objectForKey:@"BaldurHideOskOnExtKbd"] == nil) ? YES : [ud boolForKey:@"BaldurHideOskOnExtKbd"];
+     // Default OFF so physical Vol+ is always Volume Up and Vol- is always Volume Down in all orientations.
+     _dynamicVolumeKeys = ([ud objectForKey:@"BaldurDynamicVolumeKeysV2"] == nil) ? NO : [ud boolForKey:@"BaldurDynamicVolumeKeysV2"];
+@@ -2732,6 +2940,11 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
+     oskLog("baldur-osk: launching pid=%d uid=%u", (int)getpid(), (unsigned)getuid());
+ 
+     [self buildPanels];
++    _kbdView.voiceMode = _voiceKeyMode;
++    _kbdView.onVoiceHud = ^(NSString *title, NSString *sub, NSString *sym) {
++        BaldurOskApp *s = weakSelf;
++        if (s) [s showRotationHud:title subtitle:sub symbol:sym];
++    };
+     _hid.onConnectionChanged = ^(BOOL connected) {
+         (void)connected;
+         BaldurOskApp *s = weakSelf;
+diff --git a/xnu-kit/drivers/board/baldur/touch/BaldurVkbdVoice.h b/xnu-kit/drivers/board/baldur/touch/BaldurVkbdVoice.h
+new file mode 100644
+index 0000000..cfc5796
+--- /dev/null
++++ b/xnu-kit/drivers/board/baldur/touch/BaldurVkbdVoice.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Zero-TCC kernel HID voice/dictation command decoder shared between BaldurVkbdCtrlHID
++ * (Feature Report ID 7) and host tests. Uses reserved USB HID keycode 0xFE in keys[4]
++ * so normal 6KRO keyboard reports (which only populate keys[0] and leave keys[1..5]==0)
++ * remain 100% backwards-compatible. */
++#pragma once
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define BALDUR_VKBD_REPORT_ID_KBD      1u
++#define BALDUR_VKBD_REPORT_ID_APPLE_FN 2u  /* Usage Page 0x00FF, Usage 0x03 (Apple Fn/Globe) */
++#define BALDUR_VKBD_REPORT_ID_DICTATE  3u  /* Usage Page 0x000C, Usage 0x00CF (Consumer Voice Command) */
++
++#define BALDUR_VKBD_VOICE_MAGIC        0xFEu
++#define BALDUR_VKBD_VOICE_FN_UP        0x00u
++#define BALDUR_VKBD_VOICE_FN_DOWN      0x01u
++#define BALDUR_VKBD_VOICE_DICT_UP      0x10u
++#define BALDUR_VKBD_VOICE_DICT_DOWN    0x11u
++
++typedef enum {
++    BALDUR_VKBD_CMD_STANDARD = 0,
++    BALDUR_VKBD_CMD_APPLE_FN_UP,
++    BALDUR_VKBD_CMD_APPLE_FN_DOWN,
++    BALDUR_VKBD_CMD_DICTATION_UP,
++    BALDUR_VKBD_CMD_DICTATION_DOWN,
++} BaldurVkbdVoiceCmd;
++
++static inline BaldurVkbdVoiceCmd baldur_vkbd_decode_voice(uint8_t mods, const uint8_t keys[6])
++{
++    if (mods == 0u && keys[0] == 0u && keys[1] == 0u && keys[2] == 0u &&
++        keys[3] == 0u && keys[4] == BALDUR_VKBD_VOICE_MAGIC) {
++        switch (keys[5]) {
++            case BALDUR_VKBD_VOICE_FN_DOWN:   return BALDUR_VKBD_CMD_APPLE_FN_DOWN;
++            case BALDUR_VKBD_VOICE_FN_UP:     return BALDUR_VKBD_CMD_APPLE_FN_UP;
++            case BALDUR_VKBD_VOICE_DICT_DOWN: return BALDUR_VKBD_CMD_DICTATION_DOWN;
++            case BALDUR_VKBD_VOICE_DICT_UP:   return BALDUR_VKBD_CMD_DICTATION_UP;
++            default: break;
++        }
++    }
++    return BALDUR_VKBD_CMD_STANDARD;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
+index 37dbb63..00f67ab 100644
+--- a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
++++ b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
+@@ -33,6 +33,7 @@
+ #include "BaldurBoard.h"
+ #include "BaldurGpiSpi.h"
+ #include "BaldurTouchWake.h"
++#include "BaldurVkbdVoice.h"
+ #include "TouchRotation.h"
+ #include "TouchScreenHid.h"
+ #include "TouchNative.h"
+@@ -243,6 +244,40 @@ static constexpr uint8_t kBaldurVkbdDesc[] = {
+     0x19, 0x00,       //   Usage Minimum (0)
+     0x2A, 0xFF, 0x00, //   Usage Maximum (255)
+     0x81, 0x00,       //   Input (Data, Array)
++    0xC0,             // End Collection
++
++    // Report ID 2: Apple Vendor Top Case Fn / Globe key (Usage Page 0x00FF, Usage 0x03)
++    // Allows zero-TCC hardware Fn / Globe delivery for WeType PTT & macOS Fn shortcuts.
++    0x06, 0xFF, 0x00, // Usage Page (Apple Vendor Top Case 0x00FF)
++    0x09, 0x03,       // Usage (Keyboard Fn)
++    0xA1, 0x01,       // Collection (Application)
++    0x85, 0x02,       //   Report ID (2)
++    0x09, 0x03,       //   Usage (Keyboard Fn)
++    0x15, 0x00,       //   Logical Minimum (0)
++    0x25, 0x01,       //   Logical Maximum (1)
++    0x75, 0x01,       //   Report Size (1)
++    0x95, 0x01,       //   Report Count (1)
++    0x81, 0x02,       //   Input (Data, Variable, Absolute)
++    0x75, 0x07,       //   Report Size (7)
++    0x95, 0x01,       //   Report Count (1)
++    0x81, 0x01,       //   Input (Constant)
++    0xC0,             // End Collection
++
++    // Report ID 3: Consumer Control Voice Command / Dictation (Usage Page 0x0C, Usage 0x00CF)
++    // Native MacBook F5 Microphone / Start Dictation key, zero TCC required.
++    0x05, 0x0C,       // Usage Page (Consumer)
++    0x09, 0x01,       // Usage (Consumer Control)
++    0xA1, 0x01,       // Collection (Application)
++    0x85, 0x03,       //   Report ID (3)
++    0x0A, 0xCF, 0x00, //   Usage (Voice Command / Dictation 0x00CF)
++    0x15, 0x00,       //   Logical Minimum (0)
++    0x25, 0x01,       //   Logical Maximum (1)
++    0x75, 0x01,       //   Report Size (1)
++    0x95, 0x01,       //   Report Count (1)
++    0x81, 0x02,       //   Input (Data, Variable, Absolute)
++    0x75, 0x07,       //   Report Size (7)
++    0x95, 0x01,       //   Report Count (1)
++    0x81, 0x01,       //   Input (Constant)
+     0xC0              // End Collection
+ };
+ 
+@@ -302,6 +337,21 @@ public:
+         }
+         return rc;
+     }
++    IOReturn emitSpecialReport(uint8_t reportId, bool down) {
++        if (!emitLock) return kIOReturnNotReady;
++        uint8_t buf[2] = { reportId, down ? 1u : 0u };
++        IOBufferMemoryDescriptor *rep = IOBufferMemoryDescriptor::withBytes(buf, sizeof(buf), kIODirectionNone);
++        if (!rep) return kIOReturnNoMemory;
++        IOLockLock(emitLock);
++        IOReturn rc = handleReport(rep, kIOHIDReportTypeInput, 0);
++        uint32_t n = ++sentCount;
++        IOLockUnlock(emitLock);
++        rep->release();
++        if (n <= 24 || rc != kIOReturnSuccess) {
++            IOLog("BaldurVkbd: special #%u id=%u down=%u rc=0x%x\n", n, unsigned(reportId), down ? 1u : 0u, rc);
++        }
++        return rc;
++    }
+     OSString *newTransportString() const override { return OSString::withCString("USB"); }
+     OSString *newManufacturerString() const override { return OSString::withCString("Lenovo"); }
+     OSString *newProductString() const override { return OSString::withCString("Baldur Virtual Keyboard"); }
+@@ -343,6 +393,24 @@ public:
+             uint8_t keys[6]{};
+             for (size_t i = 0; i < 6; ++i) keys[i] = (avail > 1 + i) ? payload[1 + i] : 0u;
+             uint32_t n = __atomic_add_fetch(&rxCount, 1u, __ATOMIC_RELAXED);
++            const BaldurVkbdVoiceCmd vcmd = baldur_vkbd_decode_voice(mods, keys);
++            if (vcmd != BALDUR_VKBD_CMD_STANDARD) {
++                if (n <= 24) {
++                    IOLog("BaldurVkbdCtrl: voice cmd #%u cmd=%d\n", n, int(vcmd));
++                }
++                switch (vcmd) {
++                    case BALDUR_VKBD_CMD_APPLE_FN_DOWN:
++                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_APPLE_FN, true);
++                    case BALDUR_VKBD_CMD_APPLE_FN_UP:
++                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_APPLE_FN, false);
++                    case BALDUR_VKBD_CMD_DICTATION_DOWN:
++                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_DICTATE, true);
++                    case BALDUR_VKBD_CMD_DICTATION_UP:
++                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_DICTATE, false);
++                    default:
++                        break;
++                }
++            }
+             if (n <= 12) {
+                 IOLog("BaldurVkbdCtrl: setReport #%u len=%u mods=0x%02x k0=0x%02x\n", n, unsigned(len), mods, keys[0]);
+             }
+diff --git a/xnu-kit/drivers/board/baldur/touch/tests/vkbd_voice_hid_host.cpp b/xnu-kit/drivers/board/baldur/touch/tests/vkbd_voice_hid_host.cpp
+new file mode 100644
+index 0000000..b271b89
+--- /dev/null
++++ b/xnu-kit/drivers/board/baldur/touch/tests/vkbd_voice_hid_host.cpp
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit test for BaldurVkbdVoice.h (zero-TCC Apple Fn & Consumer Dictation HID command decoding).
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include "BaldurVkbdVoice.h"
++
++int main() {
++    // 1. Standard 6KRO keys decode as standard
++    {
++        const uint8_t k[6] = { 0x04u, 0, 0, 0, 0, 0 }; // 'a'
++        assert(baldur_vkbd_decode_voice(0x00u, k) == BALDUR_VKBD_CMD_STANDARD);
++        assert(baldur_vkbd_decode_voice(0x02u, k) == BALDUR_VKBD_CMD_STANDARD);
++    }
++    // 2. All-zero release report decodes as standard
++    {
++        const uint8_t k[6] = { 0, 0, 0, 0, 0, 0 };
++        assert(baldur_vkbd_decode_voice(0x00u, k) == BALDUR_VKBD_CMD_STANDARD);
++    }
++    // 3. Apple Fn down/up magic sentinel
++    {
++        const uint8_t down[6] = { 0, 0, 0, 0, BALDUR_VKBD_VOICE_MAGIC, BALDUR_VKBD_VOICE_FN_DOWN };
++        const uint8_t up[6]   = { 0, 0, 0, 0, BALDUR_VKBD_VOICE_MAGIC, BALDUR_VKBD_VOICE_FN_UP };
++        assert(baldur_vkbd_decode_voice(0u, down) == BALDUR_VKBD_CMD_APPLE_FN_DOWN);
++        assert(baldur_vkbd_decode_voice(0u, up) == BALDUR_VKBD_CMD_APPLE_FN_UP);
++        // Non-zero mods or keys[0] must NOT accidentally trigger voice command
++        assert(baldur_vkbd_decode_voice(1u, down) == BALDUR_VKBD_CMD_STANDARD);
++    }
++    // 4. Consumer Dictation (0x0C:0x00CF) down/up magic sentinel
++    {
++        const uint8_t down[6] = { 0, 0, 0, 0, BALDUR_VKBD_VOICE_MAGIC, BALDUR_VKBD_VOICE_DICT_DOWN };
++        const uint8_t up[6]   = { 0, 0, 0, 0, BALDUR_VKBD_VOICE_MAGIC, BALDUR_VKBD_VOICE_DICT_UP };
++        assert(baldur_vkbd_decode_voice(0u, down) == BALDUR_VKBD_CMD_DICTATION_DOWN);
++        assert(baldur_vkbd_decode_voice(0u, up) == BALDUR_VKBD_CMD_DICTATION_UP);
++    }
++    // 5. Unknown command byte falls back to standard
++    {
++        const uint8_t unk[6] = { 0, 0, 0, 0, BALDUR_VKBD_VOICE_MAGIC, 0x99u };
++        assert(baldur_vkbd_decode_voice(0u, unk) == BALDUR_VKBD_CMD_STANDARD);
++    }
++
++    std::printf("PASS vkbd_voice_hid_host\n");
++    return 0;
++}

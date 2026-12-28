@@ -1,0 +1,279 @@
+diff --git a/xnu-kit/drivers/soc/audio/BaldurAudio.cpp b/xnu-kit/drivers/soc/audio/BaldurAudio.cpp
+index f3bcdac..3c974f1 100644
+--- a/xnu-kit/drivers/soc/audio/BaldurAudio.cpp
++++ b/xnu-kit/drivers/soc/audio/BaldurAudio.cpp
+@@ -13,6 +13,7 @@
+ #include "AudioPcm.h"
+ #include "CapturePipeline.h"
+ #include "OutputVolume.h"
++#include "BaldurAudioFilter.h"
+ #include "AudioSequence.h"
+ #include "Sm8750Gpr.h"
+ #include "Sm8750AdspContract.h"
+@@ -37,6 +38,8 @@ IOService *service;
+ IOLock *lock;
+ Sm8750AdspChannel *channel;
+ unsigned gAudioMode=3u;
++unsigned gAudioEqMode=2u;
++BaldurSpeakerFilter spkFilter[2];
+ struct Message { uint8_t bytes[rxMaxBytes]; unsigned size; uint64_t rxTime; };
+ RxRing<Message,queueSize> rx;
+ uint64_t rxOversize;
+@@ -151,6 +154,8 @@ void publishReady(bool out,bool input) {
+ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
+     auto *dst=static_cast<int16_t *>(pcmAt(slot*periodBytes));
+     if(!pullNow) {
++        baldur_speaker_filter_reset(&spkFilter[0]);
++        baldur_speaker_filter_reset(&spkFilter[1]);
+         bzero(dst,periodBytes);
+         dmaClean(dst,periodBytes);
+         return;
+@@ -169,9 +174,12 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
+     }
+     IOLockUnlock(lock);
+     const int32_t gain=muted?0:baldur_output_volume_q15(int(vol));
++    const unsigned eqMode=gAudioEqMode;
+     for(unsigned j=0;j<n;++j) {
+-        const int16_t left=int16_t(baldur_output_scale_sample(stereo[2*j],gain));
+-        const int16_t right=int16_t(baldur_output_scale_sample(stereo[2*j+1],gain));
++        const int16_t rawL=baldur_output_scale_sample(stereo[2*j],gain);
++        const int16_t rawR=baldur_output_scale_sample(stereo[2*j+1],gain);
++        const int16_t left=baldur_speaker_filter_sample(&spkFilter[0],rawL,eqMode);
++        const int16_t right=baldur_speaker_filter_sample(&spkFilter[1],rawR,eqMode);
+ #if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
+         *dst++=left; *dst++=right;
+ #else
+@@ -194,6 +202,8 @@ void notifyStopped() {
+ }
+ void speakerPlan() {
+     pump = {};
++    baldur_speaker_filter_reset(&spkFilter[0]);
++    baldur_speaker_filter_reset(&spkFilter[1]);
+     ar_speaker_defaults(&plan);
+     plan.buffer_phys=pcmIova;
+     plan.buffer_bytes=pcmDirectionBytes;
+@@ -556,13 +566,18 @@ public:
+         if(PE_parse_boot_argn("baldur-audio-atten",&atten,sizeof(atten))) {
+             ampsSetAttenuation(atten);
+         }
+-        IOLog("BaldurAudio: starting mode=%u atten=%u (floor=%u)\n",
+-              gAudioMode,ampsAttenuation(),BALDUR_AUDIO_MIN_ATTEN);
++        uint32_t eqArg=2u;
++        if(PE_parse_boot_argn("baldur-audio-eq",&eqArg,sizeof(eqArg))) {
++            gAudioEqMode=eqArg>2u?2u:eqArg;
++        }
++        IOLog("BaldurAudio: starting mode=%u atten=%u (floor=%u) eq=%u\n",
++              gAudioMode,ampsAttenuation(),BALDUR_AUDIO_MIN_ATTEN,gAudioEqMode);
+         lock=IOLockAlloc(); if(!lock) return false;
+         static const Sm8750AdspClient client={linkState,receive};
+         service=this;
+         setProperty("BaldurAudioMode",uint64_t(gAudioMode),32);
+         setProperty("PlaybackAtten",uint64_t(ampsAttenuation()),32);
++        setProperty("PlaybackEqMode",uint64_t(gAudioEqMode),32);
+         setProperty("PlaybackStartupPhase","starting worker");
+         setProperty("PlaybackTransportReady",kOSBooleanFalse);
+         setProperty("CaptureTransportReady",kOSBooleanFalse);
+diff --git a/xnu-kit/drivers/soc/audio/BaldurAudioFilter.h b/xnu-kit/drivers/soc/audio/BaldurAudioFilter.h
+new file mode 100644
+index 0000000..eee9474
+--- /dev/null
++++ b/xnu-kit/drivers/soc/audio/BaldurAudioFilter.h
+@@ -0,0 +1,103 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Integer-only (Q30/Q12) speaker protection and clarity DSP for Baldur built-in speakers:
++ *   1. 4th-order 130 Hz Butterworth high-pass filter (two cascaded biquads at 48 kHz)
++ *      to keep DC and sub-bass mud away from the small stereo speakers.
++ *   2. Gentle 3-band small-tablet speaker clarity EQ (420 Hz -3.0 dB / 2.8 kHz +1.5 dB / 6.8 kHz -1.5 dB).
++ *   3. Soft-knee limiter (-3 dBFS threshold, asymptotic -1 dBFS ceiling) preventing digital clipping.
++ * Portable C, integer only (-mgeneral-regs-only safe), host-tested in tests/speaker_filter_host.cpp. */
++#ifndef BALDUR_AUDIO_FILTER_H
++#define BALDUR_AUDIO_FILTER_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct {
++    int64_t x1, x2, y1, y2;
++} BaldurBiquad;
++
++#define BALDUR_EQ_STAGES 3u
++
++typedef struct {
++    BaldurBiquad hpf[2];
++    BaldurBiquad eq[BALDUR_EQ_STAGES];
++} BaldurSpeakerFilter;
++
++/* b0, b1, b2, a1, a2 in Q30 at 48 kHz (4th-order 130 Hz Butterworth HPF). */
++static const int64_t kBaldurHighPass[2][5] = {
++    { 1057046412ll, -2114092824ll, 1057046412ll, -2113939768ll, 1040504055ll },
++    { 1066717846ll, -2133435692ll, 1066717846ll, -2133281236ll, 1059848324ll },
++};
++
++/* Gentle tablet micro-speaker clarity EQ at 48 kHz in Q30:
++ *   stage 0:  420 Hz, -3.0 dB, Q=1.1 (reduce thin-chassis boxiness)
++ *   stage 1: 2800 Hz, +1.5 dB, Q=1.2 (lift vocal intelligibility)
++ *   stage 2: 6800 Hz, -1.5 dB, Q=1.5 (smooth upper-treble harshness) */
++static const int64_t kBaldurSpeakerEq[BALDUR_EQ_STAGES][5] = {
++    { 1064701060ll, -2082421006ll, 1020871042ll, -2082421006ll, 1011830278ll },
++    { 1098124770ll, -1763329631ll,  790656936ll, -1763329631ll,  815039883ll },
++    { 1036238434ll, -1053839552ll,  638329189ll, -1053839552ll,  600825800ll },
++};
++
++#define BALDUR_LIMIT_FROM 23000  /* linear up to -3 dBFS */
++#define BALDUR_LIMIT_ROOM  6204  /* asymptotic ceiling at 29204 (-1 dBFS) */
++#define BALDUR_LIMIT_TOP  (BALDUR_LIMIT_FROM + BALDUR_LIMIT_ROOM)
++
++static inline void baldur_speaker_filter_reset(BaldurSpeakerFilter *s)
++{
++    for (unsigned i = 0; i < 2u; ++i) {
++        s->hpf[i].x1 = 0; s->hpf[i].x2 = 0; s->hpf[i].y1 = 0; s->hpf[i].y2 = 0;
++    }
++    for (unsigned i = 0; i < BALDUR_EQ_STAGES; ++i) {
++        s->eq[i].x1 = 0; s->eq[i].x2 = 0; s->eq[i].y1 = 0; s->eq[i].y2 = 0;
++    }
++}
++
++static inline int32_t baldur_soft_limit(int64_t v)
++{
++    const int64_t mag = v < 0 ? -v : v;
++    if (mag <= BALDUR_LIMIT_FROM) return (int32_t)v;
++    const int64_t over = mag - BALDUR_LIMIT_FROM;
++    const int64_t out = BALDUR_LIMIT_FROM + (BALDUR_LIMIT_ROOM * over) / (over + BALDUR_LIMIT_ROOM);
++    return (int32_t)(v < 0 ? -out : out);
++}
++
++/* Q12 signal path; |v| stays bounded below 2^29 so five Q30 products stay inside signed 63 bits.
++ * Rounding towards zero (half == 0) guarantees silence decays to exact 0 without limit-cycle hum. */
++static inline int64_t baldur_biquad_step(BaldurBiquad *q, const int64_t *c, int64_t v)
++{
++    const int64_t sum = c[0] * v + c[1] * q->x1 + c[2] * q->x2 - c[3] * q->y1 - c[4] * q->y2;
++    int64_t y = sum < 0 ? -((-sum) >> 30) : (sum >> 30);
++    if (y > (1ll << 29)) y = 1ll << 29;
++    if (y < -(1ll << 29)) y = -(1ll << 29);
++    q->x2 = q->x1;
++    q->x1 = v;
++    q->y2 = q->y1;
++    q->y1 = y;
++    return y;
++}
++
++/* mode: 0 = raw bypass, 1 = 130 Hz HPF + soft limiter, 2 = 130 Hz HPF + 3-band clarity EQ + soft limiter. */
++static inline int16_t baldur_speaker_filter_sample(BaldurSpeakerFilter *s, int16_t sample, unsigned mode)
++{
++    if (mode == 0u) return sample;
++    int64_t v = (int64_t)sample * 4096ll;
++    for (unsigned i = 0; i < 2u; ++i) {
++        v = baldur_biquad_step(&s->hpf[i], kBaldurHighPass[i], v);
++    }
++    if (mode >= 2u) {
++        for (unsigned i = 0; i < BALDUR_EQ_STAGES; ++i) {
++            v = baldur_biquad_step(&s->eq[i], kBaldurSpeakerEq[i], v);
++        }
++    }
++    const int64_t scaled = v < 0 ? -((-v + 2048ll) >> 12) : ((v + 2048ll) >> 12);
++    return (int16_t)baldur_soft_limit(scaled);
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/xnu-kit/drivers/soc/audio/tests/speaker_filter_host.cpp b/xnu-kit/drivers/soc/audio/tests/speaker_filter_host.cpp
+new file mode 100644
+index 0000000..c51f1bd
+--- /dev/null
++++ b/xnu-kit/drivers/soc/audio/tests/speaker_filter_host.cpp
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit test for BaldurAudioFilter.h (4th-order 130 Hz HPF + 3-band speaker EQ + soft limiter).
++#include <cassert>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <initializer_list>
++#include "BaldurAudioFilter.h"
++
++namespace {
++
++constexpr double kRate = 48000.0;
++constexpr double kPi = 3.14159265358979323846;
++
++double measureGainDb(double freqHz, unsigned mode) {
++    BaldurSpeakerFilter f{};
++    baldur_speaker_filter_reset(&f);
++    constexpr int kWarmup = 4800;
++    constexpr int kMeasure = 4800;
++    constexpr double kAmp = 10000.0;
++    double inSq = 0.0, outSq = 0.0;
++    for (int i = 0; i < kWarmup + kMeasure; ++i) {
++        const double s = kAmp * std::sin(2.0 * kPi * freqHz * i / kRate);
++        const int16_t in = static_cast<int16_t>(std::lround(s));
++        const int16_t out = baldur_speaker_filter_sample(&f, in, mode);
++        if (i >= kWarmup) {
++            inSq += double(in) * double(in);
++            outSq += double(out) * double(out);
++        }
++    }
++    return 10.0 * std::log10((outSq + 1e-12) / (inSq + 1e-12));
++}
++
++}  // namespace
++
++int main() {
++    // 1. Mode 0 is exact bit-for-bit bypass
++    BaldurSpeakerFilter f{};
++    baldur_speaker_filter_reset(&f);
++    assert(baldur_speaker_filter_sample(&f, 12345, 0) == 12345);
++    assert(baldur_speaker_filter_sample(&f, -32768, 0) == -32768);
++
++    // 2. DC rejection in HPF mode (1) and HPF+EQ mode (2)
++    for (unsigned mode : {1u, 2u}) {
++        baldur_speaker_filter_reset(&f);
++        int16_t last = 0;
++        for (int i = 0; i < 4800; ++i) {
++            last = baldur_speaker_filter_sample(&f, 12000, mode);
++        }
++        assert(std::abs(last) <= 2);
++    }
++
++    // 3. Frequency response checks (mode 2 = HPF + 3-band speaker clarity EQ)
++    const double g40 = measureGainDb(40.0, 2);
++    const double g420 = measureGainDb(420.0, 2);
++    const double g1000 = measureGainDb(1000.0, 2);
++    const double g2800 = measureGainDb(2800.0, 2);
++    const double g6800 = measureGainDb(6800.0, 2);
++    assert(g40 < -25.0);                // strong sub-bass protection
++    assert(g420 < -2.0 && g420 > -4.5); // boxiness cut around -3 dB
++    assert(g1000 > -1.2 && g1000 < 0.8);// neutral midrange
++    assert(g2800 > 0.7 && g2800 < 2.2); // gentle vocal lift
++    assert(g6800 < -0.6 && g6800 > -2.5);// smooth upper treble
++
++    // 4. Soft limiter bounds extreme full-scale square waves without overflow
++    baldur_speaker_filter_reset(&f);
++    int16_t peak = 0;
++    for (int i = 0; i < 9600; ++i) {
++        const int16_t in = ((i / 12) & 1) ? 32767 : -32768;
++        const int16_t out = baldur_speaker_filter_sample(&f, in, 2);
++        const int16_t mag = out < 0 ? static_cast<int16_t>(-out) : out;
++        if (mag > peak) peak = mag;
++        assert(mag <= BALDUR_LIMIT_TOP);
++    }
++    assert(peak > BALDUR_LIMIT_FROM && peak <= BALDUR_LIMIT_TOP);
++
++    // 5. Silence decay reaches exact zero (no limit-cycle hum)
++    for (int i = 0; i < 9600; ++i) {
++        (void)baldur_speaker_filter_sample(&f, 0, 2);
++    }
++    for (int i = 0; i < 64; ++i) {
++        assert(baldur_speaker_filter_sample(&f, 0, 2) == 0);
++    }
++
++    std::printf("PASS speaker_filter_host (40Hz=%.1fdB 420Hz=%.1fdB 1kHz=%.1fdB 2.8kHz=%.1fdB 6.8kHz=%.1fdB peak=%d)\n",
++                g40, g420, g1000, g2800, g6800, peak);
++    return 0;
++}
