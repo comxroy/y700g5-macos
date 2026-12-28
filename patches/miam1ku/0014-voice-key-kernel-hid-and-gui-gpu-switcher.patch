@@ -583,7 +583,7 @@ index 0000000..cfc5796
 +}
 +#endif
 diff --git a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
-index 37dbb63..00f67ab 100644
+index 37dbb63..57faaeb 100644
 --- a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
 +++ b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
 @@ -33,6 +33,7 @@
@@ -641,7 +641,7 @@ index 37dbb63..00f67ab 100644
      }
 +    IOReturn emitSpecialReport(uint8_t reportId, bool down) {
 +        if (!emitLock) return kIOReturnNotReady;
-+        uint8_t buf[2] = { reportId, down ? 1u : 0u };
++        uint8_t buf[2] = { reportId, static_cast<uint8_t>(down ? 1u : 0u) };
 +        IOBufferMemoryDescriptor *rep = IOBufferMemoryDescriptor::withBytes(buf, sizeof(buf), kIODirectionNone);
 +        if (!rep) return kIOReturnNoMemory;
 +        IOLockLock(emitLock);
