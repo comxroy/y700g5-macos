@@ -1,0 +1,12 @@
+diff --git a/xnu-kit/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp b/xnu-kit/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp
+index b92369c..dc642a6 100644
+--- a/xnu-kit/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp
++++ b/xnu-kit/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp
+@@ -203,6 +203,7 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
+   }
+ 
+   setProperty("IOBuiltin", true);
++  setProperty("HiddenInterface", true);  // configd makes no network service of it
+ 
+   loop_ = loop;
+   loop_->retain();

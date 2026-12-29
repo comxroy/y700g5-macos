@@ -12,7 +12,7 @@ on:
       miam1ku_ref:
         description: MiaM1ku/Y700-5th-Gen-macOS commit SHA or tag
         type: string
-        default: 0cb3f6e18cb2b7274d3203b7b31be21b1e0dfe5f
+        default: d33823beb6b14ce11fe63a34fce502119c2c8d70
       apply_patch:
         description: Apply patches/miam1ku/*.patch
         type: boolean
@@ -27,7 +27,7 @@ concurrency:
 
 env:
   MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
-  MIAM1KU_REF: ${{ inputs.miam1ku_ref || '0cb3f6e18cb2b7274d3203b7b31be21b1e0dfe5f' }}
+  MIAM1KU_REF: ${{ inputs.miam1ku_ref || 'd33823beb6b14ce11fe63a34fce502119c2c8d70' }}
 
 jobs:
   build-collection:
@@ -222,9 +222,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.CI_INPUTS }}/products
-          key: miam1ku-products-v4-0cb3f6e-${{ hashFiles('patches/miam1ku/**') }}
+          key: miam1ku-products-v6-d33823b-${{ hashFiles('patches/miam1ku/**') }}
           restore-keys: |
-            miam1ku-products-v4-0cb3f6e-
+            miam1ku-products-v6-d33823b-
             miam1ku-products-v3-0cb3f6e-
 
       - name: Stage public Apple SDKs and KDK (SHA-256 verified)

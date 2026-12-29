@@ -1,0 +1,137 @@
+diff --git a/xnu-kit/drivers/soc/video/VideoHw.h b/xnu-kit/drivers/soc/video/VideoHw.h
+index cee211b..4490122 100644
+--- a/xnu-kit/drivers/soc/video/VideoHw.h
++++ b/xnu-kit/drivers/soc/video/VideoHw.h
+@@ -355,6 +355,9 @@ constexpr uint32_t kCcSpare9f24 = 0x9f24;
+ 
+ // Iris VPU 4.0 core register additions (offsets from sm8850::kIris).
+ constexpr uint32_t kAonNocResetSync = 0x1f008;       // AON_WRAPPER_MVP_NOC_RESET_SYNCRST
++// qualcomm-linux/video-driver 1875fc1, driver/variant/iris4/src/msm_vidc_iris4.c, __power_off_iris4_controller: the four
++// resets of the power-off are held together for 400 to 500 us.
++constexpr uint32_t kResetHoldUs = 400;
+ constexpr uint32_t kApvBridgeSyncReset = 0xa0174;    // CPU_CS_APV_BRIDGE_SYNC_RESET
+ constexpr uint32_t kWrapperEfuseMonitor = 0xb0008;   // WRAPPER_EFUSE_MONITOR
+ constexpr uint32_t kEfuseDisableApv = 1u << 27;
+diff --git a/xnu-kit/drivers/soc/video/VideoPower.h b/xnu-kit/drivers/soc/video/VideoPower.h
+index 2467e09..386134a 100644
+--- a/xnu-kit/drivers/soc/video/VideoPower.h
++++ b/xnu-kit/drivers/soc/video/VideoPower.h
+@@ -27,7 +27,7 @@
+ //      off (memory first), GCC AXI0 off
+ //   21 controller: X2RPMH masked, the CPU NoC low-power handshake (2 ms), the video-ctl NoC handshake (1000 tries) and its ack, the
+ //      debug bridge; then MVS0C off, MVS0C free-running off, the RCG parked on XO, PLL0 standby, GCC AXI1 off, MVS0C collapsed,
+-//      the four resets (GCC AXI0/AXI1 ARES, VIDEO_CC MVS0C/MVS0 free-running ARES: assert, 1 us, deassert)
++//      the four resets (GCC AXI0/AXI1 ARES, VIDEO_CC MVS0C/MVS0 free-running ARES: assert, 1 us, deassert; SM8850: all four together, 400 us)
+ //   22 both GDSCs read back collapsed (before the rails go: VIDEO_CC is not read without them)    23 MM1 off, then the rails
+ #pragma once
+ #include <stdint.h>
+@@ -258,6 +258,21 @@ class Power {
+     ops.clear(pa, kCbcrAres, what);
+   }
+ 
++  // bus1, bus0, core_freerun_reset, vcodec0_core_freerun_reset: held together, let go in the opposite order, as
++  // msm_vidc_iris4.c does it (kResetHoldUs).
++  void resetWaysSm8850()
++  {
++    const struct {uint64_t pa; const char *what;} ways[] = {
++        {kGcc + sm8850::kGccVideoAxi1, "gcc_video_axi1 ARES (bus1)"},
++        {kGcc + sm8850::kGccVideoAxi0, "gcc_video_axi0 ARES (bus0)"},
++        {sm8850::kVideoCc + sm8850::kCcMvs0cFreerun, "video_cc_mvs0c_freerun ARES (core)"},
++        {sm8850::kVideoCc + sm8850::kCcMvs0Freerun, "video_cc_mvs0_freerun ARES (vcodec0_core)"}};
++    constexpr unsigned count = sizeof ways / sizeof ways[0];
++    for (unsigned i = 0; i < count; ++i) ops.set(ways[i].pa, kCbcrAres, ways[i].what);
++    ops.hw.delayUs(sm8850::kResetHoldUs);
++    for (unsigned i = count; i--;) ops.clear(ways[i].pa, kCbcrAres, ways[i].what);
++  }
++
+   bool pllRunningAt(uint32_t pllOff)
+   {
+     const uint64_t p = vcc() + pllOff;
+@@ -1177,11 +1192,7 @@ class Power {
+     if (st.ctrlGdsc || requestedOn(sm8850::kCcMvs0cGdsc)) {
+       gdscDisable(sm8850::kCcMvs0cGdsc, "mvs0c GDSC: collapse");
+       st.ctrlGdsc = false;
+-      // kaanapali_clk_reset_table: bus0, bus1, core_freerun_reset, vcodec0_core_freerun_reset.
+-      reset(kGcc + sm8850::kGccVideoAxi0, "gcc_video_axi0 ARES (bus0)");
+-      reset(kGcc + sm8850::kGccVideoAxi1, "gcc_video_axi1 ARES (bus1)");
+-      reset(sm8850::kVideoCc + sm8850::kCcMvs0cFreerun, "video_cc_mvs0c_freerun ARES (core)");
+-      reset(sm8850::kVideoCc + sm8850::kCcMvs0Freerun, "video_cc_mvs0_freerun ARES (vcodec0_core)");
++      resetWaysSm8850();
+     }
+   }
+ 
+diff --git a/xnu-kit/drivers/soc/video/tests/bringup_host.cpp b/xnu-kit/drivers/soc/video/tests/bringup_host.cpp
+index fa50f5e..910780c 100644
+--- a/xnu-kit/drivers/soc/video/tests/bringup_host.cpp
++++ b/xnu-kit/drivers/soc/video/tests/bringup_host.cpp
+@@ -2488,7 +2488,30 @@ struct Sm8850Model {
+       if (l.find(text) != std::string::npos) return true;
+     return false;
+   }
+-  void delayUs(uint32_t us) { now += us; }
++  // The bridges between the decoder and the memory's network come out of their reset whole only after all four resets stood together for 400 us (the
++  // manufacturer's driver). Let go earlier they can stop the network at the next access.
++  uint32_t waysHeldUs = 0;
++  unsigned waysReset = 0;
++  uint32_t &aresReg(unsigned i)
++  {
++    const uint64_t pa[4] = {kGcc + sm8850::kGccVideoAxi0, kGcc + sm8850::kGccVideoAxi1, sm8850::kVideoCc + sm8850::kCcMvs0cFreerun,
++                            sm8850::kVideoCc + sm8850::kCcMvs0Freerun};
++    return R(pa[i]);
++  }
++  unsigned waysInReset() { unsigned n = 0; for (unsigned i = 0; i < 4; ++i) n += (aresReg(i) & kCbcrAres) != 0; return n; }
++  void aresChange(uint32_t from, uint32_t to)       // before the register changes
++  {
++    if (!(from & kCbcrAres) && (to & kCbcrAres) && !waysInReset()) waysHeldUs = 0;
++    if ((from & kCbcrAres) && !(to & kCbcrAres)) {
++      if (waysHeldUs < 400) violation("a reset is let go after %u us with all four held", waysHeldUs);
++      if (waysInReset() == 1) ++waysReset;
++    }
++  }
++  void delayUs(uint32_t us)
++  {
++    now += us;
++    if (waysInReset() == 4) waysHeldUs += us;
++  }
+   void sleepMs(uint32_t ms) { now += uint64_t(ms) * 1000; }
+   uint64_t nowUs() { return now; }
+   void barrier() {}
+@@ -2644,6 +2667,7 @@ struct Sm8850Model {
+       event(o == sm8850::kGccVideoAxi0 ? "reset axi0" : "reset axi1");
+       if (mvs0cOn()) violation("SM8850 GCC ARES while MVS0C GDSC on");
+     }
++    if (o == sm8850::kGccVideoAxi0 || o == sm8850::kGccVideoAxi1) aresChange(old, v);
+     R(kGcc + o) = v;
+   }
+ 
+@@ -2734,6 +2758,7 @@ struct Sm8850Model {
+       event(o == sm8850::kCcMvs0cFreerun ? "reset core" : "reset vcodec0");
+       if (mvs0cOn()) violation("SM8850 VIDEO_CC ARES with MVS0C on");
+     }
++    if (o == sm8850::kCcMvs0cFreerun || o == sm8850::kCcMvs0Freerun) aresChange(R(sm8850::kVideoCc + o), v);
+     const int ri = rcgIndex(o);
+     if (ri >= 0 && o == rcgBase(ri) && (v & kRcgUpdate)) rcgs[ri].pending = true;
+     const uint32_t prev = R(sm8850::kVideoCc + o);
+@@ -3158,6 +3183,22 @@ static void testSm8850Bringup()
+     CHECK(m->first("pll3 latch 25") >= 0 && m->first("vote mxc 3") > m->first("pll3 latch 25"));
+     CHECK(b->teardown() == kOk && m->allOff() && m->violations.empty());
+   }
++  // Every power-off resets the ways to the memory once, and long enough (the model watches).
++  {
++    auto m = std::make_unique<Sm8850Model>();
++    auto b = std::make_unique<Bringup<Sm8850Model>>(*m);
++    b->firmware.pinBytes = 0;
++    b->firmware.pinSha = nullptr;
++    Options o;
++    o.soc = SocProfile::Sm8850;
++    o.level = 6;
++    CHECK(b->run(o) == kOk && b->firstHfi && b->pst.on && !m->waysReset);
++    for (unsigned sleep = 1; sleep <= 3; ++sleep) {
++      CHECK(b->suspendResident() == kOk && !b->pst.on && m->waysReset == sleep && !m->waysInReset());
++      CHECK(b->resumeResident() == kOk && b->pst.on && m->waysReset == sleep);
++    }
++    CHECK(b->teardown() == kOk && m->allOff() && m->waysReset == 4 && m->violations.empty());
++  }
+   // F. Boot #2 regression: SM8850 cmd-db with >16 ARC entries (20 active levels, 32- and 40-entry padded aux tables)
+   //    and an empty slave header slot 0 before ARC/BCM slots + zero-address placeholder entry.
+   {

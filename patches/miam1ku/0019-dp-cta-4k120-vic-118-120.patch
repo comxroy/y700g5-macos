@@ -1,0 +1,36 @@
+diff --git a/xnu-kit/drivers/soc/dp/DpEdid.h b/xnu-kit/drivers/soc/dp/DpEdid.h
+index a6a3bd2..d65a4c3 100644
+--- a/xnu-kit/drivers/soc/dp/DpEdid.h
++++ b/xnu-kit/drivers/soc/dp/DpEdid.h
+@@ -83,7 +83,7 @@ struct EdidTile {
+ 
+ struct EdidInfo {
+   // Four base DTDs, up to six per extension, and one entry per supported VIC.
+-  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 8;
++  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 10;
+   char manufacturer[4]{};
+   uint16_t productCode = 0;
+   uint16_t widthMm = 0, heightMm = 0;  // both zero when the base block gives only an aspect ratio or no size
+@@ -172,6 +172,7 @@ constexpr DpTiming vicTiming(uint8_t vic)
+     case 95: case 105: return {297000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
+     case 97: case 107: return {594000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
+     case 98: return {297000, 4096, 1404, 1020, 88, 2160, 90, 8, 10, true, true};
++    case 118: case 120: return {1188000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
+     default: return {};
+   }
+ }
+diff --git a/xnu-kit/drivers/soc/dp/tests/dp_d0_host.cpp b/xnu-kit/drivers/soc/dp/tests/dp_d0_host.cpp
+index 9cd119a..cc2fc60 100644
+--- a/xnu-kit/drivers/soc/dp/tests/dp_d0_host.cpp
++++ b/xnu-kit/drivers/soc/dp/tests/dp_d0_host.cpp
+@@ -156,8 +156,8 @@ static void testEdidTimings()
+   auto fullBase = baseBlock(k1080p60, 3);
+   for (size_t offset = 72; offset <= 108; offset += 18) putDtd(fullBase, offset, k1440p60);
+   seal(fullBase.data());
+-  Block fullCta{2, 3, 13, 2, 0x48, 16, 93, 94, 95, 97, 98, 105, 107};
+-  for (size_t offset = 13; offset <= 103; offset += 18) putDtd(fullCta, offset, k4k30);
++  Block fullCta{2, 3, 15, 2, 0x4a, 16, 93, 94, 95, 97, 98, 105, 107, 118, 120};
++  for (size_t offset = 15; offset <= 105; offset += 18) putDtd(fullCta, offset, k4k30);
+   seal(fullCta.data());
+   const auto full = wireEdid({fullBase, fullCta, fullCta, fullCta});
+   CHECK(parseEdid(full.data(), full.size(), info) == Edid::Ok && info.modeCount == EdidInfo::kMaxModes);
