@@ -1,0 +1,644 @@
+diff --git a/xnu-kit/drivers/board/baldur/touch/BaldurVkbdMouse.h b/xnu-kit/drivers/board/baldur/touch/BaldurVkbdMouse.h
+new file mode 100644
+index 0000000..610744a
+--- /dev/null
++++ b/xnu-kit/drivers/board/baldur/touch/BaldurVkbdMouse.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Zero-TCC kernel HID relative mouse / trackpad command decoder shared between
++ * BaldurVkbdCtrlHID (Feature Report ID 7) and host unit tests.
++ * Uses reserved byte 0xFD in keys[4] (voice uses 0xFE, standard 6KRO leaves keys[4]==0)
++ * so normal keyboard reports and voice key commands remain 100% backwards-compatible.
++ *
++ * Feature Report ID 7 payload (7 bytes after Report ID):
++ *   byte 0 (mods):    buttons bitmask (bit0=Left, bit1=Right, bit2=Middle)
++ *   byte 1 (keys[0]): int8_t dx (-127..+127)
++ *   byte 2 (keys[1]): int8_t dy (-127..+127)
++ *   byte 3 (keys[2]): int8_t wheelY (-127..+127, vertical scroll)
++ *   byte 4 (keys[3]): int8_t wheelX (-127..+127, horizontal AC Pan)
++ *   byte 5 (keys[4]): 0xFD (BALDUR_VKBD_MOUSE_MAGIC)
++ *   byte 6 (keys[5]): 0x01 (BALDUR_VKBD_MOUSE_CMD_REPORT)
++ */
++#pragma once
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define BALDUR_VKBD_MOUSE_MAGIC      0xFDu
++#define BALDUR_VKBD_MOUSE_CMD_REPORT 0x01u
++
++typedef struct {
++    uint8_t buttons;
++    int8_t  dx;
++    int8_t  dy;
++    int8_t  wheelY;
++    int8_t  wheelX;
++} BaldurVkbdMouseReport;
++
++static inline int8_t baldur_vkbd_clamp_i8(uint8_t raw)
++{
++    int8_t v = (int8_t)raw;
++    return (v == -128) ? (int8_t)-127 : v;
++}
++
++static inline int baldur_vkbd_decode_mouse(uint8_t mods, const uint8_t keys[6], BaldurVkbdMouseReport *out)
++{
++    if (!keys || keys[4] != BALDUR_VKBD_MOUSE_MAGIC || keys[5] != BALDUR_VKBD_MOUSE_CMD_REPORT) {
++        return 0;
++    }
++    if (out) {
++        out->buttons = (uint8_t)(mods & 0x07u);
++        out->dx      = baldur_vkbd_clamp_i8(keys[0]);
++        out->dy      = baldur_vkbd_clamp_i8(keys[1]);
++        out->wheelY  = baldur_vkbd_clamp_i8(keys[2]);
++        out->wheelX  = baldur_vkbd_clamp_i8(keys[3]);
++    }
++    return 1;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/xnu-kit/drivers/board/baldur/touch/tests/vkbd_mouse_hid_host.cpp b/xnu-kit/drivers/board/baldur/touch/tests/vkbd_mouse_hid_host.cpp
+new file mode 100644
+index 0000000..23df2cc
+--- /dev/null
++++ b/xnu-kit/drivers/board/baldur/touch/tests/vkbd_mouse_hid_host.cpp
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit test for BaldurVkbdMouse.h (zero-TCC virtual trackpad/mouse HID command decoding).
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include "BaldurVkbdMouse.h"
++#include "BaldurVkbdVoice.h"
++
++int main() {
++    // 1. Standard 6KRO keyboard reports must never decode as mouse
++    {
++        const uint8_t k[6] = { 0x04u, 0, 0, 0, 0, 0 };
++        BaldurVkbdMouseReport out{};
++        assert(!baldur_vkbd_decode_mouse(0x00u, k, &out));
++        assert(!baldur_vkbd_decode_mouse(0x02u, k, &out));
++    }
++    // 2. Voice commands (0xFE) must never decode as mouse, and vice versa
++    {
++        const uint8_t v[6] = { 0, 0, 0, 0, BALDUR_VKBD_VOICE_MAGIC, BALDUR_VKBD_VOICE_FN_DOWN };
++        const uint8_t m[6] = { 0, 0, 0, 0, BALDUR_VKBD_MOUSE_MAGIC, BALDUR_VKBD_MOUSE_CMD_REPORT };
++        BaldurVkbdMouseReport out{};
++        assert(!baldur_vkbd_decode_mouse(0u, v, &out));
++        assert(baldur_vkbd_decode_voice(0u, m) == BALDUR_VKBD_CMD_STANDARD);
++    }
++    // 3. Valid mouse move + button + bidirectional scroll decoding
++    {
++        const uint8_t k[6] = {
++            static_cast<uint8_t>(int8_t(12)),
++            static_cast<uint8_t>(int8_t(-7)),
++            static_cast<uint8_t>(int8_t(3)),
++            static_cast<uint8_t>(int8_t(-2)),
++            BALDUR_VKBD_MOUSE_MAGIC,
++            BALDUR_VKBD_MOUSE_CMD_REPORT
++        };
++        BaldurVkbdMouseReport out{};
++        assert(baldur_vkbd_decode_mouse(0xF5u, k, &out));
++        assert(out.buttons == 0x05u); // masked to bits 0..2
++        assert(out.dx == 12);
++        assert(out.dy == -7);
++        assert(out.wheelY == 3);
++        assert(out.wheelX == -2);
++    }
++    // 4. -128 is clamped to -127 to stay inside HID logical range [-127, 127]
++    {
++        const uint8_t k[6] = { 0x80u, 0x80u, 0x80u, 0x80u, BALDUR_VKBD_MOUSE_MAGIC, BALDUR_VKBD_MOUSE_CMD_REPORT };
++        BaldurVkbdMouseReport out{};
++        assert(baldur_vkbd_decode_mouse(0u, k, &out));
++        assert(out.dx == -127 && out.dy == -127 && out.wheelY == -127 && out.wheelX == -127);
++    }
++    // 5. Unknown command byte falls back to non-mouse
++    {
++        const uint8_t k[6] = { 1, 2, 0, 0, BALDUR_VKBD_MOUSE_MAGIC, 0x99u };
++        assert(!baldur_vkbd_decode_mouse(0u, k, nullptr));
++    }
++
++    std::printf("PASS vkbd_mouse_hid_host\n");
++    return 0;
++}
+diff --git a/tools/baldur-osk/BaldurTrackpadOverlay.h b/tools/baldur-osk/BaldurTrackpadOverlay.h
+index ac22fc4..cba1ef1 100644
+--- a/tools/baldur-osk/BaldurTrackpadOverlay.h
++++ b/tools/baldur-osk/BaldurTrackpadOverlay.h
+@@ -20,9 +20,12 @@
+ @property (nonatomic, assign) BOOL tapToClick;
+ @property (nonatomic, assign) BOOL twoFingerRightClick;
+ @property (nonatomic, assign) BOOL tapDrag;
++@property (nonatomic, copy) BOOL (^onMouseReport)(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheelY, int8_t wheelX);
+ @property (nonatomic, copy) void (^onCloseRequested)(void);
+ - (void)handlePadTouches:(NSEvent *)event phase:(NSTouchPhase)phase;
+ - (BOOL)hasActiveTouches;
++- (void)wakeCursorNow;
++- (void)releaseButtonsIfHeld;
+ @end
+ 
+ @implementation BaldurTrackpadTouchGR
+@@ -67,11 +70,18 @@
+     int _maxTouchCount;
+     BOOL _moved;
+     BOOL _draggingLeftBtn;
++    uint8_t _heldButtons;
++    double _moveAccumX;
++    double _moveAccumY;
++    double _scrollAccumX;
++    double _scrollAccumY;
++    uint64_t _clickSeq;
+     NSTimeInterval _gestureStartTime;
+     NSTimeInterval _lastTapUpTime;
+     NSPoint _gestureStartCentroid;
+     NSPoint _lastCentroid;
+     NSTimeInterval _lastDirectTouchTime;
++    BOOL _loggedFallbackOnce;
+ }
+ 
+ - (instancetype)initWithFrame:(NSRect)frame {
+@@ -184,7 +194,79 @@
+     return pt;
+ }
+ 
++- (BOOL)emitKernelButtons:(uint8_t)buttons dx:(int8_t)dx dy:(int8_t)dy wheelY:(int8_t)wy wheelX:(int8_t)wx {
++    if (!self.onMouseReport) return NO;
++    return self.onMouseReport(buttons, dx, dy, wy, wx);
++}
++
++- (void)releaseButtonsIfHeld {
++    _clickSeq++;
++    _draggingLeftBtn = NO;
++    if (_heldButtons != 0) {
++        _heldButtons = 0;
++        if (![self emitKernelButtons:0 dx:0 dy:0 wheelY:0 wheelX:0]) {
++            [self postLeftDragEdge:NO];
++        }
++    }
++    _moveAccumX = 0;
++    _moveAccumY = 0;
++    _scrollAccumX = 0;
++    _scrollAccumY = 0;
++}
++
++- (void)wakeCursorNow {
++    // Emit a zero-net-displacement relative HID mouse nudge (+2 then -2) so macOS WindowServer
++    // exits touch-hide mode and immediately reveals the cursor without moving it.
++    if ([self emitKernelButtons:_heldButtons dx:2 dy:0 wheelY:0 wheelX:0]) {
++        oskLog("BaldurTrackpad: kernel mouse cursor wake sent");
++        __weak typeof(self) weakSelf = self;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)),
++                       dispatch_get_main_queue(), ^{
++            BaldurTrackpadSurfaceView *s = weakSelf;
++            if (!s) return;
++            (void)[s emitKernelButtons:s->_heldButtons dx:-2 dy:0 wheelY:0 wheelX:0];
++        });
++    } else if (!_loggedFallbackOnce) {
++        _loggedFallbackOnce = YES;
++        oskLog("BaldurTrackpad: kernel mouse unavailable, falling back to CGEventPost");
++    }
++}
++
+ - (void)moveCursorByDX:(CGFloat)dx dy:(CGFloat)dy dragging:(BOOL)dragging {
++    uint8_t btns = dragging ? 0x01u : 0x00u;
++    if (self.onMouseReport) {
++        _moveAccumX += (double)dx;
++        _moveAccumY += (double)dy;
++        int ix = (int)trunc(_moveAccumX);
++        int iy = (int)trunc(_moveAccumY);
++        if (ix == 0 && iy == 0) return;
++        int remX = ix, remY = iy;
++        BOOL sentOk = YES;
++        while (remX != 0 || remY != 0) {
++            int sx = (remX > 127) ? 127 : ((remX < -127) ? -127 : remX);
++            int sy = (remY > 127) ? 127 : ((remY < -127) ? -127 : remY);
++            if (![self emitKernelButtons:btns dx:(int8_t)sx dy:(int8_t)sy wheelY:0 wheelX:0]) {
++                sentOk = NO;
++                break;
++            }
++            remX -= sx;
++            remY -= sy;
++        }
++        if (sentOk) {
++            _moveAccumX -= (double)ix;
++            _moveAccumY -= (double)iy;
++            return;
++        }
++        // Revert unused portion before fallback
++        _moveAccumX -= (double)dx;
++        _moveAccumY -= (double)dy;
++    }
++
++    // Fallback for older kernels without BaldurVirtualMouseHID
++    if (!_loggedFallbackOnce) {
++        _loggedFallbackOnce = YES;
++        oskLog("BaldurTrackpad: CGEventPost fallback active (AXIsProcessTrusted=%d)", (int)AXIsProcessTrusted());
++    }
+     CGPoint cur = [self currentQuartzCursor];
+     CGDirectDisplayID d = baldurBuiltinDisplay();
+     CGRect bounds = CGDisplayBounds(d);
+@@ -201,6 +283,20 @@
+ }
+ 
+ - (void)postClickRight:(BOOL)right {
++    uint8_t mask = right ? 0x02u : 0x01u;
++    if ([self emitKernelButtons:mask dx:0 dy:0 wheelY:0 wheelX:0]) {
++        _heldButtons = mask;
++        uint64_t seq = ++_clickSeq;
++        __weak typeof(self) weakSelf = self;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(28 * NSEC_PER_MSEC)),
++                       dispatch_get_main_queue(), ^{
++            BaldurTrackpadSurfaceView *s = weakSelf;
++            if (!s || s->_clickSeq != seq) return;
++            s->_heldButtons = 0;
++            (void)[s emitKernelButtons:0 dx:0 dy:0 wheelY:0 wheelX:0];
++        });
++        return;
++    }
+     CGPoint pt = [self currentQuartzCursor];
+     CGEventType downT = right ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
+     CGEventType upT   = right ? kCGEventRightMouseUp   : kCGEventLeftMouseUp;
+@@ -212,12 +308,45 @@
+ }
+ 
+ - (void)postLeftDragEdge:(BOOL)down {
++    _heldButtons = down ? 0x01u : 0x00u;
++    if ([self emitKernelButtons:_heldButtons dx:0 dy:0 wheelY:0 wheelX:0]) {
++        return;
++    }
+     CGPoint pt = [self currentQuartzCursor];
+     CGEventRef ev = CGEventCreateMouseEvent(NULL, down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+     if (ev) { CGEventPost(kCGHIDEventTap, ev); CFRelease(ev); }
+ }
+ 
+ - (void)postScrollDX:(CGFloat)dx dy:(CGFloat)dy {
++    if (self.onMouseReport) {
++        // Match real USB HID Wheel + AC Pan signs: macOS com.apple.swipescrolldirection applies
++        // natural/classic inversion system-wide (finger up dy<0 -> raw wheelY>0).
++        _scrollAccumX += (double)dx * _scrollGain / 12.0;
++        _scrollAccumY += (double)(-dy) * _scrollGain / 12.0;
++        int ix = (int)trunc(_scrollAccumX);
++        int iy = (int)trunc(_scrollAccumY);
++        if (ix == 0 && iy == 0) return;
++        int remX = ix, remY = iy;
++        BOOL sentOk = YES;
++        while (remX != 0 || remY != 0) {
++            int sx = (remX > 127) ? 127 : ((remX < -127) ? -127 : remX);
++            int sy = (remY > 127) ? 127 : ((remY < -127) ? -127 : remY);
++            if (![self emitKernelButtons:_heldButtons dx:0 dy:0 wheelY:(int8_t)sy wheelX:(int8_t)sx]) {
++                sentOk = NO;
++                break;
++            }
++            remX -= sx;
++            remY -= sy;
++        }
++        if (sentOk) {
++            _scrollAccumX -= (double)ix;
++            _scrollAccumY -= (double)iy;
++            return;
++        }
++        _scrollAccumX -= (double)dx * _scrollGain / 12.0;
++        _scrollAccumY -= (double)(-dy) * _scrollGain / 12.0;
++    }
++
+     CGFloat sign = _naturalScroll ? 1.0 : -1.0;
+     int32_t sx = (int32_t)llround(dx * sign * _scrollGain * 1.4);
+     int32_t sy = (int32_t)llround(dy * sign * _scrollGain * 1.4);
+@@ -277,6 +406,10 @@
+         if (wasEmpty) {
+             _maxTouchCount = cnt;
+             _moved = NO;
++            _moveAccumX = 0;
++            _moveAccumY = 0;
++            _scrollAccumX = 0;
++            _scrollAccumY = 0;
+             _gestureStartTime = _lastDirectTouchTime;
+             _gestureStartCentroid = [self centroidOfActiveTouches];
+             _lastCentroid = _gestureStartCentroid;
+@@ -286,6 +419,10 @@
+             }
+         } else {
+             if (cnt > _maxTouchCount) _maxTouchCount = cnt;
++            if (cnt >= 2 && _draggingLeftBtn) {
++                _draggingLeftBtn = NO;
++                [self postLeftDragEdge:NO];
++            }
+             _lastCentroid = [self centroidOfActiveTouches];
+         }
+     } else if (phase == NSTouchPhaseMoved) {
+@@ -299,8 +436,13 @@
+             if (t) {
+                 NSPoint p = [t locationInView:self];
+                 NSPoint scr = [self.window convertPointToScreen:[self convertPoint:p toView:nil]];
+-                [self.window setFrameOrigin:NSMakePoint(_winDragStartFrame.origin.x + (scr.x - _winDragStartScreen.x),
+-                                                        _winDragStartFrame.origin.y + (scr.y - _winDragStartScreen.y))];
++                NSScreen *screen = self.window.screen ?: [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
++                NSRect vf = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1216, 762);
++                CGFloat nx = _winDragStartFrame.origin.x + (scr.x - _winDragStartScreen.x);
++                CGFloat ny = _winDragStartFrame.origin.y + (scr.y - _winDragStartScreen.y);
++                nx = MAX(vf.origin.x, MIN(NSMaxX(vf) - _winDragStartFrame.size.width, nx));
++                ny = MAX(vf.origin.y, MIN(NSMaxY(vf) - _winDragStartFrame.size.height, ny));
++                [self.window setFrameOrigin:NSMakePoint(nx, ny)];
+             }
+             return;
+         }
+@@ -310,7 +452,7 @@
+         _lastCentroid = c;
+         if (hypot(c.x - _gestureStartCentroid.x, c.y - _gestureStartCentroid.y) > 4.5) _moved = YES;
+         if (_touchMap.count == 1) {
+-            [self moveCursorByDX:dx * _trackingGain * 1.65 dy:dy * _trackingGain * 1.65 dragging:_draggingLeftBtn];
++            [self moveCursorByDX:dx * _trackingGain * 2.0 dy:dy * _trackingGain * 2.0 dragging:_draggingLeftBtn];
+         } else if (_touchMap.count >= 2) {
+             [self postScrollDX:dx * 1.8 dy:dy * 1.8];
+         }
+@@ -383,9 +525,11 @@
+ @property (nonatomic, assign) BOOL tapToClick;
+ @property (nonatomic, assign) BOOL twoFingerRightClick;
+ @property (nonatomic, assign) BOOL tapDrag;
++@property (nonatomic, copy) BOOL (^onMouseReport)(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheelY, int8_t wheelX);
+ @property (nonatomic, copy) void (^onClosed)(void);
+ - (void)show;
+ - (void)hide;
++- (void)wakeCursor;
+ - (void)syncSettings;
+ - (void)reposition;
+ @end
+@@ -419,6 +563,11 @@
+     _padView.tapToClick = _tapToClick;
+     _padView.twoFingerRightClick = _twoFingerRightClick;
+     _padView.tapDrag = _tapDrag;
++    _padView.onMouseReport = self.onMouseReport;
++}
++
++- (void)wakeCursor {
++    if (_padView) [_padView wakeCursorNow];
+ }
+ 
+ - (void)reposition {
+@@ -452,10 +601,12 @@
+     [self reposition];
+     _glass.state = NSVisualEffectStateActive;
+     [_panel orderFrontRegardless];
++    [_padView wakeCursorNow];
+ }
+ 
+ - (void)hide {
+     if (!_panel) return;
++    [_padView releaseButtonsIfHeld];
+     _glass.state = NSVisualEffectStateInactive;
+     [_panel orderOut:nil];
+     _padView = nil;
+diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
+index 16f3432..9eca74f 100644
+--- a/tools/baldur-osk/baldur-osk.m
++++ b/tools/baldur-osk/baldur-osk.m
+@@ -111,6 +111,7 @@ - (void)start;
+ - (void)sendMods:(uint8_t)mods key:(uint8_t)hid;
+ - (void)sendAppleFnDown:(BOOL)down;
+ - (void)sendDictationTap;
++- (BOOL)sendMouseButtons:(uint8_t)buttons dx:(int8_t)dx dy:(int8_t)dy wheelY:(int8_t)wheelY wheelX:(int8_t)wheelX;
+ @end
+ 
+ @implementation BaldurHidKbd {
+@@ -231,6 +232,33 @@ - (void)sendDictationTap {
+     });
+ }
+ 
++- (BOOL)sendMouseButtons:(uint8_t)buttons dx:(int8_t)dx dy:(int8_t)dy wheelY:(int8_t)wheelY wheelX:(int8_t)wheelX {
++    if (!_dev) return NO;
++    uint8_t pkt[8] = {
++        7,
++        (uint8_t)(buttons & 0x07u),
++        (uint8_t)dx,
++        (uint8_t)dy,
++        (uint8_t)wheelY,
++        (uint8_t)wheelX,
++        0xFDu,
++        0x01u
++    };
++    IOReturn rc = IOHIDDeviceSetReport(_dev, kIOHIDReportTypeFeature, 7, pkt, sizeof(pkt));
++    if (rc != kIOReturnSuccess) {
++        rc = IOHIDDeviceSetReport(_dev, kIOHIDReportTypeFeature, 7, pkt + 1, sizeof(pkt) - 1);
++    }
++    if (rc != kIOReturnSuccess) {
++        static int sMouseErrLog = 0;
++        if (sMouseErrLog < 8) {
++            sMouseErrLog++;
++            oskLog("BaldurHidKbd: mouse setReport failed rc=0x%x", (unsigned)rc);
++        }
++        return NO;
++    }
++    return YES;
++}
++
+ - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
+     if (!_dev) {
+         if (_logCount < 20) {
+@@ -3012,9 +3040,12 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+         if (s) [s showRotationHud:title subtitle:sub symbol:sym];
+     };
+     _hid.onConnectionChanged = ^(BOOL connected) {
+-        (void)connected;
+         BaldurOskApp *s = weakSelf;
+-        if (s && s->_kbdView) [s->_kbdView setNeedsDisplay:YES];
++        if (!s) return;
++        if (s->_kbdView) [s->_kbdView setNeedsDisplay:YES];
++        if (connected && s->_trackpadMode && s->_trackpadOverlay.visible) {
++            [s->_trackpadOverlay wakeCursor];
++        }
+     };
+ 
+     [_hid start];
+@@ -3057,6 +3088,11 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+     _unlockSetup.onTestLockRequested = ^{ [weakSelf ccTriggerLockNow]; };
+ 
+     _trackpadOverlay = [[BaldurTrackpadOverlayController alloc] init];
++    _trackpadOverlay.onMouseReport = ^BOOL(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheelY, int8_t wheelX) {
++        BaldurOskApp *s = weakSelf;
++        if (!s || !s->_hid) return NO;
++        return [s->_hid sendMouseButtons:buttons dx:dx dy:dy wheelY:wheelY wheelX:wheelX];
++    };
+     _trackpadOverlay.onClosed = ^{
+         BaldurOskApp *s = weakSelf;
+         if (!s) return;
+diff --git a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
+index 57faaeb..8d1d197 100644
+--- a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
++++ b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
+@@ -33,6 +33,7 @@
+ #include "BaldurBoard.h"
+ #include "BaldurGpiSpi.h"
+ #include "BaldurTouchWake.h"
++#include "BaldurVkbdMouse.h"
+ #include "BaldurVkbdVoice.h"
+ #include "TouchRotation.h"
+ #include "TouchScreenHid.h"
+@@ -364,15 +365,112 @@ public:
+ };
+ OSDefineMetaClassAndStructors(BaldurVirtualKbdHID, IOHIDDevice)
+ 
++static constexpr uint8_t kBaldurVmouseDesc[] = {
++    0x05, 0x01,       // Usage Page (Generic Desktop)
++    0x09, 0x02,       // Usage (Mouse)
++    0xA1, 0x01,       // Collection (Application)
++    0x85, 0x01,       //   Report ID (1)
++    0x09, 0x01,       //   Usage (Pointer)
++    0xA1, 0x00,       //   Collection (Physical)
++    0x05, 0x09,       //     Usage Page (Button)
++    0x19, 0x01,       //     Usage Minimum (Button 1)
++    0x29, 0x03,       //     Usage Maximum (Button 3)
++    0x15, 0x00,       //     Logical Minimum (0)
++    0x25, 0x01,       //     Logical Maximum (1)
++    0x95, 0x03,       //     Report Count (3)
++    0x75, 0x01,       //     Report Size (1)
++    0x81, 0x02,       //     Input (Data, Variable, Absolute)
++    0x95, 0x01,       //     Report Count (1)
++    0x75, 0x05,       //     Report Size (5)
++    0x81, 0x01,       //     Input (Constant) - padding
++    0x05, 0x01,       //     Usage Page (Generic Desktop)
++    0x09, 0x30,       //     Usage (X)
++    0x09, 0x31,       //     Usage (Y)
++    0x09, 0x38,       //     Usage (Wheel)
++    0x15, 0x81,       //     Logical Minimum (-127)
++    0x25, 0x7F,       //     Logical Maximum (127)
++    0x75, 0x08,       //     Report Size (8)
++    0x95, 0x03,       //     Report Count (3)
++    0x81, 0x06,       //     Input (Data, Variable, Relative)
++    0x05, 0x0C,       //     Usage Page (Consumer)
++    0x0A, 0x38, 0x02, //     Usage (AC Pan - horizontal scroll)
++    0x15, 0x81,       //     Logical Minimum (-127)
++    0x25, 0x7F,       //     Logical Maximum (127)
++    0x75, 0x08,       //     Report Size (8)
++    0x95, 0x01,       //     Report Count (1)
++    0x81, 0x06,       //     Input (Data, Variable, Relative)
++    0xC0,             //   End Collection (Physical)
++    0xC0              // End Collection (Application)
++};
++
++class BaldurVirtualMouseHID : public IOHIDDevice {
++    OSDeclareDefaultStructors(BaldurVirtualMouseHID)
++    IOLock *emitLock = nullptr;
++    uint32_t sentCount = 0;
++public:
++    using IOHIDDevice::getReport;
++    using IOHIDDevice::setReport;
++
++    bool start(IOService *provider) override {
++        emitLock = IOLockAlloc();
++        if (!emitLock) return false;
++        setProperty("HIDDefaultBehavior", kOSBooleanTrue);
++        return IOHIDDevice::start(provider);
++    }
++    void stop(IOService *provider) override {
++        IOHIDDevice::stop(provider);
++        if (emitLock) { IOLockFree(emitLock); emitLock = nullptr; }
++    }
++    IOReturn newReportDescriptor(IOMemoryDescriptor **d) const override {
++        *d = IOBufferMemoryDescriptor::withBytes(kBaldurVmouseDesc, sizeof(kBaldurVmouseDesc), kIODirectionNone);
++        return *d ? kIOReturnSuccess : kIOReturnNoMemory;
++    }
++    IOReturn emitMouseState(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheelY, int8_t wheelX) {
++        if (!emitLock) return kIOReturnNotReady;
++        uint8_t buf[6] = {
++            1u,
++            static_cast<uint8_t>(buttons & 0x07u),
++            static_cast<uint8_t>(dx),
++            static_cast<uint8_t>(dy),
++            static_cast<uint8_t>(wheelY),
++            static_cast<uint8_t>(wheelX)
++        };
++        IOBufferMemoryDescriptor *rep = IOBufferMemoryDescriptor::withBytes(buf, sizeof(buf), kIODirectionNone);
++        if (!rep) return kIOReturnNoMemory;
++        IOLockLock(emitLock);
++        IOReturn rc = handleReport(rep, kIOHIDReportTypeInput, 0);
++        uint32_t n = ++sentCount;
++        IOLockUnlock(emitLock);
++        rep->release();
++        if (n <= 16 || rc != kIOReturnSuccess) {
++            IOLog("BaldurVmouse: emit #%u btn=0x%x dx=%d dy=%d wy=%d wx=%d rc=0x%x\n",
++                  n, unsigned(buttons & 0x07u), int(dx), int(dy), int(wheelY), int(wheelX), rc);
++        }
++        return rc;
++    }
++    OSString *newTransportString() const override { return OSString::withCString("USB"); }
++    OSString *newManufacturerString() const override { return OSString::withCString("Lenovo"); }
++    OSString *newProductString() const override { return OSString::withCString("Baldur Virtual Trackpad"); }
++    OSString *newSerialNumberString() const override { return OSString::withCString("BaldurVmouse0"); }
++    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x0627u, 32); }
++    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x0002u, 32); }
++    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x454b4202u, 32); }
++    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0x01u, 32); }
++    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x02u, 32); }
++};
++OSDefineMetaClassAndStructors(BaldurVirtualMouseHID, IOHIDDevice)
++
+ class BaldurVkbdCtrlHID : public IOHIDDevice {
+     OSDeclareDefaultStructors(BaldurVkbdCtrlHID)
+     BaldurVirtualKbdHID *targetKbd = nullptr;
++    BaldurVirtualMouseHID *targetMouse = nullptr;
+     uint32_t rxCount = 0;
+ public:
+     using IOHIDDevice::getReport;
+     using IOHIDDevice::setReport;
+ 
+     void setTargetKeyboard(BaldurVirtualKbdHID *kbd) { targetKbd = kbd; }
++    void setTargetMouse(BaldurVirtualMouseHID *mouse) { targetMouse = mouse; }
+     bool start(IOService *provider) override {
+         setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+         return IOHIDDevice::start(provider);
+@@ -393,6 +491,11 @@ public:
+             uint8_t keys[6]{};
+             for (size_t i = 0; i < 6; ++i) keys[i] = (avail > 1 + i) ? payload[1 + i] : 0u;
+             uint32_t n = __atomic_add_fetch(&rxCount, 1u, __ATOMIC_RELAXED);
++            BaldurVkbdMouseReport mrep{};
++            if (baldur_vkbd_decode_mouse(mods, keys, &mrep)) {
++                if (!targetMouse) return kIOReturnNotReady;
++                return targetMouse->emitMouseState(mrep.buttons, mrep.dx, mrep.dy, mrep.wheelY, mrep.wheelX);
++            }
+             const BaldurVkbdVoiceCmd vcmd = baldur_vkbd_decode_voice(mods, keys);
+             if (vcmd != BALDUR_VKBD_CMD_STANDARD) {
+                 if (n <= 24) {
+@@ -473,6 +576,7 @@ class BaldurTouchHID : public IOService {
+     bool contactsDown = false;
+     BaldurStylusHID *pen=nullptr;
+     BaldurVirtualKbdHID *vkbd=nullptr;
++    BaldurVirtualMouseHID *vmouse=nullptr;
+     BaldurVkbdCtrlHID *vkbdCtrl=nullptr;
+     baldurtouch::stylus::NtPen penCodec{};
+     uint32_t penWanted=0;
+@@ -1617,6 +1721,8 @@ void BaldurTouchHID::releaseBus() {
+     if (injectLock) { IOLockFree(injectLock); injectLock = nullptr; }
+     if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
+     if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
++    if(vkbdCtrl){vkbdCtrl->setTargetMouse(nullptr);vkbdCtrl->setTargetKeyboard(nullptr);vkbdCtrl->terminate(kIOServiceSynchronous);vkbdCtrl->release();vkbdCtrl=nullptr;}
++    if(vmouse){vmouse->terminate(kIOServiceSynchronous);vmouse->release();vmouse=nullptr;}
+     if(vkbd){vkbd->terminate(kIOServiceSynchronous);vkbd->release();vkbd=nullptr;}
+     if(pen){releasePen();pen->terminate(kIOServiceSynchronous);pen->release();pen=nullptr;}
+     if (configured) {
+@@ -1686,9 +1792,22 @@ bool BaldurTouchHID::start(IOService *provider) {
+     if (vkbd && vkbd->init() && vkbd->attach(this)) {
+         if (vkbd->start(this)) {
+             vkbd->registerService();
++            vmouse = new BaldurVirtualMouseHID;
++            if (vmouse && vmouse->init() && vmouse->attach(this)) {
++                if (vmouse->start(this)) {
++                    vmouse->registerService();
++                    IOLog("BaldurTouch: virtual mouse/trackpad (0x0627:0x0002, Usage 0x01/0x02) published\n");
++                } else {
++                    vmouse->detach(this);
++                    OSSafeReleaseNULL(vmouse);
++                }
++            } else {
++                OSSafeReleaseNULL(vmouse);
++            }
+             vkbdCtrl = new BaldurVkbdCtrlHID;
+             if (vkbdCtrl && vkbdCtrl->init() && vkbdCtrl->attach(this)) {
+                 vkbdCtrl->setTargetKeyboard(vkbd);
++                vkbdCtrl->setTargetMouse(vmouse);
+                 if (vkbdCtrl->start(this)) {
+                     vkbdCtrl->registerService();
+                     IOLog("BaldurTouch: virtual keyboard (0x0627:0x0001) + Vendor 0xFF00 ctrl (0x1af4:0x4b42) published\n");
