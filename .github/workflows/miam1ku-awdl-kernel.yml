@@ -1,4 +1,4 @@
-name: MiaM1ku Baldur Kernel (v4 + AWDL STA-First + NMV2 Ready)
+name: MiaM1ku Baldur Kernel (v7 + AWDL STA-First + NMV2 Ready)
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
       miam1ku_ref:
         description: MiaM1ku/Y700-5th-Gen-macOS commit SHA or tag
         type: string
-        default: d33823beb6b14ce11fe63a34fce502119c2c8d70
+        default: ffe3fa7a0f3e6af7b690e7db5f2add17be8a91e1
       apply_patch:
         description: Apply patches/miam1ku/*.patch
         type: boolean
@@ -27,7 +27,7 @@ concurrency:
 
 env:
   MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
-  MIAM1KU_REF: ${{ inputs.miam1ku_ref || 'd33823beb6b14ce11fe63a34fce502119c2c8d70' }}
+  MIAM1KU_REF: ${{ inputs.miam1ku_ref || 'ffe3fa7a0f3e6af7b690e7db5f2add17be8a91e1' }}
 
 jobs:
   build-collection:
@@ -222,10 +222,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.CI_INPUTS }}/products
-          key: miam1ku-products-v6-d33823b-${{ hashFiles('patches/miam1ku/**') }}
+          key: miam1ku-products-v7-ffe3fa7-${{ hashFiles('patches/miam1ku/**') }}
           restore-keys: |
+            miam1ku-products-v7-ffe3fa7-
             miam1ku-products-v6-d33823b-
-            miam1ku-products-v3-0cb3f6e-
 
       - name: Stage public Apple SDKs and KDK (SHA-256 verified)
         run: |

@@ -1,5 +1,5 @@
 diff --git a/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h b/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
-index 40203f8..6f41098 100644
+index 6fd6213..2a5521a 100644
 --- a/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
 +++ b/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
 @@ -105,7 +105,8 @@ enum {
@@ -53,7 +53,7 @@ index 40203f8..6f41098 100644
      c->updated_ms = now_ms; ++c->seq; c->stage = Sm8750ContractIdle; c->wire = 0;
  }
  /* Return 0 not this owner/unexpected late transport ACK; 1 consumed; 2 new
-@@ -369,23 +383,33 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+@@ -369,17 +383,26 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
      /* When BUSY, the other CCI fields are not authoritative (UCSI CCI
       * semantics); in particular they must not invent a connector event. */
      if (cci & (1u << 28)) {
@@ -62,30 +62,32 @@ index 40203f8..6f41098 100644
          c->wire = 2; c->poll_ms = now_ms + 200; return 1;
      }
      payload = (cci >> 8) & 255u;
--    /* This tablet has one connector. Never acknowledge an event for a
--     * connector whose status/source PDOs we did not query. */
--    if (((cci >> 1) & 127u) && ((cci >> 1) & 127u) != c->connector) {
--        sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
-+    /* The Y700 has two USB-C connectors (1 short edge, 2 long edge); the contract observes
-+     * c->connector. A connector-change event on the other connector is not a failure: its
-+     * status is read (UCSI: GET_CONNECTOR_STATUS before ACK_CC_CI), its connector-change
-+     * bit (and command complete if that CCI carried bit 31) is acknowledged, and the normal
-+     * refresh resumes. It never touches our snapshot or connector_event. */
-+    if (c->stage != Sm8750ContractForeignStatus && c->stage != Sm8750ContractForeignAck &&
-+        ((cci >> 1) & 127u) && ((cci >> 1) & 127u) != c->connector) {
-+        if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) { sm8750_contract_cci_fail(c); return -1; }
-+        c->foreign_connector = (uint8_t)((cci >> 1) & 127u);
-+        c->foreign_complete = (uint8_t)((cci & (1u << 31)) != 0);
-+        c->stage = Sm8750ContractForeignStatus; c->wire = 0;
-+        c->notify_pending = 0;   /* this CCI read is the notification's resolution */
-+        return 1;
-     }
--    if (((cci >> 1) & 127u) && !c->connector_event) {
-+    if (c->stage != Sm8750ContractForeignStatus && c->stage != Sm8750ContractForeignAck &&
-+        ((cci >> 1) & 127u) && !c->connector_event) {
-         c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
-     }
-     notify_resolved = c->notify_pending;
+-    /* Single-connector PPMs reject an event for another connector; multi-connector
+-     * PPMs (e.g. baldur's 2 Type-C ports) may report changes on connector 1 or 2. */
+-    {
++    /* Multi-connector PPMs (e.g. baldur's 2 Type-C ports: 1 short edge, 2 long edge) may
++     * report changes on another connector. Out-of-range connector indices (beyond cap_connectors
++     * when known > 1) are rejected via 3-strike CCI quarantine; valid foreign connector events
++     * are drained (GET_CONNECTOR_STATUS before ACK_CC_CI) without touching our snapshot. */
++    if (c->stage != Sm8750ContractForeignStatus && c->stage != Sm8750ContractForeignAck) {
+         const unsigned ev_conn = (cci >> 1) & 127u;
+-        if (ev_conn && ev_conn != c->connector &&
+-            (c->cap_connectors <= 1 || ev_conn > c->cap_connectors)) {
+-            sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
++        if (ev_conn && ev_conn != c->connector) {
++            if ((cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) ||
++                (c->cap_connectors > 1 && ev_conn > c->cap_connectors)) {
++                sm8750_contract_cci_fail(c); return -1;
++            }
++            c->foreign_connector = (uint8_t)ev_conn;
++            c->foreign_complete = (uint8_t)((cci & (1u << 31)) != 0);
++            c->stage = Sm8750ContractForeignStatus; c->wire = 0;
++            c->notify_pending = 0;   /* this CCI read is the notification's resolution */
++            return 1;
+         }
+         if (ev_conn && !c->connector_event) {
+             c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
+@@ -389,7 +412,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
      c->notify_pending = 0;
      if (c->stage == Sm8750ContractNotifyRead) {
          if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
@@ -94,7 +96,7 @@ index 40203f8..6f41098 100644
          }
          if (cci & (1u << 31)) {
              /* A command-complete indication left to drain. Connector change
-@@ -405,7 +429,23 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+@@ -409,7 +432,23 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
       * completion advances us. Keep the original deadline across CCI=0 polls;
       * a transport timeout still quarantines late, unsequenced responses. */
      if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
@@ -119,7 +121,7 @@ index 40203f8..6f41098 100644
      }
      if (c->stage == Sm8750ContractAck) {
          if (!(cci & (1u << 29))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
-@@ -488,7 +528,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+@@ -495,7 +534,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
              sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1;
          }
          next = !offset && n == 4 ? Sm8750ContractPdos4 : Sm8750ContractVerify;
@@ -129,7 +131,7 @@ index 40203f8..6f41098 100644
      return notify_resolved ? 2 : 1;
  }
 diff --git a/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp b/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-index 7f482ec..703dbdc 100644
+index 33059f8..5a5ea1f 100644
 --- a/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 +++ b/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 @@ -187,6 +187,16 @@ static void invalidation() {

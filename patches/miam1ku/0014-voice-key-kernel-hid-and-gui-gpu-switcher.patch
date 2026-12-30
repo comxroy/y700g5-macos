@@ -190,10 +190,10 @@ index 2ab3821..995ff62 100644
          case kCCActRestartAndroid:  [self.delegate ccRequestRestartToAndroid]; break;
          default: break;
 diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
-index 02f6bdb..051981c 100644
+index 036cd8e..5748199 100644
 --- a/tools/baldur-osk/baldur-osk.m
 +++ b/tools/baldur-osk/baldur-osk.m
-@@ -94,6 +94,8 @@ typedef struct {
+@@ -94,6 +94,8 @@ @interface BaldurHidKbd : NSObject
  @property (nonatomic, copy) void (^onConnectionChanged)(BOOL connected);
  - (void)start;
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid;
@@ -202,7 +202,7 @@ index 02f6bdb..051981c 100644
  @end
  
  @implementation BaldurHidKbd {
-@@ -187,6 +189,33 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
+@@ -187,6 +189,33 @@ - (IOReturn)writeReportMods:(uint8_t)mods key:(uint8_t)hid {
      return rc;
  }
  
@@ -236,7 +236,7 @@ index 02f6bdb..051981c 100644
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
      if (!_dev) {
          if (_logCount < 20) {
-@@ -421,9 +450,11 @@ typedef struct {
+@@ -421,9 +450,11 @@ - (instancetype)initWithKeyView:(BaldurGlassKeyView *)kv;
  @interface BaldurGlassKeyView : NSView
  @property (nonatomic, strong) BaldurHidKbd *hid;
  @property (nonatomic, assign) BOOL dockedMode;
@@ -248,7 +248,7 @@ index 02f6bdb..051981c 100644
  - (void)handleDirectTouchEvent:(NSEvent *)event phase:(NSTouchPhase)phase;
  - (BOOL)hasActiveDirectContact;
  @end
-@@ -470,7 +501,9 @@ typedef struct {
+@@ -470,7 +501,9 @@ @implementation BaldurGlassKeyView {
  
      int _pressedIdx;
      BOOL _flickEngaged;
@@ -259,7 +259,7 @@ index 02f6bdb..051981c 100644
      NSPoint _downViewPt;
      NSTimer *_repeatTimer;
  
-@@ -618,7 +651,11 @@ typedef struct {
+@@ -618,7 +651,11 @@ - (void)drawRect:(NSRect)dirtyRect {
              stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
              fg = [NSColor whiteColor];
          } else if (active) {
@@ -272,7 +272,7 @@ index 02f6bdb..051981c 100644
              stroke = [NSColor colorWithWhite:1.0 alpha:0.35];
              fg = [NSColor whiteColor];
          } else if (sp->style == kStyleTopBar) {
-@@ -745,34 +782,86 @@ typedef struct {
+@@ -745,34 +782,86 @@ - (void)stopRepeat {
      _repeatTimer = nil;
  }
  
@@ -369,7 +369,7 @@ index 02f6bdb..051981c 100644
  }
  
  - (void)emitKeySpec:(const KeySpec *)sp useFlick:(BOOL)useFlick {
-@@ -1430,6 +1519,7 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
+@@ -1430,6 +1519,7 @@ @implementation BaldurOskApp {
      BOOL _rotLocked;
      BOOL _autoPopupEnabled;
      int _autoPopupMode;                  // 0 = off, 1 = click-gated (default), 2 = always
@@ -377,7 +377,7 @@ index 02f6bdb..051981c 100644
      NSTimeInterval _lastPointerClickAt;  // last global left-click (click-gated auto-popup)
      BOOL _hideOskOnExternalKbd;
      BOOL _dynamicVolumeKeys;
-@@ -1603,6 +1693,16 @@ static BOOL baldurApplyBypassChargeLimit(int pct) {
+@@ -1603,6 +1693,16 @@ - (BaldurControlCenterState *)snapshotControlCenterState {
      st.bypassLimitPct = bpLim;
      st.bypassChargeHeld = bpHeld;
      st.bypassExternalPower = bpExt;
@@ -394,8 +394,8 @@ index 02f6bdb..051981c 100644
      return st;
  }
  
-@@ -2099,6 +2199,111 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
-     });
+@@ -2109,6 +2209,111 @@ static BOOL baldurRestartMenuEnabled(void) {
+     return enabled;
  }
  
 +- (void)ccSelectVoiceKeyMode:(int)mode {
@@ -506,7 +506,7 @@ index 02f6bdb..051981c 100644
  - (void)ccRequestRestartToAndroid {
      [_controlCenter hide];
      // Defer modal alert to next main-queue turn so touch/mouse event handling & popover teardown finish cleanly.
-@@ -2678,6 +2883,9 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
+@@ -2692,6 +2897,9 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
      }
      _autoPopupMode = (int)autoMode;
      _autoPopupEnabled = (_autoPopupMode != 0);
@@ -516,7 +516,7 @@ index 02f6bdb..051981c 100644
      _hideOskOnExternalKbd = ([ud objectForKey:@"BaldurHideOskOnExtKbd"] == nil) ? YES : [ud boolForKey:@"BaldurHideOskOnExtKbd"];
      // Default OFF so physical Vol+ is always Volume Up and Vol- is always Volume Down in all orientations.
      _dynamicVolumeKeys = ([ud objectForKey:@"BaldurDynamicVolumeKeysV2"] == nil) ? NO : [ud boolForKey:@"BaldurDynamicVolumeKeysV2"];
-@@ -2732,6 +2940,11 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
+@@ -2746,6 +2954,11 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
      oskLog("baldur-osk: launching pid=%d uid=%u", (int)getpid(), (unsigned)getuid());
  
      [self buildPanels];
@@ -583,7 +583,7 @@ index 0000000..cfc5796
 +}
 +#endif
 diff --git a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
-index 37dbb63..57faaeb 100644
+index cd0dc15..140450e 100644
 --- a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
 +++ b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
 @@ -33,6 +33,7 @@
@@ -594,7 +594,7 @@ index 37dbb63..57faaeb 100644
  #include "TouchRotation.h"
  #include "TouchScreenHid.h"
  #include "TouchNative.h"
-@@ -243,6 +244,40 @@ static constexpr uint8_t kBaldurVkbdDesc[] = {
+@@ -226,6 +227,40 @@ static constexpr uint8_t kBaldurVkbdDesc[] = {
      0x19, 0x00,       //   Usage Minimum (0)
      0x2A, 0xFF, 0x00, //   Usage Maximum (255)
      0x81, 0x00,       //   Input (Data, Array)
@@ -635,7 +635,7 @@ index 37dbb63..57faaeb 100644
      0xC0              // End Collection
  };
  
-@@ -302,6 +337,21 @@ public:
+@@ -285,6 +320,21 @@ public:
          }
          return rc;
      }
@@ -657,7 +657,7 @@ index 37dbb63..57faaeb 100644
      OSString *newTransportString() const override { return OSString::withCString("USB"); }
      OSString *newManufacturerString() const override { return OSString::withCString("Lenovo"); }
      OSString *newProductString() const override { return OSString::withCString("Baldur Virtual Keyboard"); }
-@@ -343,6 +393,24 @@ public:
+@@ -326,6 +376,24 @@ public:
              uint8_t keys[6]{};
              for (size_t i = 0; i < 6; ++i) keys[i] = (avail > 1 + i) ? payload[1 + i] : 0u;
              uint32_t n = __atomic_add_fetch(&rxCount, 1u, __ATOMIC_RELAXED);
