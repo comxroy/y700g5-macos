@@ -1,4 +1,4 @@
-name: MiaM1ku Baldur Kernel (v7 + AWDL STA-First + NMV2 Ready)
+name: MiaM1ku Baldur Kernel (v8 / v0.2.25 + AWDL STA-First + NMV2 Ready)
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
       miam1ku_ref:
         description: MiaM1ku/Y700-5th-Gen-macOS commit SHA or tag
         type: string
-        default: ffe3fa7a0f3e6af7b690e7db5f2add17be8a91e1
+        default: a9e6b8d3b8492a2ded5fc6459ed9068ad79531f4
       apply_patch:
         description: Apply patches/miam1ku/*.patch
         type: boolean
@@ -27,7 +27,7 @@ concurrency:
 
 env:
   MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
-  MIAM1KU_REF: ${{ inputs.miam1ku_ref || 'ffe3fa7a0f3e6af7b690e7db5f2add17be8a91e1' }}
+  MIAM1KU_REF: ${{ inputs.miam1ku_ref || 'a9e6b8d3b8492a2ded5fc6459ed9068ad79531f4' }}
 
 jobs:
   build-collection:
@@ -165,7 +165,8 @@ jobs:
             -I"$DISP" "$DISP/tests/swap-timeline.cpp" -o /tmp/swap_timeline_host
           /tmp/swap_timeline_host
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$DISP/NativeGopDisplay" "$DISP/NativeGopDisplay/tests/gop_host.cpp" -o /tmp/gop_host
+            -I"$DISP/NativeGopDisplay" -I"$CI_SRC/xnu-kit/drivers/common/include" \
+            "$DISP/NativeGopDisplay/tests/gop_host.cpp" -o /tmp/gop_host
           /tmp/gop_host
           rm -f /tmp/swap_timeline_host /tmp/gop_host
 
@@ -230,12 +231,16 @@ jobs:
           /tmp/trackpad_engine_host
           rm -f /tmp/vkbd_voice_hid_host /tmp/vkbd_mouse_hid_host /tmp/trackpad_engine_host
 
+          # v8 (v0.2.25): run full upstream Baldur C++ host unit test suite (13 tests)
+          bash "$CI_SRC/tools/run-baldur-host-tests.sh"
+
       - name: Restore MiaM1ku product cache
         uses: actions/cache@v4
         with:
           path: ${{ env.CI_INPUTS }}/products
-          key: miam1ku-products-v7-ffe3fa7-${{ hashFiles('patches/miam1ku/**') }}
+          key: miam1ku-products-v8-a9e6b8d-${{ hashFiles('patches/miam1ku/**') }}
           restore-keys: |
+            miam1ku-products-v8-a9e6b8d-
             miam1ku-products-v7-ffe3fa7-
             miam1ku-products-v6-d33823b-
 

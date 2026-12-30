@@ -338,10 +338,10 @@ index 0000000..c819b4a
 +int baldur_gpi_spi_transfer(const uint8_t *tx, uint8_t *rx, size_t len);
 +#endif
 diff --git a/xnu-kit/drivers/board/baldur/touch/BaldurTouchWake.h b/xnu-kit/drivers/board/baldur/touch/BaldurTouchWake.h
-index 693835a..58871f5 100644
+index af8f050..100db46 100644
 --- a/xnu-kit/drivers/board/baldur/touch/BaldurTouchWake.h
 +++ b/xnu-kit/drivers/board/baldur/touch/BaldurTouchWake.h
-@@ -41,6 +41,16 @@ static constexpr uint32_t kDeferredUuidMs = 500;
+@@ -43,6 +43,16 @@ static constexpr uint32_t kDeferredUuidMs = 500;
  // Linux drivers/input/touchscreen/nt36536/nt36536.c 2 ms frame yield when latched burst exceeds 8 frames.
  static constexpr uint32_t kDrainYieldMs = 2;
  
@@ -359,10 +359,10 @@ index 693835a..58871f5 100644
  {
      if (!bytes || len < kRecoveryBytes) return false;
 diff --git a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
-index cd0dc15..37dbb63 100644
+index ba8d2c3..efb6401 100644
 --- a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
 +++ b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
-@@ -31,6 +31,7 @@
+@@ -32,6 +32,7 @@
  #include <sys/proc.h>
  #include <libkern/crypto/sha2.h>
  #include "BaldurBoard.h"
@@ -370,7 +370,7 @@ index cd0dc15..37dbb63 100644
  #include "BaldurTouchWake.h"
  #include "TouchRotation.h"
  #include "TouchScreenHid.h"
-@@ -99,6 +100,8 @@ uint32_t bootArgU32(const char *name, uint32_t fallback) {
+@@ -100,6 +101,8 @@ uint32_t bootArgU32(const char *name, uint32_t fallback) {
  
  bool panelDisplayUuid(char *out, size_t size) {
      bool found = false;
@@ -379,7 +379,7 @@ index cd0dc15..37dbb63 100644
      OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
      if (!match) return false;
      if (OSIterator *it = IOService::getMatchingServices(match)) {
-@@ -106,15 +109,29 @@ bool panelDisplayUuid(char *out, size_t size) {
+@@ -107,15 +110,29 @@ bool panelDisplayUuid(char *out, size_t size) {
              IOService *svc = OSDynamicCast(IOService, o);
              if (!svc) continue;
              const OSString *u = OSDynamicCast(OSString, svc->getProperty("IOMFBUUID"));
@@ -413,9 +413,9 @@ index cd0dc15..37dbb63 100644
      return found;
  }
  
-@@ -356,6 +373,11 @@ class BaldurTouchHID : public IOService {
-     volatile uint32_t stopping = 0, running = 0;
-     volatile uint32_t displayDark = 0, systemAsleep = 0, baldurMuted = 0;
+@@ -359,6 +376,11 @@ class BaldurTouchHID : public IOService {
+     volatile uint32_t panelAsleep = 0;   // NativeGopDisplay's request: the glass is about to sleep
+     bool parked = false;                 // screenLock: the worker has answered it
      bool configured = false, wide = false, recoveryPending = false;
 +    bool dmaActive = false;
 +    IOMemoryMap *gccVoteMap = nullptr, *gccHaltMap = nullptr, *gccS0Map = nullptr, *seMap = nullptr;
@@ -425,7 +425,7 @@ index cd0dc15..37dbb63 100644
      uint8_t bootFwVer = 0;
      baldurtouch::TouchWakeMachine wakeState{};
      uint32_t publishedWakes = ~0u, publishedReloads = ~0u, publishedSkips = ~0u;
-@@ -508,13 +530,132 @@ class BaldurTouchHID : public IOService {
+@@ -514,13 +536,132 @@ class BaldurTouchHID : public IOService {
          }
          return rx;
      }
@@ -561,7 +561,7 @@ index cd0dc15..37dbb63 100644
          end();
      }
      void word(uint32_t addr, uint32_t value, unsigned size = 1) {
-@@ -524,6 +665,19 @@ class BaldurTouchHID : public IOService {
+@@ -530,6 +671,19 @@ class BaldurTouchHID : public IOService {
      }
      void read(uint32_t addr, uint8_t *data, unsigned size) {
          selectPage(addr);
@@ -581,7 +581,7 @@ index cd0dc15..37dbb63 100644
          begin(); byte(addr & 0x7f); byte(0);
          for (unsigned n = 0; n < size; ++n) data[n] = byte(0);
          end();
-@@ -545,7 +699,7 @@ class BaldurTouchHID : public IOService {
+@@ -551,7 +705,7 @@ class BaldurTouchHID : public IOService {
          reset.log(panelReset, "panel RESET_N");
          OSSafeReleaseNULL(reset.map);
      }
@@ -590,7 +590,7 @@ index cd0dc15..37dbb63 100644
      bool report();
      void releaseBus();
  
-@@ -984,25 +1138,58 @@ IOReturn BaldurTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, v
+@@ -991,25 +1145,58 @@ IOReturn BaldurTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, v
      return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
  }
  
@@ -665,7 +665,7 @@ index cd0dc15..37dbb63 100644
          IOLog("BaldurTouch: trim prefix RX %02x %02x; GPIO48..51 high mask=%x low mask=%x output mismatch=%x\n",
                addressRx, dummyRx, seenHigh, seenLow, mismatched);
          return false;
-@@ -1037,10 +1224,11 @@ bool BaldurTouchHID::download(const uint8_t *image) {
+@@ -1044,10 +1231,11 @@ bool BaldurTouchHID::download(const uint8_t *image) {
          word(reg, parts[i].addr, 3); word(reg+4, parts[i].size-1, 3); word(reg+8, parts[i].crc, 4);
      }
      word(0x1fc825, 0x56);
@@ -679,7 +679,7 @@ index cd0dc15..37dbb63 100644
      }
      uint8_t state = 0xff;
      for (unsigned n=0; n<200 && state; ++n) { read(0x1fc825,&state,1); if (state) IOSleep(1); }
-@@ -1059,8 +1247,10 @@ bool BaldurTouchHID::download(const uint8_t *image) {
+@@ -1066,8 +1254,10 @@ bool BaldurTouchHID::download(const uint8_t *image) {
      bootFwVer = info[0];
      wakeState.expectedFwVer = info[0];
      wide = info[12] == 0xf1;
@@ -692,7 +692,7 @@ index cd0dc15..37dbb63 100644
      IOSleep(35);
      word(0x130950,0x017b,2);
      for (unsigned n=0; n<10; ++n) { IOSleep(10); read(0x130950,&state,1); if (!state) {penKnown=false;applyPenScan();return true;} }
-@@ -1198,7 +1388,7 @@ bool BaldurTouchHID::reloadCascadeFirmware() {
+@@ -1246,7 +1436,7 @@ bool BaldurTouchHID::reloadCascadeFirmware() {
      IOBufferMemoryDescriptor *owned = nullptr;
      IOBufferMemoryDescriptor *img = firmware;
      if (!img) img = owned = loadImage();
@@ -701,7 +701,7 @@ index cd0dc15..37dbb63 100644
      OSSafeReleaseNULL(owned);
      if (ok && irqPin.ok) irqPin.clear();
      recoveryPending = !ok;
-@@ -1369,6 +1559,12 @@ void BaldurTouchHID::releaseBus() {
+@@ -1418,6 +1608,12 @@ void BaldurTouchHID::releaseBus() {
      }
      OSSafeReleaseNULL(interrupt.map);
      for (auto &pin : bus) OSSafeReleaseNULL(pin.map);
@@ -714,7 +714,7 @@ index cd0dc15..37dbb63 100644
  }
  
  bool BaldurTouchHID::start(IOService *provider) {
-@@ -1388,23 +1584,22 @@ bool BaldurTouchHID::start(IOService *provider) {
+@@ -1437,23 +1633,22 @@ bool BaldurTouchHID::start(IOService *provider) {
      for (unsigned i=0; ready && i<4; ++i) ready=bus[i].open(miso+i);
      if (ready) {
          configured=true;
@@ -771,10 +771,10 @@ index e99ee9b..71d1a63 100644
      return 0;
  }
 diff --git a/xnu-kit/tools/build-support/drivers.py b/xnu-kit/tools/build-support/drivers.py
-index dfdb5ac..f073b0a 100644
+index 813979d..d8190db 100644
 --- a/xnu-kit/tools/build-support/drivers.py
 +++ b/xnu-kit/tools/build-support/drivers.py
-@@ -375,7 +375,7 @@ def touch_driver():
+@@ -380,7 +380,7 @@ def touch_driver():
      touch = DRIVERS / 'board/baldur/touch'
      stage_common_headers()
      run(sys.executable, touch / 'board-header.py', touch / 'baldur-board.toml', INCLUDE / 'TouchBoard.h')

@@ -1,22 +1,8 @@
 diff --git a/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-index c3fbb2a..9ec54e7 100644
+index 652e51d..c82e7d3 100644
 --- a/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 +++ b/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-@@ -2194,8 +2194,12 @@ IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapI
- IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned int swapID, unsigned int options, unsigned int timeout)
- {
-     IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
-+    // System or API power off means the display is going (or gone) even while kHardwarePowered still reads on: the power
-+    // change gate in do_power_state_change_gated runs later than set_all_layers_to_null's swap_wait.
-     const bool offline = (__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u) != 0 &&
--                         __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0;
-+                         (__atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0 ||
-+                          __atomic_load_n(&at<uint32_t>(this, kSystemPowerState), __ATOMIC_ACQUIRE) == 0 ||
-+                          __atomic_load_n(&at<uint32_t>(this, kAPIPowerState), __ATOMIC_ACQUIRE) == 0);
-     if (!waitLock || offline || gopswap::isPowerWaitOption(options)) {
-         const IOReturn familyResult = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
-         BALDUR_TRACE(fTrace, kBaldurTraceSwapWait, swapID, goprefresh::packSwapWaitB(familyResult, familyResult),
-@@ -2219,20 +2223,24 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
+@@ -2327,19 +2327,27 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *, unsigned i
      uint64_t deadlineAbs = 0;   // timeout 0: none, as the family
      if (timeout)
          clock_interval_to_deadline(timeout, kMillisecondScale, &deadlineAbs);
@@ -26,33 +12,36 @@ index c3fbb2a..9ec54e7 100644
              result = kIOReturnOffline;
              break;
          }
-         if ((__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u) != 0 &&
--            __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0) {
-+            (__atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0 ||
-+             __atomic_load_n(&at<uint32_t>(this, kSystemPowerState), __ATOMIC_ACQUIRE) == 0 ||
-+             __atomic_load_n(&at<uint32_t>(this, kAPIPowerState), __ATOMIC_ACQUIRE) == 0)) {
-             delegateOffline = true;
+         const bool powered = __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) != 0;
+-        if (!powerWait && !powered && (__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u)) {
++        // System or API power off means the display is going (or gone) even while kHardwarePowered still reads on:
++        // the power change gate in do_power_state_change_gated runs later than set_all_layers_to_null's swap_wait.
++        const bool goingOffline = !powered ||
++                                  __atomic_load_n(&at<uint32_t>(this, kSystemPowerState), __ATOMIC_ACQUIRE) == 0 ||
++                                  __atomic_load_n(&at<uint32_t>(this, kAPIPowerState), __ATOMIC_ACQUIRE) == 0;
++        if (!powerWait && goingOffline && (__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u)) {
+             result = kIOReturnOffline;
              break;
          }
          const bool queueActive = anySwapQueueActive() || fSubmittingSwaps != 0;
          const bool deadlinePassed = deadlineAbs && mach_absolute_time() >= deadlineAbs;
+-        const gopswap::WaitDecision decision = fSwapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive, deadlinePassed);
 +        lastDone = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
-         const gopswap::WaitDecision decision =
--            fSwapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive, deadlinePassed);
++        const gopswap::WaitDecision decision =
 +            fSwapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive, deadlinePassed, lastDone);
-         if (decision.verdict == gopswap::WaitVerdict::CompleteNow) {
-             fWaitReleased++;
-             result = kIOReturnSuccess;
-@@ -2276,7 +2284,7 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
-     if (delegateOffline)
-         return IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
+         if (powerWait) {
+             const bool wantsPower = (options & gopswap::kSwapWaitModeMask) == gopswap::kSwapWaitPowerOn;
+             if (powered == wantsPower) {
+@@ -2392,7 +2400,7 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *, unsigned i
+     }
+     IOLockUnlock(waitLock);
  
 -    const uint32_t lastDone = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
 +    lastDone = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
      BALDUR_TRACE(fTrace, kBaldurTraceSwapWait, swapID, goprefresh::packSwapWaitB(result, result),
                  goprefresh::packSwapWaitC(lastDone, options));
      if (unexpectedFailure && (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
-@@ -2852,6 +2860,9 @@ bool NativeGopDisplay::completeInFlight()
+@@ -2992,6 +3000,9 @@ bool NativeGopDisplay::completeInFlight()
          if (!fInFlight.popDone(done, &e))
              break;
          completed = true;
@@ -63,11 +52,11 @@ index c3fbb2a..9ec54e7 100644
          absolutetime_to_nanoseconds(mach_absolute_time() - e.start, &waited);
          fDeferred++;
 diff --git a/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp b/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
-index 8ea0673..0309763 100644
+index 0b6f65b..4184bc9 100644
 --- a/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
 +++ b/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
-@@ -2446,6 +2446,27 @@ void testExternalDpContract()
-     CHECK(std::strcmp(pname, "Baldur External Display") == 0);
+@@ -2711,6 +2711,27 @@ static void testTransactionAndDrain()
+     CHECK(intact);
  }
  
 +// The completion rule the deferred pipeline relies on (GopCompose.h InFlight): swaps complete in the order they were programmed,
@@ -94,7 +83,7 @@ index 8ea0673..0309763 100644
  int main()
  {
      testExternalDpContract();
-@@ -2465,6 +2486,7 @@ int main()
+@@ -2733,6 +2754,7 @@ int main()
    testCompose();
    testLayers();
    testJobs();
