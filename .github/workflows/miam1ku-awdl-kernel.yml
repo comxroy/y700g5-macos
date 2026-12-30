@@ -225,7 +225,10 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
             -I"$TOUCH_TEST" "$TOUCH_TEST/tests/vkbd_mouse_hid_host.cpp" -o /tmp/vkbd_mouse_hid_host
           /tmp/vkbd_mouse_hid_host
-          rm -f /tmp/vkbd_voice_hid_host /tmp/vkbd_mouse_hid_host
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$TOUCH_TEST" "$TOUCH_TEST/tests/trackpad_engine_host.cpp" -o /tmp/trackpad_engine_host
+          /tmp/trackpad_engine_host
+          rm -f /tmp/vkbd_voice_hid_host /tmp/vkbd_mouse_hid_host /tmp/trackpad_engine_host
 
       - name: Restore MiaM1ku product cache
         uses: actions/cache@v4
