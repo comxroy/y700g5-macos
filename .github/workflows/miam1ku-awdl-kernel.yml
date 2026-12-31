@@ -171,7 +171,8 @@ jobs:
           rm -f /tmp/swap_timeline_host /tmp/gop_host
 
           c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$PWR/Sm8750Power" "$PWR/Sm8750Power/tests/contract_host.cpp" -o /tmp/contract_host
+            -I"$PWR/Sm8750Power" -I"$CI_SRC/xnu-kit/drivers/common/include" \
+            "$PWR/Sm8750Power/tests/contract_host.cpp" -o /tmp/contract_host
           /tmp/contract_host
           c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
             -I"$PWR/Sm8750Power" -I"$CI_SRC/xnu-kit/drivers/common/include" \
