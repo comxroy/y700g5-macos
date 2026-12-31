@@ -1,13 +1,13 @@
 diff --git a/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h b/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
-index 6fd6213..2a5521a 100644
+index 5bbcdaf..da9ae51 100644
 --- a/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
 +++ b/xnu-kit/drivers/soc/power/Sm8750Power/ChargeContract.h
 @@ -105,7 +105,8 @@ enum {
      Sm8750ContractStatus, Sm8750ContractPdos0, Sm8750ContractPdos4,
      Sm8750ContractVerify, Sm8750ContractAck, Sm8750ContractCommit, Sm8750ContractNotifyRead,
      Sm8750ContractClearReset, Sm8750ContractReset, Sm8750ContractEnableBasic, Sm8750ContractEnableEvents,
--    Sm8750ContractRejected
-+    Sm8750ContractRejected,
+-    Sm8750ContractRejected, Sm8750ContractOtherStatus
++    Sm8750ContractRejected, Sm8750ContractOtherStatus,
 +    Sm8750ContractForeignStatus, Sm8750ContractForeignAck
  };
  typedef struct {
@@ -23,8 +23,8 @@ index 6fd6213..2a5521a 100644
      uint16_t stage_change, features;
      uint32_t stage_flags, stage_rdo, stage_pdo[7];
      uint32_t notifies, failures, timeouts, reads, writes, read_replies, write_replies, resets;
-@@ -175,6 +180,12 @@ static inline void sm8750_contract_fail(Sm8750ChargeContract *c, int error, int
-     c->in_flight = c->wire = c->wanted = c->notify_pending = 0; c->stage = Sm8750ContractIdle;
+@@ -185,6 +190,12 @@ static inline void sm8750_contract_fail(Sm8750ChargeContract *c, int error, int
+     c->other_valid = c->other_event = c->poll_other = c->other_then_status = c->other_commit = 0;
      if (quarantine) c->quarantined = 1;
  }
 +/* A real CCI error (UCSI error bits 25/26/27/30) is retried; the third consecutive one
@@ -36,7 +36,7 @@ index 6fd6213..2a5521a 100644
  static inline void sm8750_contract_timeout(Sm8750ChargeContract *c, uint64_t now_ms) {
      (void)now_ms; ++c->timeouts; sm8750_contract_fail(c, SM8750_CONTRACT_TIMEOUT, 1);
  }
-@@ -204,6 +215,8 @@ static inline uint64_t sm8750_contract_stage_command(const Sm8750ChargeContract
+@@ -215,6 +226,8 @@ static inline uint64_t sm8750_contract_stage_command(const Sm8750ChargeContract
          case Sm8750ContractPdos0: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)3 << 32) | ((uint64_t)1 << 34);
          case Sm8750ContractPdos4: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)4 << 24) | ((uint64_t)2 << 32) | ((uint64_t)1 << 34);
          case Sm8750ContractAck: return c->command;
@@ -45,7 +45,7 @@ index 6fd6213..2a5521a 100644
          default: return 0;
      }
  }
-@@ -298,6 +311,7 @@ static inline void sm8750_contract_publish(Sm8750ChargeContract *c, uint64_t now
+@@ -309,6 +322,7 @@ static inline void sm8750_contract_publish(Sm8750ChargeContract *c, uint64_t now
      c->protocol = valid ? d.protocol : 0; c->object = valid ? d.object : 0;
      c->mv = valid ? d.mv : 0; c->ma = valid ? d.ma : 0; c->source_ma = valid ? d.source_ma : 0;
      c->last_error = valid || !c->stage_pd ? SM8750_CONTRACT_OK : SM8750_CONTRACT_RDO;
@@ -53,7 +53,7 @@ index 6fd6213..2a5521a 100644
      c->updated_ms = now_ms; ++c->seq; c->stage = Sm8750ContractIdle; c->wire = 0;
  }
  /* Return 0 not this owner/unexpected late transport ACK; 1 consumed; 2 new
-@@ -369,17 +383,26 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+@@ -380,33 +394,40 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
      /* When BUSY, the other CCI fields are not authoritative (UCSI CCI
       * semantics); in particular they must not invent a connector event. */
      if (cci & (1u << 28)) {
@@ -66,37 +66,51 @@ index 6fd6213..2a5521a 100644
 -     * PPMs (e.g. baldur's 2 Type-C ports) may report changes on connector 1 or 2. */
 -    {
 +    /* Multi-connector PPMs (e.g. baldur's 2 Type-C ports: 1 short edge, 2 long edge) may
-+     * report changes on another connector. Out-of-range connector indices (beyond cap_connectors
-+     * when known > 1) are rejected via 3-strike CCI quarantine; valid foreign connector events
-+     * are drained (GET_CONNECTOR_STATUS before ACK_CC_CI) without touching our snapshot. */
++     * report changes on another connector. When the sibling connector is already known,
++     * route it through Sm8750ContractOtherStatus; otherwise drain foreign connector events
++     * (GET_CONNECTOR_STATUS before ACK_CC_CI) without touching our snapshot. */
 +    if (c->stage != Sm8750ContractForeignStatus && c->stage != Sm8750ContractForeignAck) {
          const unsigned ev_conn = (cci >> 1) & 127u;
 -        if (ev_conn && ev_conn != c->connector &&
 -            (c->cap_connectors <= 1 || ev_conn > c->cap_connectors)) {
 -            sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
+-        }
+-        if (ev_conn == c->connector) {
+-            if (!c->connector_event) {
+-                c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
 +        if (ev_conn && ev_conn != c->connector) {
 +            if ((cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) ||
 +                (c->cap_connectors > 1 && ev_conn > c->cap_connectors)) {
 +                sm8750_contract_cci_fail(c); return -1;
+             }
+-        } else if (ev_conn) {
+-            c->other_event = 1; c->poll_other = 1;
+-            if (!c->other_connector) c->other_connector = (uint8_t)ev_conn;
+-            if (c->other_valid) { c->other_valid = 0; ++c->other_seq; }
++            if (c->cap_connectors > 1 && ev_conn == c->other_connector) {
++                c->other_event = 1; c->poll_other = 1;
++                if (c->other_valid) { c->other_valid = 0; ++c->other_seq; }
++            } else {
++                c->foreign_connector = (uint8_t)ev_conn;
++                c->foreign_complete = (uint8_t)((cci & (1u << 31)) != 0);
++                c->stage = Sm8750ContractForeignStatus; c->wire = 0;
++                c->notify_pending = 0;   /* this CCI read is the notification's resolution */
++                return 1;
 +            }
-+            c->foreign_connector = (uint8_t)ev_conn;
-+            c->foreign_complete = (uint8_t)((cci & (1u << 31)) != 0);
-+            c->stage = Sm8750ContractForeignStatus; c->wire = 0;
-+            c->notify_pending = 0;   /* this CCI read is the notification's resolution */
-+            return 1;
++        } else if (ev_conn == c->connector && !c->connector_event) {
++            c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
          }
-         if (ev_conn && !c->connector_event) {
-             c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
-@@ -389,7 +412,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+     }
+     notify_resolved = c->notify_pending;
      c->notify_pending = 0;
      if (c->stage == Sm8750ContractNotifyRead) {
          if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
 -            sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
 +            sm8750_contract_cci_fail(c); return -1;
          }
-         if (cci & (1u << 31)) {
-             /* A command-complete indication left to drain. Connector change
-@@ -409,7 +432,23 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+         const unsigned after = c->connector_event ? (unsigned)Sm8750ContractStatus :
+                                (c->other_event && c->other_connector) ?
+@@ -430,7 +451,23 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
       * completion advances us. Keep the original deadline across CCI=0 polls;
       * a transport timeout still quarantines late, unsequenced responses. */
      if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
@@ -121,20 +135,20 @@ index 6fd6213..2a5521a 100644
      }
      if (c->stage == Sm8750ContractAck) {
          if (!(cci & (1u << 29))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
-@@ -495,7 +534,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+@@ -543,7 +580,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
              sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1;
          }
          next = !offset && n == 4 ? Sm8750ContractPdos4 : Sm8750ContractVerify;
 -    } else { sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1; }
 +    } else { sm8750_contract_cci_fail(c); return -1; }
-     sm8750_contract_ack_stage(c, next, c->connector_event && (c->stage == Sm8750ContractStatus || c->stage == Sm8750ContractVerify));
-     return notify_resolved ? 2 : 1;
- }
+     sm8750_contract_ack_stage(c, next,
+                               (c->connector_event && (c->stage == Sm8750ContractStatus || c->stage == Sm8750ContractVerify)) ||
+                               (c->other_event && c->stage == Sm8750ContractOtherStatus));
 diff --git a/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp b/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-index 33059f8..5a5ea1f 100644
+index 6d71c2d..ca6aadb 100644
 --- a/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 +++ b/xnu-kit/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-@@ -187,6 +187,16 @@ static void invalidation() {
+@@ -189,6 +189,16 @@ static void invalidation() {
      assert(reject.c.last_error==SM8750_CONTRACT_RETURN && !reject.c.valid);
      Ppm ppmError; ppmError.step(); ppmError.step(); ppmError.ucsiError=true; assert(ppmError.step()==-1);
      assert(ppmError.c.last_error==SM8750_CONTRACT_CCI);
@@ -151,7 +165,7 @@ index 33059f8..5a5ea1f 100644
      Ppm echo; echo.echoControl=true; echo.complete(); assert(echo.c.valid); // echo is permitted, never required
      Ppm payload; payload.step(); payload.step(); payload.shortPayload=true; assert(payload.step()==1);
      payload.shortPayload=false; payload.complete(); // drain the rejected command before stopping
-@@ -196,11 +206,18 @@ static void invalidation() {
+@@ -198,11 +208,18 @@ static void invalidation() {
      assert(feature.c.last_error==SM8750_CONTRACT_RDO); // status is useful, PD authority remains withheld
      Ppm count; count.connectorCount=2; count.complete();
      assert(count.c.cap_connectors==2 && count.c.valid && count.c.status_valid);

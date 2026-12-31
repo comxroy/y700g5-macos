@@ -1,4 +1,4 @@
-name: MiaM1ku Baldur Kernel (v8 / v0.2.25 + AWDL STA-First + NMV2 Ready)
+name: MiaM1ku Baldur Kernel (v9 / v0.2.29 + AWDL STA-First + PR #62-#65/#70/#71)
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
       miam1ku_ref:
         description: MiaM1ku/Y700-5th-Gen-macOS commit SHA or tag
         type: string
-        default: a9e6b8d3b8492a2ded5fc6459ed9068ad79531f4
+        default: 20e2ea09d1801105aaf45c8f2c80e6d52f549868
       apply_patch:
         description: Apply patches/miam1ku/*.patch
         type: boolean
@@ -27,7 +27,7 @@ concurrency:
 
 env:
   MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
-  MIAM1KU_REF: ${{ inputs.miam1ku_ref || 'a9e6b8d3b8492a2ded5fc6459ed9068ad79531f4' }}
+  MIAM1KU_REF: ${{ inputs.miam1ku_ref || '20e2ea09d1801105aaf45c8f2c80e6d52f549868' }}
 
 jobs:
   build-collection:
@@ -231,15 +231,20 @@ jobs:
           /tmp/trackpad_engine_host
           rm -f /tmp/vkbd_voice_hid_host /tmp/vkbd_mouse_hid_host /tmp/trackpad_engine_host
 
-          # v8 (v0.2.25): run full upstream Baldur C++ host unit test suite (13 tests)
+          # v9 (v0.2.29): run full upstream Baldur C++ host unit test suite (19 tests)
           bash "$CI_SRC/tools/run-baldur-host-tests.sh"
+
+          # Verify static v0.2.26/v0.2.28/v0.2.29 hotfix contracts
+          grep -q "baldur_gpu_platform_function(functionName" "$CI_SRC/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp"
+          grep -q "OSObject \*next\[Count\]" "$CI_SRC/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp"
 
       - name: Restore MiaM1ku product cache
         uses: actions/cache@v4
         with:
           path: ${{ env.CI_INPUTS }}/products
-          key: miam1ku-products-v8-a9e6b8d-${{ hashFiles('patches/miam1ku/**') }}
+          key: miam1ku-products-v9-20e2ea0-${{ hashFiles('patches/miam1ku/**') }}
           restore-keys: |
+            miam1ku-products-v9-20e2ea0-
             miam1ku-products-v8-a9e6b8d-
             miam1ku-products-v7-ffe3fa7-
             miam1ku-products-v6-d33823b-

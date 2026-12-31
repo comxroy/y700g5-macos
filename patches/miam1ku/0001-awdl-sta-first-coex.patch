@@ -1,8 +1,8 @@
 diff --git a/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
-index 600fd94..f8457dc 100644
+index 2552d9f..16bf345 100644
 --- a/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 +++ b/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
-@@ -4910,6 +4910,53 @@ bool gAwdlDmaFailed;   // this radio pass could not give AWDL its DMA
+@@ -4984,6 +4984,53 @@ bool gAwdlDmaFailed;   // this radio pass could not give AWDL its DMA
  uint64_t gAwdlLastPropMs;
  uint32_t gAwdlLastPropState = 0xffffffffu;
  
@@ -56,7 +56,7 @@ index 600fd94..f8457dc 100644
  void awdlWakeLadder()
  {
    if (!gTxLock) return;
-@@ -5056,7 +5103,7 @@ __attribute__((noinline)) void awdlDrainInbox()
+@@ -5130,7 +5177,7 @@ __attribute__((noinline)) void awdlDrainInbox()
    }
    while (gAwdlInbox->dataCount > 0) {
      const AwdlDataItem &d = gAwdlInbox->dataQ[gAwdlInbox->dataHead];
@@ -65,7 +65,7 @@ index 600fd94..f8457dc 100644
      gAwdlInbox->dataHead = (gAwdlInbox->dataHead + 1) % kAwdlInboxDataCap;
      --gAwdlInbox->dataCount;
    }
-@@ -5106,7 +5153,9 @@ __attribute__((noinline)) void awdlTurn(IOService *owner, uint64_t now)
+@@ -5180,7 +5227,9 @@ __attribute__((noinline)) void awdlTurn(IOService *owner, uint64_t now)
      note("level 8: AWDL DMA allocation failed (arena %u/%u)", gArena.used, gArena.bytes);
    }
    const AwdlBridgeIo io = awdlBridgeIo();
@@ -76,14 +76,15 @@ index 600fd94..f8457dc 100644
    awdlPublishProperty(owner, now, false);
  }
  
-@@ -5643,7 +5692,11 @@ __attribute__((noinline)) void psTurn()
-     gPs.applied = 0;
+@@ -5718,7 +5767,12 @@ __attribute__((noinline)) void psTurn()
      gPs.step = 0;
    }
--  const uint32_t want = __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) ? 1u : 0u;
+   const bool awdlActive = awdlInUse();
+-  const uint32_t want = (!awdlActive && __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE)) ? 1u : 0u;
 +  const uint64_t psNow = nowMs();
 +  const bool staBusyForPs =
 +      (gStaTraffic.lastPktMs != 0 && psNow <= gStaTraffic.lastPktMs + 2000u) ||
++      awdlActive ||
 +      (gAwdlBridge && gAwdlBridge->state != AwdlState::Off);
 +  const uint32_t want = (!staBusyForPs && __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE)) ? 1u : 0u;
    if (want == gPs.applied && gPs.step == 0) return;

@@ -1,5 +1,5 @@
 diff --git a/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp b/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp
-index f62647d..ebba760 100644
+index 98b73ac..eab571c 100644
 --- a/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp
 +++ b/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp
 @@ -124,6 +124,12 @@ struct Lamp {
@@ -22,9 +22,9 @@ index f62647d..ebba760 100644
 +    uint8_t awCfgD = 0;                 // last CFGD written to the AW99706A (0x0D is written only on a change)
 +    bool awCfgDKnown = false;
      baldurbacklight::PolicyState policy{};
+     baldurbacklight::AmbientController ambient{};
      uint64_t failures = 0;
-     static void applyCall(thread_call_param_t self, thread_call_param_t);
-@@ -298,20 +306,30 @@ bool BaldurBacklight::baldurSyncNow(Lamp::State readback[2], bool *okOut) {
+@@ -302,20 +310,30 @@ bool BaldurBacklight::baldurSyncNow(Lamp::State readback[2], bool *okOut) {
          uint8_t rb4 = 0, rb5 = 0, rbD = 0;
          for (unsigned attempt = 0; attempt <= 2u; ++attempt) {
              bool wrOk = false;

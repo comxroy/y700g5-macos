@@ -1,0 +1,554 @@
+diff --git a/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp b/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp
+index eab571c..6e7a181 100644
+--- a/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp
++++ b/xnu-kit/drivers/board/baldur/backlight/Backlight.cpp
+@@ -221,6 +221,7 @@ class BaldurBacklight : public IOService {
+     void recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq);
+     bool syncNow(Lamp::State readback[2], bool *okOut = nullptr);
+     IOReturn request(bool powerRequest, int64_t value, bool sync);
++    IOReturn handleStep(int32_t delta);
+     IOReturn handleAmbient(int32_t permille, uint32_t lux);
+     void shutdown();
+ public:
+@@ -442,7 +443,7 @@ IOReturn BaldurBacklight::setProperties(OSObject *properties) {
+         return kIOReturnBadArgument;
+     }
+     IOLockLock(stateLock);
+-    if (!ambient.allowed) {
++    if (!policy.ready || !ambient.allowed || !work) {
+         IOLockUnlock(stateLock);
+         return kIOReturnUnsupported;
+     }
+@@ -497,9 +498,42 @@ IOReturn BaldurBacklight::setPowerState(unsigned long powerStateOrdinal, IOServi
+     return kIOPMAckImplied;
+ }
+ 
++IOReturn BaldurBacklight::handleStep(int32_t delta) {
++    if (!delta) return kIOReturnSuccess;
++    IOLockLock(stateLock);
++    if (!policy.ready || !work) {
++        IOLockUnlock(stateLock);
++        return kIOReturnNotReady;
++    }
++    if (baldurMode) {
++        constexpr int64_t kStepCode = int64_t((baldurbacklight::kBaldurMaxCode12 - baldurbacklight::kBaldurMinCode12) / 16u);
++        int64_t next = int64_t(policy.target) + int64_t(delta) * kStepCode;
++        if (next < int64_t(baldurbacklight::kBaldurMinCode12)) next = baldurbacklight::kBaldurMinCode12;
++        if (next > int64_t(baldurbacklight::kBaldurMaxCode12)) next = baldurbacklight::kBaldurMaxCode12;
++        policy.target = unsigned(next);
++        if (ambient.requested()) ambient.onUserSlider(policy.target);
++    } else {
++        const unsigned stepIdx = (kLastLevel - kMinLevel) >= 16u ? ((kLastLevel - kMinLevel) / 16u) : 1u;
++        unsigned curIdx = kMinLevel;
++        for (unsigned i = kMinLevel; i <= kLastLevel; ++i) {
++            if (kPanel[i].code >= policy.target) { curIdx = i; break; }
++            curIdx = i;
++        }
++        int64_t nextIdx = int64_t(curIdx) + int64_t(delta) * int64_t(stepIdx);
++        if (nextIdx < int64_t(kMinLevel)) nextIdx = kMinLevel;
++        if (nextIdx > int64_t(kLastLevel)) nextIdx = kLastLevel;
++        policy.target = kPanel[unsigned(nextIdx)].code;
++    }
++    ++policy.seq;
++    thread_call_enter(work);
++    IOLockUnlock(stateLock);
++    return kIOReturnSuccess;
++}
++
+ IOReturn BaldurBacklight::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
+     if (name && name->isEqualTo("BaldurBacklightNits")) return request(false, int32_t(uintptr_t(p1)), false);
+     if (name && name->isEqualTo("BaldurBacklightDisplay")) return request(true, uintptr_t(p1) != 0, p4 != nullptr);
++    if (name && name->isEqualTo("BaldurBacklightStep")) return handleStep(int32_t(intptr_t(p1)));
+     if (name && name->isEqualTo("BaldurBacklightAmbient")) {
+         return handleAmbient(int32_t(intptr_t(p1)), uint32_t(uintptr_t(p3)));
+     }
+diff --git a/xnu-kit/drivers/board/baldur/keyboard/BaldurKeyboard.cpp b/xnu-kit/drivers/board/baldur/keyboard/BaldurKeyboard.cpp
+index 577da90..8b58a74 100644
+--- a/xnu-kit/drivers/board/baldur/keyboard/BaldurKeyboard.cpp
++++ b/xnu-kit/drivers/board/baldur/keyboard/BaldurKeyboard.cpp
+@@ -849,7 +849,7 @@ void worker(void *,wait_result_t) {
+                 powered=false;senseKnown=false;sense.reset();
+             }
+             __atomic_store_n(&sleepDone,1u,__ATOMIC_RELEASE);
+-            balduruart::wait(seen,200);continue;
++            balduruart::waitForever(seen);continue;
+         }
+         syncAttachSim();
+         drainInject();
+diff --git a/xnu-kit/drivers/board/baldur/keyboard/KeyboardUart.cpp b/xnu-kit/drivers/board/baldur/keyboard/KeyboardUart.cpp
+index 30f89c5..0745396 100644
+--- a/xnu-kit/drivers/board/baldur/keyboard/KeyboardUart.cpp
++++ b/xnu-kit/drivers/board/baldur/keyboard/KeyboardUart.cpp
+@@ -173,6 +173,12 @@ void wait(unsigned observed,unsigned timeoutMs) {
+     if(generation()==observed) thread_block(THREAD_CONTINUE_NULL);
+     else clear_wait(current_thread(),THREAD_AWAKENED);
+ }
++void waitForever(unsigned observed) {
++    if(generation()!=observed)return;
++    assert_wait((event_t)&wakeGen,THREAD_UNINT);
++    if(generation()==observed) thread_block(THREAD_CONTINUE_NULL);
++    else clear_wait(current_thread(),THREAD_AWAKENED);
++}
+ bool setupPins() {
+     irqLock=IOSimpleLockAlloc();
+     if(!irqLock)return false;
+diff --git a/xnu-kit/drivers/board/baldur/keyboard/KeyboardUart.h b/xnu-kit/drivers/board/baldur/keyboard/KeyboardUart.h
+index c257a1e..0783965 100644
+--- a/xnu-kit/drivers/board/baldur/keyboard/KeyboardUart.h
++++ b/xnu-kit/drivers/board/baldur/keyboard/KeyboardUart.h
+@@ -48,6 +48,7 @@ bool send(const uint8_t *bytes,unsigned size,void (*drainRx)(),TxObservation *ob
+ uint64_t milliseconds();
+ unsigned generation();
+ void notify();
++void waitForever(unsigned observed);
+ void wait(unsigned observed,unsigned timeoutMs);
+ unsigned irqCount();
+ }
+diff --git a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
+index 67d944e..85d8c26 100644
+--- a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
++++ b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
+@@ -465,6 +465,7 @@ OSDefineMetaClassAndStructors(BaldurVirtualMouseHID, IOHIDDevice)
+ 
+ class BaldurVkbdCtrlHID : public IOHIDDevice {
+     OSDeclareDefaultStructors(BaldurVkbdCtrlHID)
++    IOLock *targetLock = nullptr;
+     BaldurVirtualKbdHID *targetKbd = nullptr;
+     BaldurVirtualMouseHID *targetMouse = nullptr;
+     void *targetTouchCtx = nullptr;
+@@ -474,11 +475,41 @@ public:
+     using IOHIDDevice::getReport;
+     using IOHIDDevice::setReport;
+ 
+-    void setTargetKeyboard(BaldurVirtualKbdHID *kbd) { targetKbd = kbd; }
+-    void setTargetMouse(BaldurVirtualMouseHID *mouse) { targetMouse = mouse; }
++    bool init(OSDictionary *dict = nullptr) override {
++        if (!IOHIDDevice::init(dict)) return false;
++        targetLock = IOLockAlloc();
++        return targetLock != nullptr;
++    }
++    void free() override {
++        setTargetTrackpad(nullptr, nullptr);
++        setTargetMouse(nullptr);
++        setTargetKeyboard(nullptr);
++        if (targetLock) { IOLockFree(targetLock); targetLock = nullptr; }
++        IOHIDDevice::free();
++    }
++    void setTargetKeyboard(BaldurVirtualKbdHID *kbd) {
++        if (kbd) kbd->retain();
++        BaldurVirtualKbdHID *old = nullptr;
++        if (targetLock) IOLockLock(targetLock);
++        old = targetKbd;
++        targetKbd = kbd;
++        if (targetLock) IOLockUnlock(targetLock);
++        if (old) old->release();
++    }
++    void setTargetMouse(BaldurVirtualMouseHID *mouse) {
++        if (mouse) mouse->retain();
++        BaldurVirtualMouseHID *old = nullptr;
++        if (targetLock) IOLockLock(targetLock);
++        old = targetMouse;
++        targetMouse = mouse;
++        if (targetLock) IOLockUnlock(targetLock);
++        if (old) old->release();
++    }
+     void setTargetTrackpad(void *ctx, void (*fn)(void *, const BaldurVkbdTpadCmd &)) {
++        if (targetLock) IOLockLock(targetLock);
+         targetTouchCtx = ctx;
+         targetTpadFn = fn;
++        if (targetLock) IOLockUnlock(targetLock);
+     }
+     bool start(IOService *provider) override {
+         setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+@@ -489,7 +520,25 @@ public:
+         return *d ? kIOReturnSuccess : kIOReturnNoMemory;
+     }
+     IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override {
+-        if (reportType == kIOHIDReportTypeFeature && (options & 0xffu) == 7u && report && targetKbd) {
++        BaldurVirtualKbdHID *kbd = nullptr;
++        BaldurVirtualMouseHID *mouse = nullptr;
++        void *touchCtx = nullptr;
++        void (*tpadFn)(void *, const BaldurVkbdTpadCmd &) = nullptr;
++        if (targetLock) {
++            IOLockLock(targetLock);
++            kbd = targetKbd;
++            if (kbd) kbd->retain();
++            mouse = targetMouse;
++            if (mouse) mouse->retain();
++            touchCtx = targetTouchCtx;
++            tpadFn = targetTpadFn;
++            IOLockUnlock(targetLock);
++        }
++        auto releaseTargets = [&]() {
++            if (mouse) mouse->release();
++            if (kbd) kbd->release();
++        };
++        if (reportType == kIOHIDReportTypeFeature && (options & 0xffu) == 7u && report && kbd) {
+             uint8_t raw[8]{};
+             IOByteCount len = report->getLength();
+             if (len > sizeof(raw)) len = sizeof(raw);
+@@ -502,38 +551,52 @@ public:
+             uint32_t n = __atomic_add_fetch(&rxCount, 1u, __ATOMIC_RELAXED);
+             BaldurVkbdTpadCmd tcmd{};
+             if (baldur_vkbd_decode_tpad(mods, keys, &tcmd)) {
+-                if (!targetTpadFn || !targetTouchCtx) return kIOReturnNotReady;
+-                targetTpadFn(targetTouchCtx, tcmd);
++                if (!tpadFn || !touchCtx) { releaseTargets(); return kIOReturnNotReady; }
++                tpadFn(touchCtx, tcmd);
++                releaseTargets();
+                 return kIOReturnSuccess;
+             }
+             BaldurVkbdMouseReport mrep{};
+             if (baldur_vkbd_decode_mouse(mods, keys, &mrep)) {
+-                if (!targetMouse) return kIOReturnNotReady;
+-                return targetMouse->emitMouseState(mrep.buttons, mrep.dx, mrep.dy, mrep.wheelY, mrep.wheelX);
++                const IOReturn rc = mouse ? mouse->emitMouseState(mrep.buttons, mrep.dx, mrep.dy, mrep.wheelY, mrep.wheelX)
++                                          : kIOReturnNotReady;
++                releaseTargets();
++                return rc;
+             }
+             const BaldurVkbdVoiceCmd vcmd = baldur_vkbd_decode_voice(mods, keys);
+             if (vcmd != BALDUR_VKBD_CMD_STANDARD) {
+                 if (n <= 24) {
+                     IOLog("BaldurVkbdCtrl: voice cmd #%u cmd=%d\n", n, int(vcmd));
+                 }
++                IOReturn rc = kIOReturnUnsupported;
++                bool handled = true;
+                 switch (vcmd) {
+                     case BALDUR_VKBD_CMD_APPLE_FN_DOWN:
+-                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_APPLE_FN, true);
++                        rc = kbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_APPLE_FN, true);
++                        break;
+                     case BALDUR_VKBD_CMD_APPLE_FN_UP:
+-                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_APPLE_FN, false);
++                        rc = kbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_APPLE_FN, false);
++                        break;
+                     case BALDUR_VKBD_CMD_DICTATION_DOWN:
+-                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_DICTATE, true);
++                        rc = kbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_DICTATE, true);
++                        break;
+                     case BALDUR_VKBD_CMD_DICTATION_UP:
+-                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_DICTATE, false);
++                        rc = kbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_DICTATE, false);
++                        break;
+                     default:
++                        handled = false;
+                         break;
+                 }
++                if (handled) { releaseTargets(); return rc; }
+             }
+             if (n <= 12) {
+                 IOLog("BaldurVkbdCtrl: setReport #%u len=%u mods=0x%02x k0=0x%02x\n", n, unsigned(len), mods, keys[0]);
+             }
+-            return targetKbd->emitKeyState(mods, keys);
++            const IOReturn rc = kbd->emitKeyState(mods, keys);
++            releaseTargets();
++            return rc;
+         }
++        releaseTargets();
+         IOLog("BaldurVkbdCtrl: ignored setReport type=%u opt=0x%x\n", unsigned(reportType), unsigned(options));
+         return kIOReturnUnsupported;
+     }
+@@ -557,7 +620,7 @@ class BaldurTouchHID : public IOService {
+     IONotifier *sleepNotifier = nullptr;
+     void *pendingSleepRef = nullptr;
+     volatile uint32_t stopping = 0, running = 0;
+-    volatile uint32_t displayDark = 0, systemAsleep = 0, baldurMuted = 0;
++    volatile uint32_t displayDark = 0, systemAsleep = 0, baldurMuted = 0, muteCancelPending = 0;
+     volatile uint32_t panelAsleep = 0;   // NativeGopDisplay's request: the glass is about to sleep
+     bool parked = false;                 // screenLock: the worker has answered it
+     bool configured = false, wide = false, recoveryPending = false;
+@@ -1411,7 +1474,11 @@ IOReturn BaldurTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, v
+     if (name && name->isEqualTo("BaldurTouchMute")) {
+         const uint32_t m = reinterpret_cast<uintptr_t>(p1) != 0 ? 1u : 0u;
+         __atomic_store_n(&baldurMuted, m, __ATOMIC_RELEASE);
+-        if (m) cancelAllTouches();
++        if (m) {
++            // Defer cancelAllTouches() onto the single worker thread to avoid racing nativeRouter/screenReportBuf.
++            __atomic_store_n(&muteCancelPending, 1u, __ATOMIC_RELEASE);
++            kickWorker();
++        }
+         setProperty("baldur-touch-muted", m != 0);
+         return kIOReturnSuccess;
+     }
+@@ -1639,6 +1706,7 @@ IOReturn BaldurTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOSer
+     case kIOMessageSystemWillNotSleep:
+     case kIOMessageSystemHasPoweredOn:
+         __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
++        self->ackPendingSleep();
+         self->kickWorker();
+         break;
+     default:
+@@ -1758,6 +1826,9 @@ uint32_t BaldurTouchHID::serviceStep() {
+         }
+     } ops{this};
+ 
++    if (__atomic_exchange_n(&muteCancelPending, 0u, __ATOMIC_ACQ_REL)) {
++        cancelAllTouches();
++    }
+     if (recoveryPending) wakeState.requestRecovery();
+     const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live(), nativeDeferredStartMs != 0);
+     recoveryPending = wakeState.forceReload;
+@@ -1868,7 +1939,14 @@ void BaldurTouchHID::releaseBus() {
+     }
+     OSSafeReleaseNULL(screenReportBuf);
+     OSSafeReleaseNULL(penReportBuf);
+-    if (screenLock) { IOLockFree(screenLock); screenLock = nullptr; }
++    if (screenLock) {
++        IOLockLock(screenLock);
++        parked = true;
++        IOLockWakeup(screenLock, &parked, false);
++        IOLockUnlock(screenLock);
++        IOLockFree(screenLock);
++        screenLock = nullptr;
++    }
+     if (injectLock) { IOLockFree(injectLock); injectLock = nullptr; }
+     if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
+     if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
+@@ -1906,7 +1984,12 @@ bool BaldurTouchHID::start(IOService *provider) {
+     if (penReportBuf) penReportBuf->setLength(sizeof(penReport));
+ 
+     firmware = loadImage();
+-    if (!firmware) { IOLog("BaldurTouch: missing or invalid %s\n",firmwarePath); return false; }
++    if (!firmware) {
++        OSSafeReleaseNULL(screenReportBuf);
++        OSSafeReleaseNULL(penReportBuf);
++        IOLog("BaldurTouch: missing or invalid %s\n",firmwarePath);
++        return false;
++    }
+     bool ready=interrupt.open(irq);
+     for (unsigned i=0; ready && i<4; ++i) ready=bus[i].open(miso+i);
+     if (ready) {
+diff --git a/xnu-kit/drivers/soc/display/BaldurPanel/BaldurPanel.cpp b/xnu-kit/drivers/soc/display/BaldurPanel/BaldurPanel.cpp
+index a86acec..9c893be 100644
+--- a/xnu-kit/drivers/soc/display/BaldurPanel/BaldurPanel.cpp
++++ b/xnu-kit/drivers/soc/display/BaldurPanel/BaldurPanel.cpp
+@@ -150,6 +150,7 @@ baldurpanel::PanelSleep<Hardware> gPanel(gHardware);
+ class BaldurPanel : public IOService {
+     OSDeclareDefaultStructors(BaldurPanel)
+     IOLock *lock = nullptr;
++    bool stopped = false;
+     bool watchOptIn = false;
+     baldurpanel::HealthWatch healthWatch{};
+     void release();
+@@ -158,6 +159,7 @@ class BaldurPanel : public IOService {
+ public:
+     bool start(IOService *provider) override;
+     void stop(IOService *provider) override;
++    void free() override;
+     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+ };
+ OSDefineMetaClassAndStructors(BaldurPanel, IOService)
+@@ -190,9 +192,15 @@ bool BaldurPanel::start(IOService *provider)
+ 
+ void BaldurPanel::release()
+ {
+-    gHardware.close();
+-    if (lock) IOLockFree(lock);
+-    lock = nullptr;
++    if (lock) {
++        IOLockLock(lock);
++        stopped = true;
++        gHardware.close();
++        IOLockUnlock(lock);
++    } else {
++        stopped = true;
++        gHardware.close();
++    }
+ }
+ 
+ void BaldurPanel::stop(IOService *provider)
+@@ -202,10 +210,24 @@ void BaldurPanel::stop(IOService *provider)
+     IOService::stop(provider);
+ }
+ 
++void BaldurPanel::free()
++{
++    if (lock) {
++        IOLockFree(lock);
++        lock = nullptr;
++    }
++    IOService::free();
++}
++
+ // kIOReturnIOError either way makes NativeGopDisplay ask for the wake once more or keep to the backlight.
+ IOReturn BaldurPanel::power(bool on)
+ {
++    if (!lock) return kIOReturnOffline;
+     IOLockLock(lock);
++    if (stopped) {
++        IOLockUnlock(lock);
++        return kIOReturnOffline;
++    }
+     const uint32_t before = gPanel.failures;
+     const bool done = on ? gPanel.up() : gPanel.down();
+     const uint32_t steps = gPanel.failures - before;
+diff --git a/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
+index 53dc719..9585129 100644
+--- a/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
++++ b/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
+@@ -1570,6 +1570,8 @@ void NativeGopDisplay::stop(IOService *provider)
+     OSSafeReleaseNULL(fVsyncEvent);
+     OSSafeReleaseNULL(fJobDone);
+     OSSafeReleaseNULL(fDpuSlices);
++    OSSafeReleaseNULL(fBacklight);
++    OSSafeReleaseNULL(fBaldurPanel);
+     OSSafeReleaseNULL(fBeam);
+     OSSafeReleaseNULL(fBeamSymbol);
+     OSSafeReleaseNULL(fVBL);
+@@ -2562,17 +2564,28 @@ IOService *NativeGopDisplay::dpuService(bool now)
+     return dpu;
+ }
+ 
+-// Who puts the panel to sleep: Sm8750Dpu where it runs, else baldur's own service, which answers the same call.
++// Who puts the panel to sleep: prefer baldur's own BaldurPanel service when present (Sm8750Dpu hardcodes gA.panel=false on baldur),
++// falling back to Sm8750Dpu otherwise.
+ IOService *NativeGopDisplay::panelService()
+ {
+-    if (IOService *dpu = dpuService(true))
+-        return dpu;
+-    if (!fBaldurPanel) {
++    IOService *bp = __atomic_load_n(&fBaldurPanel, __ATOMIC_ACQUIRE);
++    if (!bp) {
+         OSDictionary *match = IOService::serviceMatching("BaldurPanel");
+-        fBaldurPanel = match ? IOService::copyMatchingService(match) : nullptr;
++        IOService *found = match ? IOService::copyMatchingService(match) : nullptr;
+         OSSafeReleaseNULL(match);
++        if (found) {
++            IOService *expected = nullptr;
++            if (!__atomic_compare_exchange_n(&fBaldurPanel, &expected, found, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++                found->release();
++                bp = expected;
++            } else {
++                bp = found;
++            }
++        }
+     }
+-    return fBaldurPanel;
++    if (bp)
++        return bp;
++    return dpuService(true);
+ }
+ 
+ // Every call: "sm8750-display-power" (Sm8750Policy, BaldurBacklight, BaldurKeyboard read it), and on a change of it a property-change
+@@ -2616,17 +2629,24 @@ void NativeGopDisplay::swapBrightness(const uint8_t *rec)
+     const int32_t fixed = !zero && !decoded ? 1 : decoded;
+     if (fixed == fSwapNitsLast)
+         return;
+-    if (!fBacklight) {
++    IOService *bl = __atomic_load_n(&fBacklight, __ATOMIC_ACQUIRE);
++    if (!bl) {
+         OSDictionary *match = IOService::serviceMatching("BaldurBacklight");
+         IOService *backlight = match ? IOService::copyMatchingService(match) : nullptr;
+         if (match)
+             match->release();
+         if (!backlight)
+             return;
+-        fBacklight = backlight;
++        IOService *expected = nullptr;
++        if (!__atomic_compare_exchange_n(&fBacklight, &expected, backlight, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            backlight->release();
++            bl = expected;
++        } else {
++            bl = backlight;
++        }
+     }
+-    const IOReturn r = fBacklight->callPlatformFunction("BaldurBacklightNits", false, reinterpret_cast<void *>(uintptr_t(uint32_t(fixed))),
+-                                                        nullptr, nullptr, nullptr);
++    const IOReturn r = bl->callPlatformFunction("BaldurBacklightNits", false, reinterpret_cast<void *>(uintptr_t(uint32_t(fixed))),
++                                                nullptr, nullptr, nullptr);
+     if (r == kIOReturnSuccess) {
+         fSwapNitsLast = fixed;
+         setProperty("baldur-swap-brightness-nits-16.16", uint64_t(uint32_t(fixed)), 32);
+@@ -2640,7 +2660,8 @@ void NativeGopDisplay::swapBrightness(const uint8_t *rec)
+ // WindowServer might use for dimming shows up), only records a request there: nothing waits for the backlight's I2C.
+ void NativeGopDisplay::backlightCallout(bool on)
+ {
+-    if (!fBacklight) {
++    IOService *bl = __atomic_load_n(&fBacklight, __ATOMIC_ACQUIRE);
++    if (!bl) {
+         OSDictionary *match = IOService::serviceMatching("BaldurBacklight");
+         IOService *backlight = match ? IOService::copyMatchingService(match) : nullptr;
+         if (match)
+@@ -2650,11 +2671,17 @@ void NativeGopDisplay::backlightCallout(bool on)
+                   on ? "on" : "off");
+             return;
+         }
+-        fBacklight = backlight;
++        IOService *expected = nullptr;
++        if (!__atomic_compare_exchange_n(&fBacklight, &expected, backlight, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            backlight->release();
++            bl = expected;
++        } else {
++            bl = backlight;
++        }
+     }
+     const uintptr_t system = at<uint32_t>(this, kSystemPowerState), api = at<uint32_t>(this, kAPIPowerState);
+-    fBacklight->callPlatformFunction("BaldurBacklightDisplay", false, reinterpret_cast<void *>(uintptr_t(on)),
+-                                     reinterpret_cast<void *>(system), reinterpret_cast<void *>(api), nullptr);
++    bl->callPlatformFunction("BaldurBacklightDisplay", false, reinterpret_cast<void *>(uintptr_t(on)),
++                             reinterpret_cast<void *>(system), reinterpret_cast<void *>(api), nullptr);
+ }
+ 
+ // The copy worker drains the in-flight job before it gets here. On wake the
+diff --git a/xnu-kit/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp b/xnu-kit/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
+index 4608f4b..af5b356 100644
+--- a/xnu-kit/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
++++ b/xnu-kit/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
+@@ -1482,7 +1482,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
+     *result = f.ok ? kIOReturnSuccess : kIOReturnUnsupported;
+     return true;
+   }
+-  if (gA.panel && name->isEqualTo("Sm8750DpuPanel")) {
++  if ((gA.panel || gA.nightShift) && name->isEqualTo("Sm8750DpuPanel")) {
+     IOLockLock(gLock);
+     if (!gA.panel && gA.nightShift) {   // M4 without M5a: the display power for the PCC replay, a notify (the worker does the rest)
+       ++gS.panelCalls;
+diff --git a/xnu-kit/drivers/soc/dp/Sm8750Dp.cpp b/xnu-kit/drivers/soc/dp/Sm8750Dp.cpp
+index 2f4f6b6..0701d03 100644
+--- a/xnu-kit/drivers/soc/dp/Sm8750Dp.cpp
++++ b/xnu-kit/drivers/soc/dp/Sm8750Dp.cpp
+@@ -361,10 +361,12 @@ class Sm8750Dp : public IOService {
+     if (!self || !self->baldurMode || !self->queueLock) return kIOReturnSuccess;
+     auto *pmNote = static_cast<IOPowerStateChangeNotification *>(messageArgument);
+     sm8750dp::baldur::DpPmCallbackAction act{};
++    bool kick = false;
+     switch (messageType) {
+       case kIOMessageSystemWillSleep:
+         IOLockLock(self->queueLock);
+         act = self->sleepPm.onWillSleep(pmNote ? pmNote->powerRef : nullptr, self->lastLinkActive);
++        kick = act.kickWorker;
+         IOLockUnlock(self->queueLock);
+         if (act.needAck && pmNote) pmNote->returnValue = sm8750dp::baldur::BaldurDpSleep::kSleepAckUs;
+         break;
+@@ -372,13 +374,15 @@ class Sm8750Dp : public IOService {
+       case kIOMessageSystemHasPoweredOn:
+         IOLockLock(self->queueLock);
+         act = self->sleepPm.onWake();
++        // Drain any hotplug, initial survey, or display catchup queued while sleeping.
++        kick = act.kickWorker || self->portQueue.pending() || self->initialSurveyPending || self->displayCatchupPending;
+         IOLockUnlock(self->queueLock);
+         break;
+       default:
+         return kIOReturnSuccess;
+     }
+     if (act.staleRef) acknowledgeSleepWakeNotification(act.staleRef);
+-    if (act.kickWorker && self->workCall) thread_call_enter(self->workCall);
++    if (kick && self->workCall) thread_call_enter(self->workCall);
+     return kIOReturnSuccess;
+   }
+ 
+@@ -1042,6 +1046,13 @@ class Sm8750Dp : public IOService {
+ 
+   void stop(IOService *provider) override
+   {
++    if (sleepNotifier) {
++      sleepNotifier->remove();
++      sleepNotifier = nullptr;
++    }
++    if (workCall) {
++      thread_call_cancel_wait(workCall);
++    }
+     if (baldurMode && engineAttached && workLock && queueLock) {
+       IOLockLock(workLock);
+       const uint32_t gen = engine.generation();

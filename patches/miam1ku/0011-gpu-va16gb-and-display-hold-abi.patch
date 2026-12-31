@@ -1,17 +1,17 @@
 diff --git a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp
-index 173fde1..c96855e 100644
+index b3ec6be..25bc3f7 100644
 --- a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp
 +++ b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp
-@@ -70,6 +70,7 @@
- #include "BaldurGpuDiag.h"
+@@ -71,6 +71,7 @@
  #include "BaldurGlSurface.h"
+ #include "BaldurPowerProto.h"
  #include "BaldurRecoveryGuard.h"
 +#include "DisplayHold.h"
  #include <os/cpp_util.h>
  #include <kern/clock.h>
  #include <kern/thread.h>
-@@ -211,10 +212,195 @@ void opd2515_gpu_agx_status(uint32_t * lost, uint32_t * back, uint32_t * issued,
- int opd2515_gpu_wait(uint32_t fence, uint32_t ms);
+@@ -213,14 +214,202 @@ int opd2515_gpu_wait(uint32_t fence, uint32_t ms);
+ IOReturn baldur_gpu_set_ceiling(uintptr_t client, uintptr_t khz);
  }
  
 +static IOLock * agx_dh_lock;
@@ -183,30 +183,38 @@ index 173fde1..c96855e 100644
 +	return ok ? kIOReturnSuccess : kIOReturnTimeout;
 +}
 +
- IOReturn
- AGXAccelerator::callPlatformFunction(const OSSymbol * functionName, bool waitForFunction,
-     void * param1, void * param2, void * param3, void * param4)
+ static bool
+ baldur_gpu_platform_function(const OSSymbol * functionName,
+     void * param1, void * param2, void * param3, void * param4, IOReturn * result)
  {
-+	if (functionName && functionName->isEqualTo("native-adreno-display-hold")) {
+-	(void)param4;
+ 	if (!functionName) {
+ 		return false;
+ 	}
++	if (functionName->isEqualTo("native-adreno-display-hold")) {
 +		const uintptr_t op = reinterpret_cast<uintptr_t>(param1);
 +		if (op == 0) {
 +			auto * snap = static_cast<DisplayHoldSnapshot *>(param2);
 +			if (!snap) {
-+				return kIOReturnBadArgument;
++				*result = kIOReturnBadArgument;
++				return true;
 +			}
-+			return agx_dh_snapshot(snap) ? kIOReturnSuccess : kIOReturnNotReady;
++			*result = agx_dh_snapshot(snap) ? kIOReturnSuccess : kIOReturnNotReady;
++			return true;
 +		}
 +		if (op == 1) {
 +			auto * res = static_cast<DisplayHoldWaitResult *>(param4);
-+			return agx_dh_wait(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2)),
++			*result = agx_dh_wait(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2)),
 +			    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param3)), res);
++			return true;
 +		}
-+		return kIOReturnBadArgument;
++		*result = kIOReturnBadArgument;
++		return true;
 +	}
- 	if (functionName && functionName->isEqualTo("native-adreno-fences")) {
- 		if (!param1 || !param2) {
- 			return kIOReturnBadArgument;
-@@ -2374,6 +2560,9 @@ AGXDeviceUserClient::stop(void)
+ 	if (functionName->isEqualTo("sm8750-gpu-ceiling")) {
+ 		*result = baldur_gpu_set_ceiling(reinterpret_cast<uintptr_t>(param2),
+ 		    reinterpret_cast<uintptr_t>(param1));
+@@ -2402,6 +2591,9 @@ AGXDeviceUserClient::stop(void)
  		unmapAll(true);
  	}
  	IOLockUnlock(lock_);
@@ -216,7 +224,7 @@ index 173fde1..c96855e 100644
  }
  
  /* the connection's end, once (close, or free without one): its GPU state given back, its buffers released, unlisted */
-@@ -2414,6 +2603,7 @@ AGXDeviceUserClient::shut(void)
+@@ -2442,6 +2634,7 @@ AGXDeviceUserClient::shut(void)
  		IODelete(gone, AGXBo, cap);
  	}
  	if (live_) {
@@ -224,7 +232,7 @@ index 173fde1..c96855e 100644
  		IOLockLock(agx_clients_lock);
  		for (AGXDeviceUserClient ** at = &agx_clients; *at != NULL; at = &(*at)->link_) {
  			if (*at == this) {
-@@ -2528,6 +2718,18 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
+@@ -2556,6 +2749,18 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
  
  		if (method >= mSubmitManifest && method <= mSubmitManifestFlex && (kfp_ & 2) != 0) {
  			r = manifest(method, in, inSize, out, outSize);      /* KFP: its own size rules */
@@ -243,7 +251,7 @@ index 173fde1..c96855e 100644
  		} else if (method < 1 || method > kAGXMethods) {
  			/* exact records both ways; an unknown method is unsupported (NativeAdrenoUserClient.cpp:562-565) */
  			r = kIOReturnUnsupported;
-@@ -2581,6 +2783,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
+@@ -2609,6 +2814,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
  {
  	IOReturn r = kIOReturnSuccess;
  	AGXBo * bo;
@@ -251,7 +259,7 @@ index 173fde1..c96855e 100644
  
  	switch (method) {
  	case mQuery: {
-@@ -3482,6 +3685,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
+@@ -3510,6 +3716,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
  			}
  		}
  		((AGXAbiU64 *)out)->value = fence;
@@ -259,7 +267,7 @@ index 173fde1..c96855e 100644
  		break;
  	}
  	default:
-@@ -3489,6 +3693,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
+@@ -3517,6 +3724,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
  		break;
  	}
  	IOLockUnlock(lock_);
@@ -270,7 +278,7 @@ index 173fde1..c96855e 100644
  		dropViews(drop);
  		drop->release();
 diff --git a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp
-index a9d6a11..0140b37 100644
+index 43e26f9..81f3acc 100644
 --- a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp
 +++ b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp
 @@ -266,8 +266,9 @@ constexpr uint64_t kPteCore         = kPteGmu | kPteUnprivileged;
@@ -285,7 +293,7 @@ index a9d6a11..0140b37 100644
  constexpr uint32_t kGmemBytesA829   = 18u * 1024u * 1024u;    // Adreno 840v2 (gen80200): 18 MiB GMEM
  
  constexpr uint32_t kRingIova        = 0x02000000u;
-@@ -2418,7 +2419,8 @@ volatile uint32_t *gRingView = nullptr;
+@@ -2434,7 +2435,8 @@ volatile uint32_t *gRingView = nullptr;
  // push past 32. SMMU CB0 has 16-bit ASIDs (2..129), so 128 spaces eliminates busy aborts.
  constexpr uint32_t kMaxSpaces    = 128u;
  constexpr uint32_t kSpaceKernel  = 0xffffffffu;
@@ -295,7 +303,7 @@ index a9d6a11..0140b37 100644
  
  struct SharedStatLine {
      uint32_t magic;
-@@ -2439,11 +2441,11 @@ struct GpuSpace {
+@@ -2455,11 +2457,11 @@ struct GpuSpace {
      bool used;
      bool zombie;
      uint32_t asid;
@@ -310,7 +318,7 @@ index a9d6a11..0140b37 100644
      IOBufferMemoryDescriptor *l3Descs[kL3Slots];
      uint64_t *l3Va[kL3Slots];
      uint64_t l3Pa[kL3Slots];
-@@ -4535,7 +4537,7 @@ void spaceFreeResources(GpuSpace &s) {
+@@ -4570,7 +4572,7 @@ void spaceFreeResources(GpuSpace &s) {
      }
      s.l1 = nullptr;
      s.l1Pa = 0;
@@ -319,7 +327,7 @@ index a9d6a11..0140b37 100644
      s.used = false;
      s.zombie = false;
      s.asid = 0;
-@@ -4576,20 +4578,21 @@ int opd2515_gpu_space_create(uint32_t *space) {
+@@ -4629,20 +4631,21 @@ int opd2515_gpu_space_create(uint32_t *space) {
  
      GpuSpace &s = gSpaces[slot];
      bzero(&s, sizeof(s));
@@ -344,7 +352,7 @@ index a9d6a11..0140b37 100644
          s.l1l2Desc->complete(kIODirectionInOut);
          s.l1l2Desc->release();
          s.l1l2Desc = nullptr;
-@@ -4602,13 +4605,13 @@ int opd2515_gpu_space_create(uint32_t *space) {
+@@ -4655,13 +4658,13 @@ int opd2515_gpu_space_create(uint32_t *space) {
      // Share kernel 0..2 GiB (ring, SQE, scratch, pwrup, GMU)
      s.l1[0] = gTables[0][0];
      s.l1[1] = gTables[0][1];
@@ -361,7 +369,7 @@ index a9d6a11..0140b37 100644
  
      s.asid = 2u + static_cast<uint32_t>(slot);
      s.used = true;
-@@ -4753,7 +4756,7 @@ int gpuAgxMapAttr(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages,
+@@ -4805,7 +4808,7 @@ int gpuAgxMapAttr(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages,
          toMemory(reinterpret_cast<vm_offset_t>(s->l3Va[lastL3]), kTableBytes);
      }
      if (l2Dirty) {

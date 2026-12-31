@@ -1,0 +1,320 @@
+diff --git a/xnu-kit/drivers/board/baldur/input/BaldurButtons/BaldurButtons.cpp b/xnu-kit/drivers/board/baldur/input/BaldurButtons/BaldurButtons.cpp
+index a89f994..1333a09 100644
+--- a/xnu-kit/drivers/board/baldur/input/BaldurButtons/BaldurButtons.cpp
++++ b/xnu-kit/drivers/board/baldur/input/BaldurButtons/BaldurButtons.cpp
+@@ -118,18 +118,23 @@ uint64_t nowMs()
+ 
+ // The SPMI arbiter's three windows, and SpmiObserver.h's Io over them.
+ Region gCore, gCnfg, gObsv;
+-// SM8850 baldur: SPMI v8 chnl_map (0x0c403000) + TLMM GPIO 101 (0x0f165000, Vol Up active-low; TLMM GPIO tile starts at 0x0f100000)
+-Region gBaldurMap, gBaldurGpio101;
+-constexpr uint64_t kBaldurSpmiMap = 0x0c403000ull, kBaldurSpmiObsv = 0x0c4c0000ull, kBaldurTlmmGpio101 = 0x0f100000ull + 101ull * 0x1000ull;
+-constexpr uint32_t kBaldurSpmiMapBytes = 0x8000u, kBaldurSpmiObsvBytes = 0x40000u;
+-
+-ReadResult baldurSpmiRead8(int apid, uint8_t reg, uint8_t *value, uint32_t *status = nullptr)
++// SM8850 baldur: SPMI v8 chnl_map (0x0c403000), bus0_owner (0x0c42a000) + TLMM GPIO 101 (0x0f165000, Vol Up active-low; TLMM GPIO tile starts at 0x0f100000)
++Region gBaldurMap, gBaldurOwner, gBaldurGpio101;
++constexpr uint64_t kBaldurSpmiMap = 0x0c403000ull, kBaldurSpmiOwner = 0x0c42a000ull, kBaldurSpmiObsv = 0x0c4c0000ull,
++                   kBaldurTlmmGpio101 = 0x0f100000ull + 101ull * 0x1000ull;
++constexpr uint32_t kBaldurSpmiMapBytes = 0x8000u, kBaldurSpmiOwnerBytes = 0x8000u, kBaldurSpmiObsvBytes = 0x40000u,
++                   kBaldurSpmiMaxApids = 8192u, kBaldurSpmiPpidMask = 0x1fffu;
++
++ReadResult baldurSpmiRead8(int apid, uint8_t reg, uint8_t *value, uint32_t *status = nullptr, bool retry = false)
+ {
+-  if (apid < 0 || uint32_t(apid) >= 4096u || !gObsv.va) return ReadResult::error;
++  if (apid < 0 || uint32_t(apid) >= kBaldurSpmiMaxApids || !gObsv.va) return ReadResult::error;
+   const uint32_t ch = kObsvStride * uint32_t(apid);
+-  return ReadResult(uint8_t(sm8750spmi::readOnce([&](uint32_t off) { return rd32(gObsv.va + ch + off); },
+-                                                [&](uint32_t off, uint32_t v) { wr32(gObsv.va + ch + off, v); },
+-                                                [&](unsigned us) { IODelay(us); }, reg, value, 1, status)));
++  auto rd = [&](uint32_t off) { return rd32(gObsv.va + ch + off); };
++  auto wr = [&](uint32_t off, uint32_t v) { wr32(gObsv.va + ch + off, v); };
++  auto dl = [&](unsigned us) { IODelay(us); };
++  const sm8750spmi::Result r = retry ? sm8750spmi::read(rd, wr, dl, reg, value, 1, status)
++                                     : sm8750spmi::readOnce(rd, wr, dl, reg, value, 1, status);
++  return ReadResult(uint8_t(r));
+ }
+ 
+ uintptr_t windowBase(Window w) { return w == Window::core ? gCore.va : w == Window::cnfg ? gCnfg.va : gObsv.va; }
+@@ -283,23 +288,30 @@ bool BaldurButtons::probeKeys()
+     if (mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) &&
+         mapRegion(gBaldurMap, kBaldurSpmiMap, kBaldurSpmiMapBytes) &&
+         mapRegion(gObsv, kBaldurSpmiObsv, kBaldurSpmiObsvBytes)) {
++      const bool haveOwner = mapRegion(gBaldurOwner, kBaldurSpmiOwner, kBaldurSpmiOwnerBytes);
+       ver = rd32(gCore.va + 0x00u);
+       feat = rd32(gCore.va + 0x04u);
+-      if (((ver >> 28) & 0xfu) >= 8u) {
++      if (((ver >> 28) & 0xfu) == 8u) {
+         count = feat & 0x1fffu;
+-        if (!count || count > 4096u) count = 2048u;
+-        for (uint32_t i = 0; i < count; ++i) {
+-          const uint32_t m = rd32(gBaldurMap.va + i * 4u);
+-          if (!m || m == 0xffffffffu) continue;
+-          if ((m & 0xfffu) == kPonPpid) {
+-            fPonApid = int(i);
+-            break;
++        const uint32_t bus1 = rd32(gCore.va + 0x08u) & 0x1fffu;
++        if (count && count + bus1 <= kBaldurSpmiMaxApids) {
++          uint32_t bestOwner = 7u;
++          for (uint32_t i = 0; i < count; ++i) {
++            const uint32_t m = rd32(gBaldurMap.va + i * 4u);
++            if (!m || m == 0xffffffffu) continue;
++            if ((m & kBaldurSpmiPpidMask) != kPonPpid) continue;
++            const uint32_t ee = haveOwner ? (rd32(gBaldurOwner.va + i * 4u) & 7u) : 0u;
++            if (fPonApid < 0 || (ee == 0u && bestOwner != 0u)) {
++              fPonApid = int(i);
++              bestOwner = ee;
++            }
++            if (ee == 0u) break;
+           }
+         }
+         if (fPonApid >= 0) {
+-          (void)baldurSpmiRead8(fPonApid, kRegType, &ponType);
+-          (void)baldurSpmiRead8(fPonApid, kRegSubtype, &ponSub);
+-          if (baldurSpmiRead8(fPonApid, kRegRtStatus, &ponRt, &ponSt) == ReadResult::ok) {
++          (void)baldurSpmiRead8(fPonApid, kRegType, &ponType, nullptr, true);
++          (void)baldurSpmiRead8(fPonApid, kRegSubtype, &ponSub, nullptr, true);
++          if (baldurSpmiRead8(fPonApid, kRegRtStatus, &ponRt, &ponSt, true) == ReadResult::ok) {
+             fPon = ponRt;
+           } else {
+             note("baldur: PON APID %d INT_RT_STS read failed (status %08x); Vol+ TLMM GPIO 101 stays active", fPonApid, ponSt);
+diff --git a/xnu-kit/drivers/soc/thermal/PmicAdc.h b/xnu-kit/drivers/soc/thermal/PmicAdc.h
+index 9c8f867..6996c7d 100644
+--- a/xnu-kit/drivers/soc/thermal/PmicAdc.h
++++ b/xnu-kit/drivers/soc/thermal/PmicAdc.h
+@@ -120,9 +120,10 @@ inline Arbiter readArbiter(const Io &io)
+   a.version = io.rd(io.ctx, Win::core, 0);
+   const uint32_t feat = io.rd(io.ctx, Win::core, 4);
+   const uint32_t major = (a.version >> 28) & 0xfu;
+-  if (major >= 8u) {
++  if (major == 8u) {
+     a.count = feat & 0x1fffu;
+-    a.v8 = a.count && a.count <= sm8850::kMaxApids;
++    const uint32_t bus1 = io.rd(io.ctx, Win::core, 8) & 0x1fffu;
++    a.v8 = a.count && (a.count + bus1 <= sm8850::kMaxApids);
+   } else {
+     a.count = feat & 0x7ffu;
+     a.v7 = major == 7u && a.count && a.count <= kMaxApids;
+@@ -137,7 +138,7 @@ struct Apid {
+ };
+ // The APID of a PPID; an entry owned by EE 0 wins (Linux's choice for its writes).
+ // Supports both SPMI arbiter v7 (APID map in core+0x2000, ppid = map>>8) and
+-// SPMI arbiter v8 (separate chnl_map window Win::map, ppid = map&0xfff).
++// SPMI arbiter v8 (separate chnl_map window Win::map, 13-bit ppid = map&0x1fff).
+ inline Apid findApid(const Io &io, const Arbiter &a, uint16_t ppid)
+ {
+   Apid f;
+@@ -145,7 +146,7 @@ inline Apid findApid(const Io &io, const Arbiter &a, uint16_t ppid)
+   for (uint32_t i = 0; i < a.count; ++i) {
+     const uint32_t map = a.v8 ? io.rd(io.ctx, Win::map, 4 * i) : io.rd(io.ctx, Win::core, kApidMap + 4 * i);
+     if (!map || map == 0xffffffffu) continue;
+-    const uint32_t entryPpid = a.v8 ? (map & 0xfffu) : ((map >> 8) & 0xfffu);
++    const uint32_t entryPpid = a.v8 ? (map & 0x1fffu) : ((map >> 8) & 0xfffu);
+     if (entryPpid != ppid) continue;
+     ++f.entries;
+     const uint32_t owner = io.rd(io.ctx, Win::cnfg, 4 * i) & 7u;
+@@ -163,6 +164,7 @@ struct Bus {
+   Io io{};
+   int apid = -1;
+   bool writes = false;
++  bool writeChannelVerified = false;
+   bool directObsv = false;   // true on SPMI v8 when Win::obsv is mapped directly to apid's observer channel
+   uint32_t lastStatus = 0;
+   uint32_t reads = 0, writeCount = 0;
+@@ -191,6 +193,20 @@ struct Bus {
+     return e;
+   }
+   Err read(unsigned reg, uint8_t *buf, unsigned bytes) { return readApid(apid, reg, buf, bytes); }
++  // Read-only ExtReadL on the owner's read/write channel (Win::chnl) used for XPU TYPE/SUBTYPE verification.
++  Err readChannel(unsigned reg, uint8_t *buf, unsigned bytes)
++  {
++    const uint32_t apidLimit = directObsv ? sm8850::kMaxApids : kMaxApids;
++    if (apid < 0 || uint32_t(apid) >= apidLimit || !bytes || bytes > 8 || reg + bytes > 0x100) return Err::refused;
++    uint32_t st = 0;
++    const sm8750spmi::Result r = sm8750spmi::read([&](uint32_t off) { return io.rd(io.ctx, Win::chnl, off); },
++                                                [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Win::chnl, off, v); },
++                                                [&](unsigned us) { io.delayUs(io.ctx, us); }, uint8_t(reg), buf, bytes, &st);
++    lastStatus = st;
++    const Err e = errOf(r, st);
++    if (e == Err::none) ++reads;
++    return e;
++  }
+   // One write through the ADC APID's own channel (the data, the command, the poll in one hold). Not retried.
+   Err write(unsigned reg, const uint8_t *buf, unsigned bytes)
+   {
+@@ -272,10 +288,30 @@ class Adc {
+     if (where.apid < 0) return stop(Err::noApid);
+     bus.apid = where.apid;
+     bus.directObsv = arbiter.v8;
++    bus.writeChannelVerified = false;
+     if (where.owner != 0) return stop(Err::notOwned);
+     return Err::none;
+   }
+-  void enableWrites() { bus.writes = stopped == Err::none && where.apid >= 0 && where.owner == 0; }
++  // XPU safety gate (AGENTS.md Rule #3 / Sm8850Spmi.h allowWrites): read TYPE/SUBTYPE (0x04..0x05)
++  // via read-only ExtReadL on Win::chnl and require an exact non-zero match with Win::obsv before enabling writes.
++  Err verifyWriteChannel(uint8_t expectedType, uint8_t expectedSubtype)
++  {
++    bus.writeChannelVerified = false;
++    if (stopped != Err::none || where.apid < 0 || where.owner != 0 || expectedType == 0) {
++      return stop(Err::refused);
++    }
++    uint8_t id[2] = {};
++    const Err e = bus.readChannel(kRegType, id, 2);
++    if (e != Err::none) return stop(e);
++    if (id[0] != expectedType || id[1] != expectedSubtype) return stop(Err::configMismatch);
++    bus.writeChannelVerified = true;
++    return Err::none;
++  }
++  void enableWrites()
++  {
++    bus.writes = stopped == Err::none && where.apid >= 0 && where.owner == 0 &&
++                 (!arbiter.v8 || bus.writeChannelVerified);
++  }
+ 
+   Err survey(Survey &s)
+   {
+diff --git a/xnu-kit/drivers/soc/thermal/Sm8750Thermal.cpp b/xnu-kit/drivers/soc/thermal/Sm8750Thermal.cpp
+index 9f2bda2..0f9696a 100644
+--- a/xnu-kit/drivers/soc/thermal/Sm8750Thermal.cpp
++++ b/xnu-kit/drivers/soc/thermal/Sm8750Thermal.cpp
+@@ -272,6 +272,8 @@ class Sm8750Thermal : public IOService {
+ public:
+     bool start(IOService *provider) override;
+     void stop(IOService *provider) override;
++    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
++                                  void *param1, void *param2, void *param3, void *param4) override;
+ };
+ OSDefineMetaClassAndStructors(Sm8750Thermal, IOService)
+ 
+@@ -489,6 +491,14 @@ void Sm8750Thermal::initAdc() {
+             setProperty("adc-status", errName(survErr));
+             return;
+         }
++        const Err chnlErr = adc.verifyWriteChannel(survey.type, survey.subtype);
++        if (chnlErr != Err::none) {
++            setProperty("adc-ready", false);
++            setProperty("adc-status", errName(chnlErr));
++            IOLog("Sm8750Thermal: SPMI v8 write channel TYPE/SUBTYPE verification failed (%s); ADC stays read-only\n",
++                  errName(chnlErr));
++            return;
++        }
+         adc.enableWrites();
+         adcReady = true;
+         setProperty("adc-ready", true);
+@@ -1278,4 +1288,17 @@ void Sm8750Thermal::stop(IOService *provider) {
+     __atomic_store_n(&sm8750_thermal_state, -1, __ATOMIC_RELEASE);
+     cleanup();
+     IOService::stop(provider);
++}
++
++IOReturn Sm8750Thermal::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
++                                             void *param1, void *param2, void *param3, void *param4) {
++    if (functionName && functionName->isEqualTo("sm8750-thermal-profile")) {
++        const uintptr_t mode = reinterpret_cast<uintptr_t>(param1);
++        if (mode > 1u) return kIOReturnBadArgument;
++        // Sm8750Policy contract: mode 1 = Power Saver (Quiet profile 2), mode 0 = Normal (Balanced profile 0).
++        const int targetProf = (mode == 1u) ? 2 : 0;
++        __atomic_store_n(&thermalProfile, targetProf, __ATOMIC_RELEASE);
++        return kIOReturnSuccess;
++    }
++    return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+ }
+\ No newline at end of file
+diff --git a/xnu-kit/drivers/soc/thermal/tests/channels.cpp b/xnu-kit/drivers/soc/thermal/tests/channels.cpp
+index 808616f..8bb9ba2 100644
+--- a/xnu-kit/drivers/soc/thermal/tests/channels.cpp
++++ b/xnu-kit/drivers/soc/thermal/tests/channels.cpp
+@@ -99,24 +99,29 @@ int main()
+     check(e.c.gen == Gen::gen4 && e.c.fullScale() == 0xffff, "sm8850 gen4 full scale");
+   }
+ 
+-  // SM8850 SPMI v8 arbiter detection, Win::map APID lookup (ppid = map & 0xfff), EE=0 preference,
+-  // and directObsv single-APID reads for APID >= 1024.
++  // SM8850 SPMI v8 arbiter detection, Win::map 13-bit APID lookup (ppid = map & 0x1fff), EE=0 preference,
++  // directObsv single-APID reads for APID >= 1024, and Win::chnl TYPE/SUBTYPE XPU verification gate.
+   struct MockV8 {
+     uint32_t ver = 0x80000001u;
+     uint32_t feat = 2048u;
++    uint32_t bus1 = 1024u;
+     uint32_t obsLastCmdOff = 0xffffffffu;
+     uint32_t obsLastCmdVal = 0;
+     uint32_t obsRdata0 = 0x12345678u;
++    uint32_t chnlRdata0 = 0x00005678u;
++    uint32_t chnlReads = 0;
+     static uint32_t rd(void *p, Win w, uint32_t off)
+     {
+       auto *m = static_cast<MockV8 *>(p);
+-      if (w == Win::core) return off == 0 ? m->ver : (off == 4 ? m->feat : 0u);
++      if (w == Win::core) return off == 0 ? m->ver : (off == 4 ? m->feat : (off == 8 ? m->bus1 : 0u));
+       if (w == Win::map) {
++        if (off == 4u * 80u) return 0x00001090u;    // 13-bit PPID 0x1090 (bit 12 set) — must NOT match 0x090!
+         if (off == 4u * 120u) return 0x00010090u;   // PPID 0x090 owned by EE 4
+         if (off == 4u * 1500u) return 0x00000090u;  // PPID 0x090 owned by EE 0 (APPS)
+         return 0u;
+       }
+       if (w == Win::cnfg) {
++        if (off == 4u * 80u) return 0u;
+         if (off == 4u * 120u) return 4u;
+         if (off == 4u * 1500u) return 0u;
+         return 7u;
+@@ -125,6 +130,10 @@ int main()
+         if (off == kChStatus) return kChDone;
+         if (off == kChRdata0) return m->obsRdata0;
+       }
++      if (w == Win::chnl) {
++        if (off == kChStatus) return kChDone;
++        if (off == kChRdata0) return m->chnlRdata0;
++      }
+       return 0u;
+     }
+     static void wr(void *p, Win w, uint32_t off, uint32_t v)
+@@ -134,6 +143,9 @@ int main()
+         m->obsLastCmdOff = off;
+         m->obsLastCmdVal = v;
+       }
++      if (w == Win::chnl && off == kChCmd) {
++        ++m->chnlReads;
++      }
+     }
+     static void delay(void *, uint32_t) {}
+     static uint64_t now(void *) { return 0; }
+@@ -142,12 +154,37 @@ int main()
+   Adc v8Adc;
+   check(v8Adc.find(v8Io) == Err::none, "spmi v8 adc find");
+   check(v8Adc.arbiter.v8 && !v8Adc.arbiter.v7 && v8Adc.arbiter.count == 2048u, "spmi v8 arbiter detect");
+-  check(v8Adc.where.apid == 1500 && v8Adc.where.owner == 0 && v8Adc.where.entries == 2u, "spmi v8 ee0 apid preference");
++  check(v8Adc.where.apid == 1500 && v8Adc.where.owner == 0 && v8Adc.where.entries == 2u, "spmi v8 13-bit ppid & ee0 preference");
+   check(v8Adc.bus.directObsv && v8Adc.bus.apid == 1500, "spmi v8 directObsv enabled");
+   uint8_t buf[2]{};
+   check(v8Adc.bus.read(kRegType, buf, 2) == Err::none, "spmi v8 directObsv read apid>=1024");
+   check(v8.obsLastCmdOff == kChCmd && buf[0] == 0x78 && buf[1] == 0x56, "spmi v8 directObsv offset 0 & payload");
+ 
++  // Writes must remain blocked on SPMI v8 until Win::chnl ExtReadL TYPE/SUBTYPE matches Win::obsv.
++  v8Adc.enableWrites();
++  check(!v8Adc.bus.writes, "spmi v8 writes blocked before chnl TYPE/SUBTYPE verify");
++  check(v8Adc.verifyWriteChannel(0x78, 0x56) == Err::none && v8.chnlReads == 1u, "spmi v8 chnl verify match");
++  v8Adc.enableWrites();
++  check(v8Adc.bus.writes, "spmi v8 writes enabled after chnl verify");
++
++  // Mismatched Win::chnl TYPE/SUBTYPE must fail closed and refuse writes.
++  MockV8 v8Bad;
++  v8Bad.chnlRdata0 = 0x00009978u;
++  Io v8BadIo{&v8Bad, MockV8::rd, MockV8::wr, MockV8::delay, MockV8::now};
++  Adc v8BadAdc;
++  check(v8BadAdc.find(v8BadIo) == Err::none, "spmi v8 bad-chnl find");
++  check(v8BadAdc.verifyWriteChannel(0x78, 0x56) == Err::configMismatch, "spmi v8 chnl mismatch rejected");
++  v8BadAdc.enableWrites();
++  check(!v8BadAdc.bus.writes, "spmi v8 writes stay disabled after chnl mismatch");
++
++  // bus0 + bus1 > 8192 must be rejected.
++  MockV8 v8Overflow;
++  v8Overflow.feat = 5000u;
++  v8Overflow.bus1 = 4000u;
++  Io v8OverflowIo{&v8Overflow, MockV8::rd, MockV8::wr, MockV8::delay, MockV8::now};
++  Adc v8OverflowAdc;
++  check(v8OverflowAdc.find(v8OverflowIo) == Err::notArbiterV7, "spmi v8 bus0+bus1 > 8192 rejected");
++
+   if (!failures) std::printf("channels: ok\n");
+   return failures != 0;
+ }
