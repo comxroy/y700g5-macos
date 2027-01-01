@@ -1,6 +1,11 @@
 name: Baldur Silent UEFI (v0.3.6 / 16GB)
 
 on:
+  push:
+    branches:
+      - miam1ku/awdl-sta-first
+    paths:
+      - '.github/workflows/baldur-uefi-silent.yml'
   workflow_dispatch:
     inputs:
       miam1ku_ref:
@@ -45,9 +50,9 @@ jobs:
 
       - name: Check out MiaM1ku v0.3.6 (baldurPkg), UniXNU (+ DarwinBoot), and Mu-Silicium
         env:
-          MIAM1KU_REF: ${{ inputs.miam1ku_ref }}
-          UNIXNU_REF: ${{ inputs.unixnu_ref }}
-          MU_REF: ${{ inputs.mu_silicium_ref }}
+          MIAM1KU_REF: ${{ inputs.miam1ku_ref || '6976be75975bb54fcd100ed0cd6f5f406650496f' }}
+          UNIXNU_REF: ${{ inputs.unixnu_ref || '47657585ad2b357de7d544e7bd94057d0cef6c13' }}
+          MU_REF: ${{ inputs.mu_silicium_ref || '87f3ad385d00d8597f3c3e53dcaffa4b6976dc03' }}
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/uefi-work"
@@ -77,7 +82,7 @@ jobs:
 
       - name: Overlay baldurPkg and apply silent Stage A patches
         env:
-          RAM_GB: ${{ inputs.ram_gb }}
+          RAM_GB: ${{ inputs.ram_gb || '16' }}
         run: |
           set -euo pipefail
           MU="$UEFI_WORK/Mu-Silicium"
@@ -193,7 +198,7 @@ jobs:
 
       - name: Compile silent baldurPkg DEBUG_CLANGPDB FD and BootShim
         env:
-          BALDUR_RAM_GB: ${{ inputs.ram_gb }}
+          BALDUR_RAM_GB: ${{ inputs.ram_gb || '16' }}
         run: |
           set -euo pipefail
           MU="$UEFI_WORK/Mu-Silicium"
