@@ -1,0 +1,479 @@
+diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
+--- a/tools/baldur-osk/baldur-osk.m
++++ b/tools/baldur-osk/baldur-osk.m
+@@ -652,7 +652,11 @@
+ // -----------------------------------------------------------------------------
+ @interface BaldurOskApp : NSObject <NSApplicationDelegate, BaldurControlCenterDelegate>
+ - (BOOL)isSystemScreenLocked;
++- (BOOL)isHidConnected;
+ - (BOOL)sendHidMods:(uint8_t)mods key:(uint8_t)usage;
++- (int)voiceKeyMode;
++- (void)sendHidDictationTap;
++- (void)sendHidAppleFnDown:(BOOL)down;
+ - (BOOL)autoPopupEnabled;
+ - (void)toggleAutoPopupFromKeyboard;
+ @end
+@@ -755,12 +759,94 @@
+     return NO;
+ }
+ 
++bool baldurPasteTextZeroTcc(NSString *text) {
++    if (!text.length || baldurLocked()) return false;
++    __block BOOL ok = NO;
++    void (^doPaste)(void) = ^{
++        BaldurOskApp *app = gBaldurOskApp;
++        if (!app || ![app isHidConnected]) return;
++        static uint64_t sPasteGen = 0;
++        static BOOL sHasSaved = NO;
++        static NSArray<NSDictionary<NSPasteboardType, NSData *> *> *sSavedItems = nil;
++        NSPasteboard *pb = [NSPasteboard generalPasteboard];
++        if (!sHasSaved) {
++            NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *snap = [NSMutableArray array];
++            for (NSPasteboardItem *item in pb.pasteboardItems) {
++                NSMutableDictionary<NSPasteboardType, NSData *> *entry = [NSMutableDictionary dictionary];
++                for (NSPasteboardType t in item.types) {
++                    NSData *d = [item dataForType:t];
++                    if (d) entry[t] = d;
++                }
++                if (entry.count > 0) [snap addObject:entry];
++            }
++            sSavedItems = snap;
++            sHasSaved = YES;
++        }
++        [pb clearContents];
++        [pb setString:text forType:NSPasteboardTypeString];
++        const NSInteger expectedCount = pb.changeCount;
++        const uint64_t myGen = ++sPasteGen;
++        ok = [app sendHidMods:kModCmd key:0x19u];
++        static int sPasteLog = 0;
++        if (sPasteLog < 5) {
++            sPasteLog++;
++            oskLog("baldur-osk: zero-TCC paste fallback len=%lu ok=%d (grant kTCCServicePostEvent for native Unicode CGEvent)",
++                   (unsigned long)text.length, (int)ok);
++        }
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(280 * NSEC_PER_MSEC)),
++                       dispatch_get_main_queue(), ^{
++            if (sPasteGen != myGen || !sHasSaved) return;
++            NSArray<NSDictionary<NSPasteboardType, NSData *> *> *restore = sSavedItems;
++            sSavedItems = nil;
++            sHasSaved = NO;
++            NSPasteboard *rpb = [NSPasteboard generalPasteboard];
++            if (rpb.changeCount != expectedCount) return;
++            [rpb clearContents];
++            if (restore.count > 0) {
++                NSMutableArray<NSPasteboardItem *> *items = [NSMutableArray arrayWithCapacity:restore.count];
++                for (NSDictionary<NSPasteboardType, NSData *> *entry in restore) {
++                    NSPasteboardItem *it = [[NSPasteboardItem alloc] init];
++                    for (NSPasteboardType t in entry) {
++                        [it setData:entry[t] forType:t];
++                    }
++                    [items addObject:it];
++                }
++                [rpb writeObjects:items];
++            }
++        });
++    };
++    if ([NSThread isMainThread]) doPaste();
++    else dispatch_sync(dispatch_get_main_queue(), doPaste);
++    return ok ? true : false;
++}
++
++int baldurVoiceKeyMode(void) {
++    BaldurOskApp *app = gBaldurOskApp;
++    return app ? [app voiceKeyMode] : 0;
++}
++
++void baldurVoiceKeyDictationTap(void) {
++    BaldurOskApp *app = gBaldurOskApp;
++    if (app) [app sendHidDictationTap];
++}
++
++void baldurVoiceKeyAppleFn(bool down) {
++    BaldurOskApp *app = gBaldurOskApp;
++    if (app) [app sendHidAppleFnDown:(down ? YES : NO)];
++}
++
+ void juniorPost(CGEventRef ev) {
+     if (!ev) return;
+     CFRetain(ev);
+     dispatch_async(dispatch_get_main_queue(), ^{
+         if (CGPreflightPostEventAccess()) {
+             CGEventPost(kCGHIDEventTap, ev);
++        } else {
++            static int sPostDropLogged = 0;
++            if (!sPostDropLogged) {
++                sPostDropLogged = 1;
++                oskLog("baldur-osk: juniorPost dropped CGEvent (CGPreflightPostEventAccess=0; grant kTCCServicePostEvent)");
++            }
+         }
+         CFRelease(ev);
+     });
+@@ -1902,6 +1988,7 @@
+     if (mode < 0 || mode > 2) mode = 0;
+     _voiceKeyMode = mode;
+     [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:@"BaldurOskVoiceModeV1"];
++    baldurKeysRedrawVoiceRow();
+     [self refreshControlCenter];
+     NSString *sub = (mode == 1) ? @"点击直接发送 F5 听写键"
+                   : ((mode == 2) ? @"按住发送内核硬件 Fn 键" : @"短按系统听写 · 长按微信 Fn");
+@@ -2043,10 +2130,26 @@
+     return _systemScreenLocked;
+ }
+ 
++- (BOOL)isHidConnected {
++    return (_hid && _hid.connected) ? YES : NO;
++}
++
+ - (BOOL)sendHidMods:(uint8_t)mods key:(uint8_t)usage {
+     if (!_hid || !_hid.connected) return NO;
+     [_hid sendMods:mods key:usage];
+     return YES;
++}
++
++- (int)voiceKeyMode {
++    return _voiceKeyMode;
++}
++
++- (void)sendHidDictationTap {
++    if (_hid && _hid.connected) [_hid sendDictationTap];
++}
++
++- (void)sendHidAppleFnDown:(BOOL)down {
++    if (_hid && _hid.connected) [_hid sendAppleFnDown:down];
+ }
+ 
+ - (BOOL)autoPopupEnabled {
+@@ -2642,7 +2745,9 @@
+     }
+ 
+     _hid = [[BaldurHidKbd alloc] init];
+-    oskLog("baldur-osk: launching pid=%d uid=%u voiceModel=%d", (int)getpid(), (unsigned)getuid(), (int)baldurVoiceModelAvailable());
++    oskLog("baldur-osk: launching pid=%d uid=%u voiceModel=%d postEvent=%d axTrusted=%d",
++           (int)getpid(), (unsigned)getuid(), (int)baldurVoiceModelAvailable(),
++           (int)CGPreflightPostEventAccess(), (int)AXIsProcessTrusted());
+ 
+     baldurKeysPrepare(^{
+         BaldurOskApp *s = weakSelf;
+diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.h b/tools/baldur-osk/touchkeys/BaldurKeys.h
+--- a/tools/baldur-osk/touchkeys/BaldurKeys.h
++++ b/tools/baldur-osk/touchkeys/BaldurKeys.h
+@@ -11,6 +11,11 @@
+ NSString *baldurVoiceModelFolder(void);
+ bool baldurVoiceModelAvailable(void);
+ void baldurPromptInstallVoiceModel(void);
++bool baldurPasteTextZeroTcc(NSString *text);
++int baldurVoiceKeyMode(void);
++void baldurVoiceKeyDictationTap(void);
++void baldurVoiceKeyAppleFn(bool down);
++void baldurKeysRedrawVoiceRow(void);
+ void baldurKeysRecreatePanel(void);
+ bool baldurKeysFloating(void);
+ bool baldurKeysNine(void);
+diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkeys/BaldurKeys.m
+--- a/tools/baldur-osk/touchkeys/BaldurKeys.m
++++ b/tools/baldur-osk/touchkeys/BaldurKeys.m
+@@ -113,7 +113,10 @@
+     void (*down)(void);
+ } gSystem = {postEvent, order, asciiLayout, secureInput, screenArea, click, baldurLocked, baldurLockKey, NULL, baldurLiftGive, baldurLiftDown};
+ static void feel(int kind) { if (gSystem.click) gSystem.click(kind); }
+-static bool voiceActive(void) { return gVoiceEnabled && !gSystem.locked() && baldurVoiceModelAvailable(); }
++static bool voiceRowVisible(void) { return gVoiceEnabled && !gSystem.locked(); }
++static bool voiceActive(void) { return voiceRowVisible() && baldurVoiceModelAvailable(); }
++static bool hidVoiceActive(void) { return voiceRowVisible() && !baldurVoiceModelAvailable(); }
++static BOOL draftActive(void);
+ static bool dockedAtTop(void) { return NSMinY(gPanel.frame) > NSMidY(gSystem.screen(true)); }
+ static double fromTop(double y) { return NSMaxY(gSystem.screen(true)) - y; }
+ static double layerScale(void) { return gGlass.width / gSystem.screen(true).size.width; }     // rows of the display per point
+@@ -169,6 +172,14 @@
+ }
+ void baldurKeysPicture(void) { if (!gSystem.locked()) stroke(0x14, 1u << OskShift | 1u << OskCommand, NULL, 0); }
+ static void sendText(NSString *text) {      // any thread
++    if (!gSystem.locked() && !juniorCanPost() && !draftActive() && text.length > 0) {
++        bool hasNonAscii = false;
++        for (NSUInteger i = 0; i < text.length; ++i) {
++            uint16_t c = 0; bool sh = false;
++            if (!osk_ascii([text characterAtIndex:i], &c, &sh)) { hasNonAscii = true; break; }
++        }
++        if (hasNonAscii && baldurPasteTextZeroTcc(text)) return;
++    }
+     for (NSUInteger at = 0; at < text.length;) {
+         unichar piece[20];
+         const unichar first = [text characterAtIndex:at];
+@@ -275,7 +286,81 @@
+ }
+ 
+ static void clip(OskRect r, double radius, void (^draw)(void));
++static bool gHidVoicePressed, gHidVoiceFnHeld;
++static NSTimer *gHidVoiceHoldTimer, *gHidVoiceFlashTimer;
++static NSString *gHidVoiceStatus;
++static void cancelHidVoice(void) {
++    [gHidVoiceHoldTimer invalidate]; gHidVoiceHoldTimer = nil;
++    [gHidVoiceFlashTimer invalidate]; gHidVoiceFlashTimer = nil;
++    const bool wasFn = gHidVoiceFnHeld;
++    const bool hadState = gHidVoicePressed || wasFn || gHidVoiceStatus != nil;
++    gHidVoicePressed = false;
++    gHidVoiceFnHeld = false;
++    gHidVoiceStatus = nil;
++    if (wasFn) baldurVoiceKeyAppleFn(false);
++    if (hadState && gView) gView.needsDisplay = YES;
++}
++static void beginHidVoice(void) {
++    [gHidVoiceHoldTimer invalidate]; gHidVoiceHoldTimer = nil;
++    [gHidVoiceFlashTimer invalidate]; gHidVoiceFlashTimer = nil;
++    gHidVoicePressed = true;
++    const int mode = baldurVoiceKeyMode();
++    feel(1);
++    if (mode == 2) {
++        gHidVoiceFnHeld = true;
++        baldurVoiceKeyAppleFn(true);
++        gHidVoiceStatus = @"微信语音 (Fn) 按住说话中…";
++    } else if (mode == 1) {
++        gHidVoiceStatus = @"松开触发系统听写 (F5)";
++    } else {
++        gHidVoiceStatus = @"松开听写 · 继续按住微信语音(Fn)";
++        gHidVoiceHoldTimer = [NSTimer timerWithTimeInterval:0.35 repeats:NO block:^(NSTimer *t) {
++            (void)t;
++            gHidVoiceHoldTimer = nil;
++            if (!gHidVoicePressed || gHidVoiceFnHeld) return;
++            gHidVoiceFnHeld = true;
++            baldurVoiceKeyAppleFn(true);
++            feel(2);
++            gHidVoiceStatus = @"微信语音 (Fn) 按住说话中…";
++            gView.needsDisplay = YES;
++        }];
++        [NSRunLoop.mainRunLoop addTimer:gHidVoiceHoldTimer forMode:NSRunLoopCommonModes];
++    }
++    gView.needsDisplay = YES;
++}
++static void endHidVoice(bool cancel) {
++    [gHidVoiceHoldTimer invalidate]; gHidVoiceHoldTimer = nil;
++    const bool wasPressed = gHidVoicePressed;
++    const bool wasFn = gHidVoiceFnHeld;
++    const int mode = baldurVoiceKeyMode();
++    gHidVoicePressed = false;
++    gHidVoiceFnHeld = false;
++    if (wasFn) {
++        baldurVoiceKeyAppleFn(false);
++        gHidVoiceStatus = nil;
++    } else if (wasPressed && !cancel && (mode == 0 || mode == 1)) {
++        baldurVoiceKeyDictationTap();
++        gHidVoiceStatus = @"已触发系统听写 (F5)";
++        [gHidVoiceFlashTimer invalidate];
++        gHidVoiceFlashTimer = [NSTimer timerWithTimeInterval:1.2 repeats:NO block:^(NSTimer *t) {
++            (void)t;
++            gHidVoiceFlashTimer = nil;
++            if (!gHidVoicePressed && !gHidVoiceFnHeld) {
++                gHidVoiceStatus = nil;
++                gView.needsDisplay = YES;
++            }
++        }];
++        [NSRunLoop.mainRunLoop addTimer:gHidVoiceFlashTimer forMode:NSRunLoopCommonModes];
++    } else {
++        gHidVoiceStatus = nil;
++    }
++    gView.needsDisplay = YES;
++}
++void baldurKeysRedrawVoiceRow(void) {
++    if (gView && voiceRowVisible()) gView.needsDisplay = YES;
++}
+ #import "Dictation.h"
++static BOOL draftActive(void) { return __atomic_load_n(&editTicket, __ATOMIC_ACQUIRE) != 0; }
+ static NSString *symbolOf(const OskKey *k) {
+     switch (k->kind) {
+         case OskDelete: return @"delete.left";
+@@ -439,7 +524,7 @@
+     [NSGraphicsContext restoreGraphicsState];
+     NSString *const names[MenuRows] = {say(@"Pinyin, 26 keys", @"拼音 26键"), say(@"Pinyin, 9 keys", @"拼音 九宫格"),
+         @"English",
+-        baldurVoiceModelAvailable() ? say(@"Voice input", @"语音输入") : say(@"Voice (Install)", @"语音(下载模型)"),
++        baldurVoiceModelAvailable() ? say(@"Voice input", @"语音输入") : say(@"Voice bar", @"语音栏"),
+         say(@"Auto-show", @"自动弹出")};
+     const int now = !gChinese ? 2 : gNine ? 1 : 0;
+     for (int i = 0; i < MenuRows; ++i) {
+@@ -448,7 +533,7 @@
+         [names[i] drawAtPoint:NSMakePoint(m.x + 44, NSMidY(row) - 12) withAttributes:look(18, ink(), 0)];
+         if (i == now) symbol(@"checkmark", 15, ink(), m.x + 24, NSMidY(row));
+         if(i==MenuVoice || i==MenuAutoPopup){
+-            const bool on=i==MenuVoice ? voiceActive() : juniorAutoPopupEnabled();
++            const bool on=i==MenuVoice ? voiceRowVisible() : juniorAutoPopupEnabled();
+             fill(NSMakeRect(m.x+14,row.origin.y,m.w-28,1),0,shade(0xdcdde2,0x555557));
+             symbol(i==MenuVoice ? @"mic.fill" : @"keyboard",16,ink(),m.x+24,NSMidY(row));
+             double x=NSMaxX(row)-59,y=NSMidY(row);
+@@ -502,7 +587,7 @@
+     if (gExpanded) drawGrid();
+     else drawList();
+     if (gMenu) drawMenu();
+-    if(voiceActive())drawVoiceRow();
++    if(voiceRowVisible())drawVoiceRow();
+     [NSGraphicsContext restoreGraphicsState];
+ }
+ 
+@@ -529,7 +614,7 @@
+ }
+ - (BOOL)voicePointer:(NSEvent *)event phase:(int)phase {
+     static NSUInteger held;
+-    if(!voiceActive()){held=0;return NO;}
++    if(!voiceRowVisible()){held=0;return NO;}
+     NSUInteger button=1UL<<event.buttonNumber;
+     NSPoint local=[self convertPoint:event.locationInWindow fromView:nil];
+     if(!phase){
+@@ -696,6 +781,7 @@
+     }
+ }
+ static void handsOff(void) {        // the fingers that are down now do nothing until they land again
++    cancelHidVoice();
+     if(speech==JKListening || speech==JKPermission || speech==JKStarting)juniorCancelVoice();
+     letGo(0, true);
+     for (int f = 0; f < OskFingers; ++f) {
+@@ -832,7 +918,7 @@
+ static void carryAtReference(bool preserve) {
+     static unsigned turns;
+     const bool lift = gShown && !gMode.nine && !gMode.floating && gGlass.width && !gSystem.locked() && wishes() &&
+-        (osk_height(false)-(voiceActive()?0:OskVoiceHeight)) * fmin(fmax(gScale[Docked], kSize[Docked].least), kSize[Docked].most) * gSystem.screen(true).size.width / kLongSide * layerScale() <= gGlass.most;
++        (osk_height(false)-(voiceRowVisible()?0:OskVoiceHeight)) * fmin(fmax(gScale[Docked], kSize[Docked].least), kSize[Docked].most) * gSystem.screen(true).size.width / kLongSide * layerScale() <= gGlass.most;
+     const Way was = gWay, to = !gShown ? NotShown : lift ? InLayer : InWindow;
+     const bool waited = gWaits;
+     ++gPlaces;
+@@ -858,7 +944,7 @@
+ static void refresh(void) {         // after anything the mode depends on
+     OskMode m = {.chinese = gChinese && gPinyin.usable && !gSecret, .page = gMode.page, .composing = gReading != nil};
+     m.nine = m.chinese && gNine;
+-    m.hideVoice = !voiceActive();
++    m.hideVoice = !voiceRowVisible();
+     m.floating = (gFloating || gSystem.locked()) && !m.nine;
+     m.lifts = gGlass.width && !m.nine && !m.floating;
+     if (!m.chinese) m.composing = false;
+@@ -905,7 +991,7 @@
+     juniorCancelVoice();
+     gSecret = secret;
+     if(secret)preparedInput=nil;
+-    else warmInput();
++    else if(voiceActive())warmInput();
+     [gPinyin forget];
+     gReading = nil;
+     gMode.page = OskLetters;
+@@ -1252,7 +1338,8 @@
+             break;
+         }
+         case RoleVoice:
+-            if(taken || speech==JKPermission)juniorCancelVoice();
++            if(hidVoiceActive())endHidVoice(taken);
++            else if(taken || speech==JKPermission)juniorCancelVoice();
+             else if(speech==JKListening || speech==JKStarting)finishAudio();
+             break;
+         case RoleDraft: case RoleNone: case RoleIgnored: break;
+@@ -1271,9 +1358,16 @@
+     const NSRect frame = gPanel.frame;
+     const double x = (p.x - NSMinX(frame)) / gUnit, y = (p.y - fromTop(NSMaxY(frame))) / gUnit;
+     if (down && !was) {
+-        if(voiceActive() && x>=0 && x<gBoard.width && y>=OskVoiceTop && y<OskVoiceTop+OskVoiceHeight){
++        if(voiceRowVisible() && x>=0 && x<gBoard.width && y>=OskVoiceTop && y<OskVoiceTop+OskVoiceHeight){
+             gContact[f].role=RoleIgnored;
+-            if(gReading || gPinyin.busy)return;
++            if(gSecret || gReading || gPinyin.busy)return;
++            if(hidVoiceActive()){
++                if(x>=osk_voice(&gBoard).x){
++                    beginHidVoice();
++                    gContact[f].role=RoleVoice;
++                }
++                return;
++            }
+             if(x>=osk_voice(&gBoard).x){
+                 if(speech==JKReview)commitVoice();
+                 else if(speech==JKDenied){
+@@ -1318,7 +1412,7 @@
+ static void voiceReport(void *context,IOReturn result,void *sender,IOHIDReportType type,
+                         uint32_t rid,uint8_t *report,CFIndex length){
+     (void)context;(void)sender;(void)type;(void)rid;
+-    if(!voiceActive())return;
++    if(!voiceRowVisible())return;
+     OskContact points[OskSlots];
+     if(result){releaseVoiceTouch(true);return;}
+     if(!voiceContacts(points,report,length))return;
+@@ -1328,7 +1422,8 @@
+         return;
+     }
+     if(slot<0 || !gShown || gWay!=InWindow || gWaits || !gPanel.visible || gSecret || gMenu ||
+-       gReading || gPinyin.busy || (speech!=JKIdle && speech!=JKFailure) ||
++       gReading || gPinyin.busy || (!hidVoiceActive() && speech!=JKIdle && speech!=JKFailure) ||
++       (hidVoiceActive() && gHidVoicePressed) ||
+        gContact[kMouse].role!=RoleNone || gContact[slot].role!=RoleNone)return;
+     CGPoint p=voicePoint(points[slot]);
+     NSPoint screen=NSMakePoint(p.x,fromTop(p.y));
+@@ -1458,20 +1553,17 @@
+     gTyped = [typed copy];
+ }
+ static void enableVoiceInput(void){
+-    if(!gShown || !voiceActive())return;
++    if(!gShown || !voiceRowVisible())return;
+     if(!voiceManager && openVoiceScreen(voiceReport)==kIOReturnSuccess)
+         IOHIDManagerRegisterDeviceRemovalCallback(voiceManager,voiceDisconnected,NULL);
+-    warmInput();
+-}
+-bool juniorVoiceEnabled(void){return voiceActive();}
++    if(voiceActive())warmInput();
++}
++bool juniorVoiceEnabled(void){return voiceRowVisible();}
+ void juniorToggleVoice(void){
+-    if(!baldurVoiceModelAvailable()){
+-        baldurPromptInstallVoiceModel();
+-        return;
+-    }
+     gVoiceEnabled=!gVoiceEnabled;
+     [gStore setBool:gVoiceEnabled forKey:@"VoiceInputEnabled"];
+     if(!gVoiceEnabled){
++        cancelHidVoice();
+         disableSpeech();
+         voiceDisconnected(NULL,0,NULL,NULL);
+         if(voiceManager){
+@@ -1483,7 +1575,7 @@
+     }
+     if(gShown){
+         refresh();
+-        if(voiceActive())enableVoiceInput();
++        if(voiceRowVisible())enableVoiceInput();
+     }
+     if(gChanged)gChanged();
+ }
+diff --git a/tools/baldur-osk/touchkeys/Dictation.h b/tools/baldur-osk/touchkeys/Dictation.h
+--- a/tools/baldur-osk/touchkeys/Dictation.h
++++ b/tools/baldur-osk/touchkeys/Dictation.h
+@@ -69,6 +69,7 @@
+     }
+ }
+ void juniorCancelVoice(void){
++    cancelHidVoice();
+     if(!speech)return;
+     turn++;
+     if(speech==JKReview && (gReading || gPinyin.busy))[gPinyin forget];
+diff --git a/tools/baldur-osk/touchkeys/Draft.h b/tools/baldur-osk/touchkeys/Draft.h
+--- a/tools/baldur-osk/touchkeys/Draft.h
++++ b/tools/baldur-osk/touchkeys/Draft.h
+@@ -90,6 +90,27 @@
+     OskRect button=osk_voice(&gBoard);
+     CGFloat y=button.y+button.h/2, x=button.x+button.w/2;
+     NSColor *blue=shade(0x0066db,0x0a69d8);
++    if(!baldurVoiceModelAvailable()){
++        const int mode=baldurVoiceKeyMode();
++        const BOOL disabled=gSecret || gReading;
++        NSColor *btnColor=disabled?shade(0xdcdde0,0x444444):gHidVoiceFnHeld?NSColor.systemRedColor:gHidVoicePressed?shade(0x0048a5,0x0048a5):blue;
++        fill(rect(button),12,btnColor);
++        NSString *icon=gSecret?@"mic.slash":gHidVoiceFnHeld?@"waveform":@"mic.fill";
++        NSString *label=gHidVoiceFnHeld?@"说话中":(mode==2?@"按住说":@"语音");
++        symbol(icon,23,disabled?faint():NSColor.whiteColor,x-33,y);
++        text(label,17,disabled?faint():NSColor.whiteColor,x+16,y,0);
++        fill(NSMakeRect(OskMargin,button.y,button.x-2*OskMargin,button.h),12,shade(0xffffff,0x39393b));
++        if(gHidVoiceFnHeld){
++            fill(NSMakeRect(22,y-6,12,12),6,NSColor.systemRedColor);
++            [gHidVoiceStatus?:@"微信语音 (Fn) 按住说话中…" drawAtPoint:NSMakePoint(44,y-13) withAttributes:look(18,shade(0xc22520,0xff736b),0)];
++        }else if(gHidVoiceStatus.length){
++            [gHidVoiceStatus drawAtPoint:NSMakePoint(22,y-12) withAttributes:look(18,ink(),0)];
++        }else{
++            NSString *hint=gSecret?@"安全输入":(mode==1?@"点击触发系统听写 (F5)":mode==2?@"按住触发微信语音 (Fn)":@"短按系统听写 · 长按微信语音");
++            [hint drawAtPoint:NSMakePoint(22,y-12) withAttributes:look(18,faint(),0)];
++        }
++        return;
++    }
+     BOOL disabled=gSecret || gReading || speech==JKPermission || speech==JKDecoding;
+     fill(rect(button),12,disabled?shade(0xdcdde0,0x444444):speech==JKListening?NSColor.systemRedColor:speech==JKStarting?shade(0x0048a5,0x0048a5):blue);
+     NSString *icon=gSecret?@"mic.slash":speech==JKReview?@"checkmark":speech==JKListening?@"waveform":speech==JKDenied?@"gearshape.fill":@"mic.fill";

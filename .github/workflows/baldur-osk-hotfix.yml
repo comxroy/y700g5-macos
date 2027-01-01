@@ -1,0 +1,121 @@
+name: Baldur OSK Hotfix (0018 Pinyin + WeChat Voice)
+
+on:
+  push:
+    branches:
+      - miam1ku/awdl-sta-first
+    paths:
+      - '.github/workflows/baldur-osk-hotfix.yml'
+      - 'patches/miam1ku/0018-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baldur-osk-hotfix
+  cancel-in-progress: false
+
+env:
+  MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
+  MIAM1KU_REF: 6976be75975bb54fcd100ed0cd6f5f406650496f
+
+jobs:
+  build-osk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out y700g5-macos patches
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out MiaM1ku v0.3.6 and apply all patches (0001..0018)
+        run: |
+          set -euo pipefail
+          BASE="$RUNNER_TEMP/osk-ci"
+          mkdir -p "$BASE/src" "$BASE/inputs" "$BASE/out" "$BASE/artifact"
+          echo "CI_BASE=$BASE" >> "$GITHUB_ENV"
+
+          git init -q "$BASE/src"
+          git -C "$BASE/src" remote add origin "$MIAM1KU_REPO"
+          git -C "$BASE/src" fetch --depth 1 origin "$MIAM1KU_REF"
+          git -C "$BASE/src" checkout -q --detach FETCH_HEAD
+
+          for PATCH in "$GITHUB_WORKSPACE"/patches/miam1ku/*.patch; do
+            echo "Applying $(basename "$PATCH")..."
+            git -C "$BASE/src" apply --check "$PATCH"
+            git -C "$BASE/src" apply "$PATCH"
+          done
+
+          # Run baldur_osk_core_test with ASan + UBSan
+          OSK="$BASE/src/tools/baldur-osk"
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$OSK" "$OSK/tests/baldur_osk_core_test.c" -lm -o /tmp/baldur_osk_core_test
+          /tmp/baldur_osk_core_test
+
+      - name: Stage MacOSX26.1.sdk, sherpa-onnx v1.12.23, and build container
+        run: |
+          set -euo pipefail
+          MAC_TAR="$CI_BASE/MacOSX26.1.sdk.tar.xz"
+          curl -fSL --retry 5 --retry-delay 5 \
+            -o "$MAC_TAR" \
+            "https://github.com/joseluisq/macosx-sdks/releases/download/26.1/MacOSX26.1.sdk.tar.xz"
+          echo "beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa210c784c  $MAC_TAR" | sha256sum -c -
+          tar -xJf "$MAC_TAR" -C "$CI_BASE/inputs"
+          rm -f "$MAC_TAR"
+
+          SHERPA_NAME="sherpa-onnx-v1.12.23-osx-universal2-static-no-tts"
+          SHERPA_SHA="6585223c9c1c3bfc8a0a43cac4f2ed23da32edd5097bc9b64bde33a3ab54ddc0"
+          mkdir -p "$CI_BASE/inputs/sherpa-onnx"
+          SHERPA_TAR="$CI_BASE/inputs/sherpa-onnx/${SHERPA_NAME}.tar.bz2"
+          curl -fSL --retry 5 --retry-delay 5 \
+            -o "$SHERPA_TAR" \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.23/${SHERPA_NAME}.tar.bz2"
+          echo "${SHERPA_SHA}  $SHERPA_TAR" | sha256sum -c -
+          tar -xjf "$SHERPA_TAR" -C "$CI_BASE/inputs/sherpa-onnx"
+          rm -f "$SHERPA_TAR"
+
+          TAG=$(python3 -c "import tomllib; print(tomllib.loads(open('$CI_BASE/src/xnu-kit/pins/kernel-build.lock.toml').read())['container']['image'])")
+          docker build --platform linux/amd64 -t "$TAG" - < "$CI_BASE/src/xnu-kit/tools/build-support/Dockerfile"
+          echo "BUILD_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Cross-compile patched baldur-osk and compute CDHash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$CI_BASE:/work" "$BUILD_TAG" bash -lc '
+            set -euo pipefail
+            SDK=/work/inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts
+            clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
+              -O2 -Wall -Wextra -fobjc-arc \
+              -I"$SDK/include" -I/work/src/tools/baldur-osk -I/work/src/tools/baldur-osk/touchkeys \
+              /work/src/tools/baldur-osk/baldur-osk.m \
+              /work/src/tools/baldur-osk/touchkeys/BaldurKeys.m \
+              /work/src/tools/baldur-osk/touchkeys/BaldurPinyin.m \
+              "$SDK"/lib/*.a -lc++ \
+              -framework Cocoa -framework Carbon -framework CoreGraphics -framework CoreServices \
+              -framework ApplicationServices -framework IOKit -framework QuartzCore \
+              -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
+              -framework AudioToolbox -framework CoreText \
+              -Wl,-dead_strip -Wl,-adhoc_codesign \
+              -o /work/artifact/baldur-osk
+          '
+          python3 - "$CI_BASE/src/xnu-kit/tools/build-support" "$CI_BASE/artifact/baldur-osk" "$CI_BASE/artifact/baldur-osk.cdhash" <<'PY'
+          import sys, pathlib
+          sys.path.insert(0, sys.argv[1])
+          import trustcache
+          h = trustcache.cdhash(pathlib.Path(sys.argv[2]))
+          pathlib.Path(sys.argv[3]).write_text(h.hex() + "\n")
+          print("baldur-osk cdhash:", h.hex())
+          PY
+          cd "$CI_BASE/artifact"
+          sha256sum baldur-osk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload baldur-osk hotfix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baldur-osk-0018
+          path: ${{ env.CI_BASE }}/artifact
+          retention-days: 14
