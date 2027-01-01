@@ -1,5 +1,5 @@
 diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
-index 5748199..16f3432 100644
+index cf2ec6a..9390764 100644
 --- a/tools/baldur-osk/baldur-osk.m
 +++ b/tools/baldur-osk/baldur-osk.m
 @@ -16,6 +16,21 @@
@@ -24,7 +24,7 @@ index 5748199..16f3432 100644
  #import <CoreGraphics/CoreGraphics.h>
  #import <CoreServices/CoreServices.h>
  #import <IOKit/IOKitLib.h>
-@@ -1550,6 +1565,7 @@ @implementation BaldurOskApp {
+@@ -1567,6 +1582,7 @@ @implementation BaldurOskApp {
      BOOL _pwrInitDone;
      BOOL _screenOff;                    // baldur-screen-off as last followed
      uint64_t _displayToolGen;           // monotonic generation to cancel stale displaysleepnow
@@ -32,7 +32,7 @@ index 5748199..16f3432 100644
      NSTimeInterval _sleepCheckAt;       // when to put the tablet to sleep with the screen off; 0 never
      NSString *_lastSleepBlocker;
      id<NSObject> _screenOffActivity;
-@@ -2652,6 +2668,32 @@ - (void)runDisplayTool:(NSString *)path arguments:(NSArray<NSString *> *)argumen
+@@ -3075,6 +3091,32 @@ - (void)runDisplayTool:(NSString *)path arguments:(NSArray<NSString *> *)argumen
      });
  }
  
@@ -65,10 +65,10 @@ index 5748199..16f3432 100644
  - (void)screenTurnedOff {
      const uint64_t gen = __atomic_add_fetch(&_displayToolGen, 1ULL, __ATOMIC_ACQ_REL);
      oskLog("baldur-osk: screen off by the power key");
-@@ -2661,10 +2703,18 @@ - (void)screenTurnedOff {
-     }
+@@ -3085,10 +3127,18 @@ - (void)screenTurnedOff {
      if (kScreenOffSleepSec > 0) _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + kScreenOffSleepSec;
-     BOOL lock = _unlockStore.enabled && _unlockStore.lockOnWake && _unlockStore.hasConfiguredUnlock && !_lockScreen.locked;
+     BaldurLockArbitrationInput arb = [self currentLockArbitrationInput];
+     BOOL lock = baldur_should_arm_touch_lock_on_sleep(&arb) ? YES : NO;
 -    if (lock) [self ccTriggerLockNow];
 -    // The lock window's 0.16 s fade ends before the display sleeps, so the desktop does not show at the next press.
 +    BOOL nativeLock = NO;
@@ -87,7 +87,7 @@ index 5748199..16f3432 100644
          BaldurOskApp *s = weakSelf;
          if (s && s->_screenOff && __atomic_load_n(&s->_displayToolGen, __ATOMIC_ACQUIRE) == gen) {
              [s runDisplayTool:@"/usr/bin/pmset" arguments:@[ @"displaysleepnow" ] forGen:gen];
-@@ -2675,6 +2725,7 @@ - (void)screenTurnedOff {
+@@ -3099,6 +3149,7 @@ - (void)screenTurnedOff {
  - (void)screenTurnedOn {
      const uint64_t gen = __atomic_add_fetch(&_displayToolGen, 1ULL, __ATOMIC_ACQ_REL);
      oskLog("baldur-osk: screen on");
@@ -95,7 +95,7 @@ index 5748199..16f3432 100644
      _sleepCheckAt = 0;
      if (_screenOffActivity) {
          [[NSProcessInfo processInfo] endActivity:_screenOffActivity];
-@@ -2929,6 +2980,7 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+@@ -3354,6 +3405,7 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
  
      __weak typeof(self) weakSelf = self;
      if (getuid() != 0) {

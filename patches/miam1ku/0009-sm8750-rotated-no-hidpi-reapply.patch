@@ -1,5 +1,5 @@
 diff --git a/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m b/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m
-index 825a139..5f9ea18 100644
+index 2c36b71..276283d 100644
 --- a/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m
 +++ b/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m
 @@ -272,65 +272,6 @@ static int mpBool(id display, SEL sel, int fallback)

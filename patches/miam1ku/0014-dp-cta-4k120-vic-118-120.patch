@@ -1,8 +1,8 @@
 diff --git a/xnu-kit/drivers/soc/dp/DpEdid.h b/xnu-kit/drivers/soc/dp/DpEdid.h
-index a6a3bd2..d65a4c3 100644
+index 9b75cc5..2287cf7 100644
 --- a/xnu-kit/drivers/soc/dp/DpEdid.h
 +++ b/xnu-kit/drivers/soc/dp/DpEdid.h
-@@ -83,7 +83,7 @@ struct EdidTile {
+@@ -86,7 +86,7 @@ struct EdidTile {
  
  struct EdidInfo {
    // Four base DTDs, up to six per extension, and one entry per supported VIC.
@@ -11,7 +11,7 @@ index a6a3bd2..d65a4c3 100644
    char manufacturer[4]{};
    uint16_t productCode = 0;
    uint16_t widthMm = 0, heightMm = 0;  // both zero when the base block gives only an aspect ratio or no size
-@@ -172,6 +172,7 @@ constexpr DpTiming vicTiming(uint8_t vic)
+@@ -178,6 +178,7 @@ constexpr DpTiming vicTiming(uint8_t vic)
      case 95: case 105: return {297000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
      case 97: case 107: return {594000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
      case 98: return {297000, 4096, 1404, 1020, 88, 2160, 90, 8, 10, true, true};
@@ -20,10 +20,10 @@ index a6a3bd2..d65a4c3 100644
    }
  }
 diff --git a/xnu-kit/drivers/soc/dp/tests/dp_d0_host.cpp b/xnu-kit/drivers/soc/dp/tests/dp_d0_host.cpp
-index 9cd119a..cc2fc60 100644
+index 713de8c..4b81217 100644
 --- a/xnu-kit/drivers/soc/dp/tests/dp_d0_host.cpp
 +++ b/xnu-kit/drivers/soc/dp/tests/dp_d0_host.cpp
-@@ -156,8 +156,8 @@ static void testEdidTimings()
+@@ -157,8 +157,8 @@ static void testEdidTimings()
    auto fullBase = baseBlock(k1080p60, 3);
    for (size_t offset = 72; offset <= 108; offset += 18) putDtd(fullBase, offset, k1440p60);
    seal(fullBase.data());

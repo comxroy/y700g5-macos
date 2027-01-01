@@ -1,8 +1,8 @@
 diff --git a/xnu-kit/drivers/common/ramblock/NativeRamBlock.cpp b/xnu-kit/drivers/common/ramblock/NativeRamBlock.cpp
-index 49cd74e..ed7b022 100644
+index 2eb5b8c..970f42c 100644
 --- a/xnu-kit/drivers/common/ramblock/NativeRamBlock.cpp
 +++ b/xnu-kit/drivers/common/ramblock/NativeRamBlock.cpp
-@@ -55,6 +55,12 @@ uint8_t native_ram_block_seed_sha256[32];
+@@ -57,6 +57,12 @@ uint8_t native_ram_block_seed_sha256[32];
  // Optional persistence of the changed pages through a board-provided store window (see PersistOverlay.h). All weak: a build
  // without the provider keeps the volatile disk.
  unsigned native_ufs_store_mode(void);
@@ -15,7 +15,7 @@ index 49cd74e..ed7b022 100644
  int native_ufs_store_open(uint64_t, uint64_t *, const char **);
  int native_ufs_store_header(void *, uint64_t *);
  int native_ufs_store_read(uint64_t, uint32_t, void *);
-@@ -929,6 +935,89 @@ public:
+@@ -1018,6 +1024,89 @@ public:
  };
  OSDefineMetaClassAndStructors(NativeProjectDisk, IOBlockStorageDevice)
  
@@ -105,7 +105,7 @@ index 49cd74e..ed7b022 100644
  // The attached and started disk, not yet registered; nullptr (and a log line) when the bytes are no packed disk.
  static IOService *prepareProjectDisk(IOService *provider, const uint8_t *image, uint64_t bytes)
  {
-@@ -969,6 +1058,18 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
+@@ -1058,6 +1147,18 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
      const char *why = nullptr;
      if (native_ufs_store_result(&why) < 0) ram->storeUnavailable(why ? why : "native-ufs-root=0");
    }
@@ -136,10 +136,10 @@ index 2a06322..aa461e5 100644
 +constexpr char kEspName[] = "macos_esp";
  #endif
 diff --git a/xnu-kit/drivers/soc/ufs/NativeUfs.cpp b/xnu-kit/drivers/soc/ufs/NativeUfs.cpp
-index 844a31d..79fcd91 100644
+index 209861f..b0bf419 100644
 --- a/xnu-kit/drivers/soc/ufs/NativeUfs.cpp
 +++ b/xnu-kit/drivers/soc/ufs/NativeUfs.cpp
-@@ -1133,6 +1133,15 @@ static unsigned storeMode (void)
+@@ -1367,6 +1367,15 @@ static unsigned storeMode (void)
    }
    return static_cast<unsigned> (cached);
  }
@@ -155,7 +155,7 @@ index 844a31d..79fcd91 100644
  }
  
  extern "C" unsigned native_ufs_store_mode (void) { return storeMode (); }
-@@ -1321,6 +1330,45 @@ extern "C" int native_ufs_store_sync (void)
+@@ -1555,6 +1564,45 @@ extern "C" int native_ufs_store_sync (void)
    return ok;
  }
  
@@ -201,7 +201,7 @@ index 844a31d..79fcd91 100644
  // Unmap of the store's freed pages (RootUnmap.h). native_ufs_store_unmap_open asks LUN 0, once the window is open read-write, what
  // Linux's sd asks it: READ CAPACITY(16), the Block Limits and the Logical Block Provisioning VPD pages. When the LU supports UNMAP
  // it returns 1 with the blocks per command in *maxBlocks, and native_ufs_store_unmap may then unmap the window's blocks from `floor`
-@@ -2027,6 +2075,7 @@ bool NativeUfs::startRoot (IOService *provider)
+@@ -2393,6 +2441,7 @@ bool NativeUfs::startRoot (IOService *provider)
    publishUnitSeed (layout);
    native_ufs_root_step = 3;
    gAllowedData = layout.macos;
@@ -210,10 +210,10 @@ index 844a31d..79fcd91 100644
    if (!IOService::start (provider)) {
      rootDiagnosticFailure ("IOService start failed");
 diff --git a/xnu-kit/drivers/soc/ufs/RootCommands.h b/xnu-kit/drivers/soc/ufs/RootCommands.h
-index 6824dbb..3c0c4e4 100644
+index a084713..8d98ada 100644
 --- a/xnu-kit/drivers/soc/ufs/RootCommands.h
 +++ b/xnu-kit/drivers/soc/ufs/RootCommands.h
-@@ -101,6 +101,7 @@ struct PartitionRange {
+@@ -108,6 +108,7 @@ struct PartitionRange {
  // Published only after the complete LUN 0 GPT has been validated and its macos partition found.
  static PartitionRange gAllowedData;
  static PartitionRange gAllowedDiag;
@@ -221,7 +221,7 @@ index 6824dbb..3c0c4e4 100644
  static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
  // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
  static uint64_t gStoreUnmapFloor;
-@@ -148,14 +149,14 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
+@@ -155,14 +156,14 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
            !baldur_slot::lun4WriteAllowed (armed, gLun4GptRanges, lba, blocks)) {
          return kIOReturnNotWritable;
        }
@@ -238,7 +238,7 @@ index 6824dbb..3c0c4e4 100644
            !ufsUnmapAllowed (cdb, slot.data, dataBytes, gStoreRegionFirst + gStoreUnmapFloor, gStoreRegionFirst + gStoreRegionBlocks,
                              &lba, &blocks) ||
            !gAllowedData.contains (lba, blocks)) return kIOReturnNotWritable;
-@@ -163,11 +164,12 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
+@@ -170,11 +171,12 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
        const uint64_t lba = (uint32_t (cdb[2]) << 24) | (uint32_t (cdb[3]) << 16) |
                             (uint32_t (cdb[4]) << 8) | cdb[5];
        const uint32_t blocks = (uint32_t (cdb[7]) << 8) | cdb[8];
@@ -254,7 +254,7 @@ index 6824dbb..3c0c4e4 100644
      }
  #else
      return kIOReturnNotWritable;
-@@ -750,7 +752,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+@@ -777,7 +779,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
    return kIOReturnNotWritable;
  #else
    if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
@@ -263,7 +263,7 @@ index 6824dbb..3c0c4e4 100644
      return kIOReturnBadArgument;
    }
    bool pooled;
-@@ -971,7 +973,7 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
+@@ -998,7 +1000,7 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
  #if !NATIVE_UFS_DATA_WRITES
      return kIOReturnNotWritable;
  #else

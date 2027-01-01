@@ -1,5 +1,5 @@
 diff --git a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp
-index b3ec6be..25bc3f7 100644
+index 9638a4c..d143fa7 100644
 --- a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp
 +++ b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp
 @@ -71,6 +71,7 @@
@@ -10,7 +10,7 @@ index b3ec6be..25bc3f7 100644
  #include <os/cpp_util.h>
  #include <kern/clock.h>
  #include <kern/thread.h>
-@@ -213,14 +214,202 @@ int opd2515_gpu_wait(uint32_t fence, uint32_t ms);
+@@ -214,14 +215,202 @@ int opd2515_gpu_wait(uint32_t fence, uint32_t ms);
  IOReturn baldur_gpu_set_ceiling(uintptr_t client, uintptr_t khz);
  }
  
@@ -278,10 +278,10 @@ index b3ec6be..25bc3f7 100644
  		dropViews(drop);
  		drop->release();
 diff --git a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp
-index 43e26f9..81f3acc 100644
+index 278b553..c9c5dd7 100644
 --- a/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp
 +++ b/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurGpuProbe.cpp
-@@ -266,8 +266,9 @@ constexpr uint64_t kPteCore         = kPteGmu | kPteUnprivileged;
+@@ -268,8 +268,9 @@ constexpr uint64_t kPteCore         = kPteGmu | kPteUnprivileged;
  constexpr uint64_t kPteCoreWb       = (1ULL << 2) | (3ULL << 8) | kPteAccessed | kPteNotGlobal | kPteUnprivileged;
  constexpr uint64_t kPteAddrMask     = 0x0000fffffffff000ULL;
  constexpr uint64_t kPhysMask36      = 0x0000000ffffff000ULL;  // 36-bit IPA, 4 KiB aligned
@@ -293,7 +293,7 @@ index 43e26f9..81f3acc 100644
  constexpr uint32_t kGmemBytesA829   = 18u * 1024u * 1024u;    // Adreno 840v2 (gen80200): 18 MiB GMEM
  
  constexpr uint32_t kRingIova        = 0x02000000u;
-@@ -2434,7 +2435,8 @@ volatile uint32_t *gRingView = nullptr;
+@@ -2436,7 +2437,8 @@ volatile uint32_t *gRingView = nullptr;
  // push past 32. SMMU CB0 has 16-bit ASIDs (2..129), so 128 spaces eliminates busy aborts.
  constexpr uint32_t kMaxSpaces    = 128u;
  constexpr uint32_t kSpaceKernel  = 0xffffffffu;
@@ -303,7 +303,7 @@ index 43e26f9..81f3acc 100644
  
  struct SharedStatLine {
      uint32_t magic;
-@@ -2455,11 +2457,11 @@ struct GpuSpace {
+@@ -2457,11 +2459,11 @@ struct GpuSpace {
      bool used;
      bool zombie;
      uint32_t asid;
@@ -318,7 +318,7 @@ index 43e26f9..81f3acc 100644
      IOBufferMemoryDescriptor *l3Descs[kL3Slots];
      uint64_t *l3Va[kL3Slots];
      uint64_t l3Pa[kL3Slots];
-@@ -4570,7 +4572,7 @@ void spaceFreeResources(GpuSpace &s) {
+@@ -4631,7 +4633,7 @@ void spaceFreeResources(GpuSpace &s) {
      }
      s.l1 = nullptr;
      s.l1Pa = 0;
@@ -327,7 +327,7 @@ index 43e26f9..81f3acc 100644
      s.used = false;
      s.zombie = false;
      s.asid = 0;
-@@ -4629,20 +4631,21 @@ int opd2515_gpu_space_create(uint32_t *space) {
+@@ -4694,20 +4696,21 @@ int opd2515_gpu_space_create(uint32_t *space) {
  
      GpuSpace &s = gSpaces[slot];
      bzero(&s, sizeof(s));
@@ -352,7 +352,7 @@ index 43e26f9..81f3acc 100644
          s.l1l2Desc->complete(kIODirectionInOut);
          s.l1l2Desc->release();
          s.l1l2Desc = nullptr;
-@@ -4655,13 +4658,13 @@ int opd2515_gpu_space_create(uint32_t *space) {
+@@ -4720,13 +4723,13 @@ int opd2515_gpu_space_create(uint32_t *space) {
      // Share kernel 0..2 GiB (ring, SQE, scratch, pwrup, GMU)
      s.l1[0] = gTables[0][0];
      s.l1[1] = gTables[0][1];
@@ -369,7 +369,7 @@ index 43e26f9..81f3acc 100644
  
      s.asid = 2u + static_cast<uint32_t>(slot);
      s.used = true;
-@@ -4805,7 +4808,7 @@ int gpuAgxMapAttr(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages,
+@@ -4870,7 +4873,7 @@ int gpuAgxMapAttr(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages,
          toMemory(reinterpret_cast<vm_offset_t>(s->l3Va[lastL3]), kTableBytes);
      }
      if (l2Dirty) {

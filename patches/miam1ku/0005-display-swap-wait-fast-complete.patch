@@ -1,8 +1,8 @@
 diff --git a/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-index 652e51d..c82e7d3 100644
+index 72795bd..9585129 100644
 --- a/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 +++ b/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-@@ -2327,19 +2327,27 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *, unsigned i
+@@ -2329,19 +2329,27 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *, unsigned i
      uint64_t deadlineAbs = 0;   // timeout 0: none, as the family
      if (timeout)
          clock_interval_to_deadline(timeout, kMillisecondScale, &deadlineAbs);
@@ -32,7 +32,7 @@ index 652e51d..c82e7d3 100644
          if (powerWait) {
              const bool wantsPower = (options & gopswap::kSwapWaitModeMask) == gopswap::kSwapWaitPowerOn;
              if (powered == wantsPower) {
-@@ -2392,7 +2400,7 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *, unsigned i
+@@ -2394,7 +2402,7 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *, unsigned i
      }
      IOLockUnlock(waitLock);
  
@@ -41,7 +41,7 @@ index 652e51d..c82e7d3 100644
      BALDUR_TRACE(fTrace, kBaldurTraceSwapWait, swapID, goprefresh::packSwapWaitB(result, result),
                  goprefresh::packSwapWaitC(lastDone, options));
      if (unexpectedFailure && (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
-@@ -2992,6 +3000,9 @@ bool NativeGopDisplay::completeInFlight()
+@@ -3019,6 +3027,9 @@ bool NativeGopDisplay::completeInFlight()
          if (!fInFlight.popDone(done, &e))
              break;
          completed = true;
@@ -52,10 +52,10 @@ index 652e51d..c82e7d3 100644
          absolutetime_to_nanoseconds(mach_absolute_time() - e.start, &waited);
          fDeferred++;
 diff --git a/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp b/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
-index 0b6f65b..4184bc9 100644
+index e80891d..e811767 100644
 --- a/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
 +++ b/xnu-kit/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
-@@ -2711,6 +2711,27 @@ static void testTransactionAndDrain()
+@@ -2759,6 +2759,27 @@ static void testTransactionAndDrain()
      CHECK(intact);
  }
  
@@ -83,7 +83,7 @@ index 0b6f65b..4184bc9 100644
  int main()
  {
      testExternalDpContract();
-@@ -2733,6 +2754,7 @@ int main()
+@@ -2781,6 +2802,7 @@ int main()
    testCompose();
    testLayers();
    testJobs();

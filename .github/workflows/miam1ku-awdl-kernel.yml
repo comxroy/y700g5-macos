@@ -1,4 +1,4 @@
-name: MiaM1ku Baldur Kernel (v9 / v0.2.29 + AWDL STA-First + PR #62-#65/#70/#71)
+name: MiaM1ku Baldur Kernel (v10 / v0.3.2 + 17 Custom Patches)
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
       miam1ku_ref:
         description: MiaM1ku/Y700-5th-Gen-macOS commit SHA or tag
         type: string
-        default: 20e2ea09d1801105aaf45c8f2c80e6d52f549868
+        default: 6ed3487ac10efb8e0338208bbd133b10ee5632da
       apply_patch:
         description: Apply patches/miam1ku/*.patch
         type: boolean
@@ -27,7 +27,7 @@ concurrency:
 
 env:
   MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
-  MIAM1KU_REF: ${{ inputs.miam1ku_ref || '20e2ea09d1801105aaf45c8f2c80e6d52f549868' }}
+  MIAM1KU_REF: ${{ inputs.miam1ku_ref || '6ed3487ac10efb8e0338208bbd133b10ee5632da' }}
 
 jobs:
   build-collection:
@@ -148,18 +148,7 @@ jobs:
           /tmp/power_chg_host
           rm -f /tmp/power_tel_host /tmp/power_chg_host /tmp/bm.o
 
-          INP="$CI_SRC/xnu-kit/drivers/board/baldur/input/BaldurButtons"
-          HOUT=$(mktemp -d /tmp/baldur-haptics.XXXXXX)
-          for h in IOKit/IOLib.h IOKit/IOMessage.h IOKit/IOPlatformExpert.h IOKit/IOService.h IOKit/pwr_mgt/RootDomain.h kern/clock.h kern/thread.h \
-                   libkern/c++/OSDictionary.h libkern/c++/OSNumber.h mach/kmod.h pexpert/pexpert.h; do
-              mkdir -p "$HOUT/kernel/$(dirname "$h")"; echo '#include "mock_kernel.h"' > "$HOUT/kernel/$h"
-          done
-          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -Wno-unused-parameter -Wno-attributes \
-            -I"$HOUT/kernel" -I"$INP/tests_haptics" -I"$INP" -o "$HOUT/haptics" "$INP/tests_haptics/haptics_host.cpp"
-          ASAN_OPTIONS=detect_leaks=0 "$HOUT/haptics"
-          rm -rf "$HOUT"
-
-          # v3: 0006 swap_wait (display) + 0007 ChargeContract CCI drain + 0008 backlight + 0009 macos_esp whitelist
+          # v3: 0005 swap_wait (display) + 0006 ChargeContract CCI drain + 0007 backlight + 0008 macos_esp whitelist
           DISP="$CI_SRC/xnu-kit/drivers/soc/display"
           c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
             -I"$DISP" "$DISP/tests/swap-timeline.cpp" -o /tmp/swap_timeline_host
@@ -232,7 +221,7 @@ jobs:
           /tmp/trackpad_engine_host
           rm -f /tmp/vkbd_voice_hid_host /tmp/vkbd_mouse_hid_host /tmp/trackpad_engine_host
 
-          # v9 (v0.2.29): run full upstream Baldur C++ host unit test suite (19 tests)
+          # v10 (v0.3.2): run full upstream Baldur C++ host unit test suite (49 tests)
           bash "$CI_SRC/tools/run-baldur-host-tests.sh"
 
           # Verify static v0.2.26/v0.2.28/v0.2.29 hotfix contracts
@@ -243,8 +232,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.CI_INPUTS }}/products
-          key: miam1ku-products-v9-20e2ea0-${{ hashFiles('patches/miam1ku/**') }}
+          key: miam1ku-products-v10-6ed3487-${{ hashFiles('patches/miam1ku/**') }}
           restore-keys: |
+            miam1ku-products-v10-6ed3487-
             miam1ku-products-v9-20e2ea0-
             miam1ku-products-v8-a9e6b8d-
             miam1ku-products-v7-ffe3fa7-

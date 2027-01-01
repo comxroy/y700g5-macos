@@ -1,5 +1,5 @@
 diff --git a/tools/baldur-osk/BaldurControlCenter.h b/tools/baldur-osk/BaldurControlCenter.h
-index 2ab3821..995ff62 100644
+index 36fb408..b926a16 100644
 --- a/tools/baldur-osk/BaldurControlCenter.h
 +++ b/tools/baldur-osk/BaldurControlCenter.h
 @@ -45,6 +45,9 @@
@@ -31,7 +31,7 @@ index 2ab3821..995ff62 100644
      kCCActLockNowBottom,
      kCCActRestartAndroid,
  } BaldurCCActionId;
-@@ -347,10 +355,10 @@ typedef struct {
+@@ -350,10 +358,10 @@ typedef struct {
  @end
  
  @implementation BaldurCCInteractiveView {
@@ -45,7 +45,7 @@ index 2ab3821..995ff62 100644
      int _cardCount;
      NSRect _trackSliderBar;
      NSRect _scrollSliderBar;
-@@ -367,7 +375,7 @@ typedef struct {
+@@ -370,7 +378,7 @@ typedef struct {
  }
  
  + (CGFloat)preferredWidth { return 344.0; }
@@ -54,7 +54,7 @@ index 2ab3821..995ff62 100644
  
  - (instancetype)initWithFrame:(NSRect)frame {
      self = [super initWithFrame:frame];
-@@ -390,7 +398,7 @@ typedef struct {
+@@ -393,7 +401,7 @@ typedef struct {
  }
  
  - (void)addCard:(NSRect)r radius:(CGFloat)rad {
@@ -63,7 +63,7 @@ index 2ab3821..995ff62 100644
          _cardRects[_cardCount] = r;
          _cardRadii[_cardCount] = rad;
          _cardCount++;
-@@ -398,7 +406,7 @@ typedef struct {
+@@ -401,7 +409,7 @@ typedef struct {
  }
  
  - (void)addZone:(NSRect)r action:(BaldurCCActionId)act param:(int)param {
@@ -72,7 +72,7 @@ index 2ab3821..995ff62 100644
          _zones[_zoneCount++] = (BaldurCCHitZone){ r, act, param };
      }
  }
-@@ -520,7 +528,25 @@ typedef struct {
+@@ -523,7 +531,25 @@ typedef struct {
      }
      y += 56.0 + gap;
  
@@ -99,7 +99,7 @@ index 2ab3821..995ff62 100644
      NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
      NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
      [self addCard:rLockNow radius:18.0];
-@@ -898,6 +924,79 @@ typedef struct {
+@@ -901,6 +927,79 @@ typedef struct {
      }
      y += 56.0 + gap;
  
@@ -179,7 +179,7 @@ index 2ab3821..995ff62 100644
      // Row 9: Lock Now | Restart to Android
      NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
      NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
-@@ -980,6 +1079,9 @@ typedef struct {
+@@ -983,6 +1082,9 @@ typedef struct {
          case kCCActRefreshRate:     [self.delegate ccSelectRefreshRateHz:z.param]; break;
          case kCCActScalePct:        [self.delegate ccSelectScalePercent:z.param]; break;
          case kCCActBypassLimit:     [self.delegate ccSelectBypassLimitPct:z.param]; break;
@@ -190,10 +190,10 @@ index 2ab3821..995ff62 100644
          case kCCActRestartAndroid:  [self.delegate ccRequestRestartToAndroid]; break;
          default: break;
 diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
-index 036cd8e..5748199 100644
+index 771afd6..cf2ec6a 100644
 --- a/tools/baldur-osk/baldur-osk.m
 +++ b/tools/baldur-osk/baldur-osk.m
-@@ -94,6 +94,8 @@ @interface BaldurHidKbd : NSObject
+@@ -103,6 +103,8 @@ @interface BaldurHidKbd : NSObject
  @property (nonatomic, copy) void (^onConnectionChanged)(BOOL connected);
  - (void)start;
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid;
@@ -202,7 +202,7 @@ index 036cd8e..5748199 100644
  @end
  
  @implementation BaldurHidKbd {
-@@ -187,6 +189,33 @@ - (IOReturn)writeReportMods:(uint8_t)mods key:(uint8_t)hid {
+@@ -199,6 +201,33 @@ - (IOReturn)writeReportMods:(uint8_t)mods key:(uint8_t)hid {
      return rc;
  }
  
@@ -236,7 +236,7 @@ index 036cd8e..5748199 100644
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
      if (!_dev) {
          if (_logCount < 20) {
-@@ -421,9 +450,11 @@ - (instancetype)initWithKeyView:(BaldurGlassKeyView *)kv;
+@@ -433,9 +462,11 @@ - (instancetype)initWithKeyView:(BaldurGlassKeyView *)kv;
  @interface BaldurGlassKeyView : NSView
  @property (nonatomic, strong) BaldurHidKbd *hid;
  @property (nonatomic, assign) BOOL dockedMode;
@@ -248,7 +248,7 @@ index 036cd8e..5748199 100644
  - (void)handleDirectTouchEvent:(NSEvent *)event phase:(NSTouchPhase)phase;
  - (BOOL)hasActiveDirectContact;
  @end
-@@ -470,7 +501,9 @@ @implementation BaldurGlassKeyView {
+@@ -482,7 +513,9 @@ @implementation BaldurGlassKeyView {
  
      int _pressedIdx;
      BOOL _flickEngaged;
@@ -259,7 +259,7 @@ index 036cd8e..5748199 100644
      NSPoint _downViewPt;
      NSTimer *_repeatTimer;
  
-@@ -618,7 +651,11 @@ - (void)drawRect:(NSRect)dirtyRect {
+@@ -630,7 +663,11 @@ - (void)drawRect:(NSRect)dirtyRect {
              stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
              fg = [NSColor whiteColor];
          } else if (active) {
@@ -272,7 +272,7 @@ index 036cd8e..5748199 100644
              stroke = [NSColor colorWithWhite:1.0 alpha:0.35];
              fg = [NSColor whiteColor];
          } else if (sp->style == kStyleTopBar) {
-@@ -745,34 +782,86 @@ - (void)stopRepeat {
+@@ -757,34 +794,86 @@ - (void)stopRepeat {
      _repeatTimer = nil;
  }
  
@@ -369,7 +369,7 @@ index 036cd8e..5748199 100644
  }
  
  - (void)emitKeySpec:(const KeySpec *)sp useFlick:(BOOL)useFlick {
-@@ -1430,6 +1519,7 @@ @implementation BaldurOskApp {
+@@ -1442,6 +1531,7 @@ @implementation BaldurOskApp {
      BOOL _rotLocked;
      BOOL _autoPopupEnabled;
      int _autoPopupMode;                  // 0 = off, 1 = click-gated (default), 2 = always
@@ -377,7 +377,7 @@ index 036cd8e..5748199 100644
      NSTimeInterval _lastPointerClickAt;  // last global left-click (click-gated auto-popup)
      BOOL _hideOskOnExternalKbd;
      BOOL _dynamicVolumeKeys;
-@@ -1603,6 +1693,16 @@ - (BaldurControlCenterState *)snapshotControlCenterState {
+@@ -1620,6 +1710,16 @@ - (BaldurControlCenterState *)snapshotControlCenterState {
      st.bypassLimitPct = bpLim;
      st.bypassChargeHeld = bpHeld;
      st.bypassExternalPower = bpExt;
@@ -394,7 +394,7 @@ index 036cd8e..5748199 100644
      return st;
  }
  
-@@ -2109,6 +2209,111 @@ static BOOL baldurRestartMenuEnabled(void) {
+@@ -2517,6 +2617,111 @@ static BOOL baldurRestartMenuEnabled(void) {
      return enabled;
  }
  
@@ -506,7 +506,7 @@ index 036cd8e..5748199 100644
  - (void)ccRequestRestartToAndroid {
      [_controlCenter hide];
      // Defer modal alert to next main-queue turn so touch/mouse event handling & popover teardown finish cleanly.
-@@ -2692,6 +2897,9 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+@@ -3117,6 +3322,9 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
      }
      _autoPopupMode = (int)autoMode;
      _autoPopupEnabled = (_autoPopupMode != 0);
@@ -516,7 +516,7 @@ index 036cd8e..5748199 100644
      _hideOskOnExternalKbd = ([ud objectForKey:@"BaldurHideOskOnExtKbd"] == nil) ? YES : [ud boolForKey:@"BaldurHideOskOnExtKbd"];
      // Default OFF so physical Vol+ is always Volume Up and Vol- is always Volume Down in all orientations.
      _dynamicVolumeKeys = ([ud objectForKey:@"BaldurDynamicVolumeKeysV2"] == nil) ? NO : [ud boolForKey:@"BaldurDynamicVolumeKeysV2"];
-@@ -2746,6 +2954,11 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+@@ -3171,6 +3379,11 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
      oskLog("baldur-osk: launching pid=%d uid=%u", (int)getpid(), (unsigned)getuid());
  
      [self buildPanels];
@@ -583,10 +583,10 @@ index 0000000..cfc5796
 +}
 +#endif
 diff --git a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
-index cd0dc15..140450e 100644
+index a92397e..b5f30e8 100644
 --- a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
 +++ b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
-@@ -33,6 +33,7 @@
+@@ -34,6 +34,7 @@
  #include "BaldurBoard.h"
  #include "BaldurGpiSpi.h"
  #include "BaldurTouchWake.h"
@@ -594,7 +594,7 @@ index cd0dc15..140450e 100644
  #include "TouchRotation.h"
  #include "TouchScreenHid.h"
  #include "TouchNative.h"
-@@ -226,6 +227,40 @@ static constexpr uint8_t kBaldurVkbdDesc[] = {
+@@ -244,6 +245,40 @@ static constexpr uint8_t kBaldurVkbdDesc[] = {
      0x19, 0x00,       //   Usage Minimum (0)
      0x2A, 0xFF, 0x00, //   Usage Maximum (255)
      0x81, 0x00,       //   Input (Data, Array)
@@ -635,7 +635,7 @@ index cd0dc15..140450e 100644
      0xC0              // End Collection
  };
  
-@@ -285,6 +320,21 @@ public:
+@@ -303,6 +338,21 @@ public:
          }
          return rc;
      }
@@ -657,7 +657,7 @@ index cd0dc15..140450e 100644
      OSString *newTransportString() const override { return OSString::withCString("USB"); }
      OSString *newManufacturerString() const override { return OSString::withCString("Lenovo"); }
      OSString *newProductString() const override { return OSString::withCString("Baldur Virtual Keyboard"); }
-@@ -326,6 +376,24 @@ public:
+@@ -370,6 +420,35 @@ public:
              uint8_t keys[6]{};
              for (size_t i = 0; i < 6; ++i) keys[i] = (avail > 1 + i) ? payload[1 + i] : 0u;
              uint32_t n = __atomic_add_fetch(&rxCount, 1u, __ATOMIC_RELAXED);
@@ -666,17 +666,28 @@ index cd0dc15..140450e 100644
 +                if (n <= 24) {
 +                    IOLog("BaldurVkbdCtrl: voice cmd #%u cmd=%d\n", n, int(vcmd));
 +                }
++                IOReturn vrc = kIOReturnSuccess;
++                bool handled = true;
 +                switch (vcmd) {
 +                    case BALDUR_VKBD_CMD_APPLE_FN_DOWN:
-+                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_APPLE_FN, true);
-+                    case BALDUR_VKBD_CMD_APPLE_FN_UP:
-+                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_APPLE_FN, false);
-+                    case BALDUR_VKBD_CMD_DICTATION_DOWN:
-+                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_DICTATE, true);
-+                    case BALDUR_VKBD_CMD_DICTATION_UP:
-+                        return targetKbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_DICTATE, false);
-+                    default:
++                        vrc = kbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_APPLE_FN, true);
 +                        break;
++                    case BALDUR_VKBD_CMD_APPLE_FN_UP:
++                        vrc = kbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_APPLE_FN, false);
++                        break;
++                    case BALDUR_VKBD_CMD_DICTATION_DOWN:
++                        vrc = kbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_DICTATE, true);
++                        break;
++                    case BALDUR_VKBD_CMD_DICTATION_UP:
++                        vrc = kbd->emitSpecialReport(BALDUR_VKBD_REPORT_ID_DICTATE, false);
++                        break;
++                    default:
++                        handled = false;
++                        break;
++                }
++                if (handled) {
++                    kbd->release();
++                    return vrc;
 +                }
 +            }
              if (n <= 12) {
