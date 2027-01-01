@@ -1,124 +1,8 @@
 diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
-index 7edb952..771afd6 100644
+index 018fd97..855424a 100644
 --- a/tools/baldur-osk/baldur-osk.m
 +++ b/tools/baldur-osk/baldur-osk.m
-@@ -68,6 +68,7 @@
-     kActLayerSym,
-     kActGlobe,
-     kActDismiss,
-+    kActVoice,
- };
- 
- enum {
-@@ -237,6 +238,7 @@ - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
-     {NULL,   "command",          NULL, 0,    0,        0, 0, kActCmd,        1.00f, kStyleTopBar, 0},
-     {NULL,   "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 1.05f, kStyleAccent, 0},
-     {"fn",   NULL,               NULL, 0,    0,        0, 0, kActFn,         0.95f, kStyleTopBar, 0},
-+    {NULL,   "mic.fill",         NULL, 0,    0,        0, 0, kActVoice,      0.95f, kStyleTopBar, 0},
-     {"^C",   NULL,               NULL, 0x06, kModCtrl, 0, 0, 0,              0.95f, kStyleTopBar, 0},
-     {"^D",   NULL,               NULL, 0x07, kModCtrl, 0, 0, 0,              0.95f, kStyleTopBar, 0},
-     {"^L",   NULL,               NULL, 0x0F, kModCtrl, 0, 0, 0,              0.95f, kStyleTopBar, 0},
-@@ -251,6 +253,7 @@ - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
-     {NULL,   "command",          NULL, 0,    0,        0, 0, kActCmd,        1.00f, kStyleTopBar, 0},
-     {NULL,   "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 1.05f, kStyleAccent, 0},
-     {"fn",   NULL,               NULL, 0,    0,        0, 0, kActFn,         0.95f, kStyleTopBar, 0},
-+    {NULL,   "mic.fill",         NULL, 0,    0,        0, 0, kActVoice,      0.95f, kStyleTopBar, 0},
-     {"Tab",  NULL,               NULL, 0x2B, 0,        0, 0, 0,              1.05f, kStyleTopBar, 0},
-     {"Ctrl", NULL,               NULL, 0,    0,        0, 0, kActCtrl,       1.05f, kStyleTopBar, 0},
-     {NULL,   "option",           NULL, 0,    0,        0, 0, kActAlt,        0.95f, kStyleTopBar, 0},
-@@ -479,6 +482,7 @@ @implementation BaldurGlassKeyView {
- 
-     int _pressedIdx;
-     BOOL _flickEngaged;
-+    BOOL _voiceHeld;     // voice PTT key is being held: synthetic Fn keyDown is outstanding
-     NSPoint _downViewPt;
-     NSTimer *_repeatTimer;
- 
-@@ -577,6 +581,7 @@ - (BOOL)isKeyActive:(const KeySpec *)sp {
-         case kActAlt:   return _altOn;
-         case kActCmd:   return _cmdOn;
-         case kActFn:    return _fnOn;
-+        case kActVoice: return _voiceHeld;
-         default:        return NO;
-     }
- }
-@@ -752,6 +757,36 @@ - (void)stopRepeat {
-     _repeatTimer = nil;
- }
- 
-+// Voice input key (PTT): hold = synthetic Fn keyDown (keyCode 63 + kCGEventFlagMaskSecondaryFn), release = keyUp.
-+// WeType's "hold Fn to talk" hotkey ignores Fn+Space toggles and bare Fn without the flag (verified on device).
-+- (void)postVoiceFnKey:(BOOL)down {
-+    CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)63, down ? true : false);
-+    if (!ev) return;
-+    CGEventSetFlags(ev, down ? kCGEventFlagMaskSecondaryFn : (CGEventFlags)0);
-+    CGEventPost(kCGHIDEventTap, ev);
-+    CFRelease(ev);
-+}
-+
-+- (void)voiceKeyDown {
-+    if (_voiceHeld) return;
-+    _voiceHeld = YES;
-+    [self postVoiceFnKey:YES];
-+    oskLog("baldur-osk: voice PTT down (Fn 63)");
-+    [self setNeedsDisplay:YES];
-+}
-+
-+- (void)voiceKeyUp {
-+    if (!_voiceHeld) return;
-+    _voiceHeld = NO;
-+    [self postVoiceFnKey:NO];
-+    oskLog("baldur-osk: voice PTT up");
-+    [self setNeedsDisplay:YES];
-+}
-+
-+- (void)releaseVoiceKeyIfHeld {
-+    [self voiceKeyUp];
-+}
-+
- - (void)emitKeySpec:(const KeySpec *)sp useFlick:(BOOL)useFlick {
-     if (sp->action != kActNone) {
-         switch (sp->action) {
-@@ -781,6 +816,9 @@ - (void)emitKeySpec:(const KeySpec *)sp useFlick:(BOOL)useFlick {
-             case kActDismiss:
-                 if (self.onHideRequested) self.onHideRequested();
-                 return;
-+            case kActVoice:
-+                [self voiceKeyUp];
-+                return;
-             default:
-                 return;
-         }
-@@ -856,6 +894,8 @@ - (void)handlePressAtPoint:(NSPoint)p screenPoint:(NSPoint)scrPt source:(const c
-     [self setNeedsDisplay:YES];
- 
-     const KeySpec sp = _keys[idx].spec;
-+    // Voice PTT: Fn goes down on press and up on release (emitKeySpec handles the release).
-+    if (sp.action == kActVoice) [self voiceKeyDown];
-     // Repeatable keys (Backspace, Arrows) fire immediately & repeat while held
-     if (sp.repeatable) {
-         [self emitKeySpec:&sp useFlick:NO];
-@@ -907,7 +947,8 @@ - (void)handleMoveAtPoint:(NSPoint)p screenPoint:(NSPoint)scrPt {
-                 _flickEngaged = wantFlick;
-                 [self setNeedsDisplay:YES];
-             }
--        } else if (!self.dockedMode && sp->style == kStyleTopBar && (dx > 12.0 || fabs(dy) > 12.0)) {
-+        } else if (!self.dockedMode && sp->style == kStyleTopBar && sp->action != kActVoice &&
-+                   (dx > 12.0 || fabs(dy) > 12.0)) {
-             _pressedIdx = -1;
-             [self stopRepeat];
-             _draggingWin = YES;
-@@ -965,6 +1006,9 @@ - (void)handleDirectTouchEvent:(NSEvent *)event phase:(NSTouchPhase)phase {
-             [self handleRelease];
-         }
-     } else if (phase == NSTouchPhaseCancelled) {
-+        if (_pressedIdx >= 0 && _pressedIdx < _keyCount && _keys[_pressedIdx].spec.action == kActVoice) {
-+            [self voiceKeyUp];
-+        }
-         _activeTouchId = nil;
-         [self stopRepeat];
-         _resizingWin = NO;
-@@ -1397,6 +1441,8 @@ @implementation BaldurOskApp {
+@@ -716,6 +716,8 @@ @implementation BaldurOskApp {
      BOOL _trackpadMode;
      BOOL _rotLocked;
      BOOL _autoPopupEnabled;
@@ -127,7 +11,7 @@ index 7edb952..771afd6 100644
      BOOL _hideOskOnExternalKbd;
      BOOL _dynamicVolumeKeys;
      BOOL _rotationFadeAnim;
-@@ -1430,6 +1476,7 @@ @implementation BaldurOskApp {
+@@ -748,6 +750,7 @@ @implementation BaldurOskApp {
      uint32_t _lastPowerShort;
      BOOL _pwrInitDone;
      BOOL _screenOff;                    // baldur-screen-off as last followed
@@ -135,7 +19,7 @@ index 7edb952..771afd6 100644
      NSTimeInterval _sleepCheckAt;       // when to put the tablet to sleep with the screen off; 0 never
      NSString *_lastSleepBlocker;
      id<NSObject> _screenOffActivity;
-@@ -1711,7 +1758,11 @@ - (void)performRotationToDeg:(int)deg {
+@@ -1029,7 +1032,11 @@ - (void)performRotationToDeg:(int)deg {
      void (^launchRotate)(void) = ^{
          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
              NSTask *t = [[NSTask alloc] init];
@@ -148,7 +32,7 @@ index 7edb952..771afd6 100644
              t.arguments = @[ @"--set", [NSString stringWithFormat:@"%d", deg], @"--touch" ];
              [t launchAndReturnError:nil];
          });
-@@ -2159,10 +2210,17 @@ - (void)promptDisableNativeScreenLock {
+@@ -1482,10 +1489,17 @@ - (void)promptDisableNativeScreenLock {
      });
  }
  
@@ -168,7 +52,7 @@ index 7edb952..771afd6 100644
      }
  }
  
-@@ -2239,7 +2297,10 @@ - (void)ccToggleKeyboardDockMode {
+@@ -1562,7 +1576,10 @@ - (void)ccToggleKeyboardDockMode {
  
  - (void)ccToggleAutoPopup {
      _autoPopupEnabled = !_autoPopupEnabled;
@@ -180,7 +64,7 @@ index 7edb952..771afd6 100644
      if (!_autoPopupEnabled && _autoShown) {
          _autoShown = NO;
          [self hideKeyboard];
-@@ -2701,6 +2762,7 @@ - (void)pollTextFocus {
+@@ -2034,6 +2051,7 @@ - (void)pollTextFocus {
  
      if (!__sync_bool_compare_and_swap(&_axBusy, 0, 1)) return;
      if (!_axQueue) _axQueue = dispatch_queue_create("org.baldur.osk.ax", DISPATCH_QUEUE_SERIAL);
@@ -188,7 +72,7 @@ index 7edb952..771afd6 100644
      __weak typeof(self) weakSelf = self;
      dispatch_async(_axQueue, ^{
          BaldurOskApp *s = weakSelf;
-@@ -2725,7 +2787,13 @@ - (void)pollTextFocus {
+@@ -2058,7 +2076,13 @@ - (void)pollTextFocus {
                      s->_lastTextFocusSig = sig;
                      s->_userDismissedThisFocus = NO;
                  }
@@ -203,7 +87,7 @@ index 7edb952..771afd6 100644
                      s->_autoShown = YES;
                      oskLog("baldur-osk: auto-popup for %s", sig ? sig.UTF8String : "text");
                      [s showKeyboard];
-@@ -2786,12 +2854,15 @@ - (void)pollHardwareButtons {
+@@ -2119,12 +2143,15 @@ - (void)pollHardwareButtons {
      if (_screenOff && _sleepCheckAt && [NSDate timeIntervalSinceReferenceDate] >= _sleepCheckAt) [self sleepIfIdle];
  }
  
@@ -221,7 +105,7 @@ index 7edb952..771afd6 100644
          NSTask *t = [[NSTask alloc] init];
          t.executableURL = [NSURL fileURLWithPath:path];
          t.arguments = arguments;
-@@ -2800,6 +2871,7 @@ - (void)runDisplayTool:(NSString *)path arguments:(NSArray<NSString *> *)argumen
+@@ -2133,6 +2160,7 @@ - (void)runDisplayTool:(NSString *)path arguments:(NSArray<NSString *> *)argumen
  }
  
  - (void)screenTurnedOff {
@@ -229,8 +113,8 @@ index 7edb952..771afd6 100644
      oskLog("baldur-osk: screen off by the power key");
      if (!_screenOffActivity) {   // the timers of this background process must not be throttled while nothing is on screen
          _screenOffActivity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
-@@ -2811,21 +2883,25 @@ - (void)screenTurnedOff {
-     if (lock) [self ccTriggerLockNow];
+@@ -2142,21 +2170,25 @@ - (void)screenTurnedOff {
+     BOOL lock = [self updateTouchLockForEvent:kBaldurDisplaySleep] == kBaldurTouchLockArm;
      // The lock window's 0.16 s fade ends before the display sleeps, so the desktop does not show at the next press.
      __weak typeof(self) weakSelf = self;
 -    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((lock ? 250 : 0) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
@@ -259,16 +143,8 @@ index 7edb952..771afd6 100644
  }
  
  // The name of a process that asked the system to stay awake, nil when there is none. powerd's own assertion for a lit display does
-@@ -2952,6 +3028,7 @@ - (void)showKeyboard {
- }
- 
- - (void)hideKeyboard {
-+    [_kbdView releaseVoiceKeyIfHeld];
-     _visible = NO;
-     _kbdGlass.state = NSVisualEffectStateInactive;
-     [_kbdPanel orderOut:nil];
-@@ -3031,7 +3108,15 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-     if (_floatH < 205.0) _floatH = 238.0;
+@@ -2333,7 +2365,15 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
      _docked = [ud boolForKey:@"BaldurOskDocked"];
  
 -    _autoPopupEnabled = ([ud objectForKey:@"BaldurOskAutoPopup"] == nil) ? YES : [ud boolForKey:@"BaldurOskAutoPopup"];
@@ -284,7 +160,7 @@ index 7edb952..771afd6 100644
      _hideOskOnExternalKbd = ([ud objectForKey:@"BaldurHideOskOnExtKbd"] == nil) ? YES : [ud boolForKey:@"BaldurHideOskOnExtKbd"];
      // Default OFF so physical Vol+ is always Volume Up and Vol- is always Volume Down in all orientations.
      _dynamicVolumeKeys = ([ud objectForKey:@"BaldurDynamicVolumeKeysV2"] == nil) ? NO : [ud boolForKey:@"BaldurDynamicVolumeKeysV2"];
-@@ -3154,6 +3239,16 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+@@ -2460,6 +2500,16 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
          [self updateStatusBarIcon];
      }
  

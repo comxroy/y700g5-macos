@@ -1,0 +1,253 @@
+name: Baldur Silent UEFI (v0.3.6 / 16GB)
+
+on:
+  workflow_dispatch:
+    inputs:
+      miam1ku_ref:
+        description: MiaM1ku/Y700-5th-Gen-macOS commit SHA
+        type: string
+        default: 6976be75975bb54fcd100ed0cd6f5f406650496f
+      unixnu_ref:
+        description: UniXNU/UniXNU commit SHA
+        type: string
+        default: 47657585ad2b357de7d544e7bd94057d0cef6c13
+      mu_silicium_ref:
+        description: Project-Silicium/Mu-Silicium commit SHA
+        type: string
+        default: 87f3ad385d00d8597f3c3e53dcaffa4b6976dc03
+      ram_gb:
+        description: RAM SKU (GB)
+        type: choice
+        options: ['16', '12', '24']
+        default: '16'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baldur-uefi-silent
+  cancel-in-progress: false
+
+jobs:
+  build-silent-uefi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Install EDK2 host build toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            git build-essential uuid-dev nasm acpica-tools \
+            python3 python3-venv python3-pip clang lld llvm \
+            gcc-aarch64-linux-gnu libfuse3-dev
+          git config --global --add safe.directory "*"
+
+      - name: Check out MiaM1ku v0.3.6 (baldurPkg), UniXNU (+ DarwinBoot), and Mu-Silicium
+        env:
+          MIAM1KU_REF: ${{ inputs.miam1ku_ref }}
+          UNIXNU_REF: ${{ inputs.unixnu_ref }}
+          MU_REF: ${{ inputs.mu_silicium_ref }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/uefi-work"
+          mkdir -p "$WORK"
+          echo "UEFI_WORK=$WORK" >> "$GITHUB_ENV"
+
+          # 1. MiaM1ku v0.3.6
+          git init -q "$WORK/miam1ku"
+          git -C "$WORK/miam1ku" remote add origin https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
+          git -C "$WORK/miam1ku" fetch --depth 1 origin "$MIAM1KU_REF"
+          git -C "$WORK/miam1ku" checkout -q --detach FETCH_HEAD
+          python3 "$WORK/miam1ku/tools/check-board-contract.py"
+
+          # 2. UniXNU + DarwinBoot submodule only
+          git init -q "$WORK/UniXNU"
+          git -C "$WORK/UniXNU" remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C "$WORK/UniXNU" fetch --depth 1 origin "$UNIXNU_REF"
+          git -C "$WORK/UniXNU" checkout -q --detach FETCH_HEAD
+          git -C "$WORK/UniXNU" submodule update --init --depth 1 drivers/DarwinBoot
+
+          # 3. Mu-Silicium (recursive submodules)
+          git init -q "$WORK/Mu-Silicium"
+          git -C "$WORK/Mu-Silicium" remote add origin https://github.com/Project-Silicium/Mu-Silicium.git
+          git -C "$WORK/Mu-Silicium" fetch --depth 1 origin "$MU_REF"
+          git -C "$WORK/Mu-Silicium" checkout -q --detach FETCH_HEAD
+          git -C "$WORK/Mu-Silicium" submodule update --init --recursive --depth 1
+
+      - name: Overlay baldurPkg and apply silent Stage A patches
+        env:
+          RAM_GB: ${{ inputs.ram_gb }}
+        run: |
+          set -euo pipefail
+          MU="$UEFI_WORK/Mu-Silicium"
+          ROOT="$UEFI_WORK/miam1ku"
+
+          mkdir -p "$MU/Platforms/Lenovo" "$MU/Resources/DTBs"
+          rm -rf "$MU/Platforms/Lenovo/baldurPkg"
+          cp -r "$ROOT/firmware/baldur/Platforms/Lenovo/baldurPkg" "$MU/Platforms/Lenovo/baldurPkg"
+          cp "$ROOT/firmware/baldur/Resources/Configs/baldur.toml" "$MU/Resources/Configs/baldur.toml"
+          cp "$ROOT/firmware/baldur/Resources/DTBs/baldur.dtb" "$MU/Resources/DTBs/baldur.dtb"
+
+          # 1. Override baldur.dsc (AFTER KaanapaliPkg.dsc.inc include) to completely silence
+          #    FrameBufferSerialPortLib + DebugLib while keeping DEBUG_CLANGPDB codegen and SimpleFbDxe GOP!
+          python3 - "$MU/Platforms/Lenovo/baldurPkg/baldur.dsc" <<'PY'
+          import sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          src = p.read_text(encoding="utf-8")
+
+          old_pcds = "  # Platform PEI\n  gQcomPkgTokenSpaceGuid.PcdPlatformType|\"LA\""
+          new_pcds = (
+              old_pcds
+              + "\n\n  # Silent Stage A: silence all SEC/PEI/DXE DEBUG() & FrameBufferSerialPortLib output\n"
+              + "  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x00000000\n"
+              + "  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x00000000\n"
+              + "  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x00"
+          )
+          assert old_pcds in src, "PcdPlatformType anchor missing in baldur.dsc"
+          src = src.replace(old_pcds, new_pcds, 1)
+
+          old_libs = "  UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf"
+          new_libs = (
+              old_libs
+              + "\n  SerialPortLib|MdePkg/Library/BaseSerialPortLibNull/BaseSerialPortLibNull.inf\n"
+              + "  DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf"
+          )
+          assert old_libs in src, "UniXNULib anchor missing in baldur.dsc"
+          src = src.replace(old_libs, new_libs, 1)
+
+          # Sanity check: ConfigurationMapLib must remain ConfigurationMapLib.inf
+          assert "ConfigurationMapLib|baldurPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf" in src
+          p.write_text(src, encoding="utf-8")
+          print("Patched baldur.dsc for silent DEBUG_CLANGPDB build")
+          PY
+
+          # 2. Surgically replace both `#ifndef MDEPKG_NDEBUG` blocks in Sec.c with `#if 0`
+          #    so the Titanium Canopy v5 boot_a frame stays untouched until BaldurBootSplash.efi draws!
+          #    (Avoids unused-function / unused-variable warnings under -Werror.)
+          python3 - "$MU/Silicon/Silicium/SiliciumPkg/Sec/Sec.c" <<'PY'
+          import sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          src = p.read_text(encoding="utf-8")
+          target = "#ifndef MDEPKG_NDEBUG"
+          count = src.count(target)
+          assert count == 2, f"Expected 2 occurrences of '{target}' in Sec.c, got {count}"
+          p.write_text(src.replace(target, "#if 0 /* [SILENT-BOOT] */"), encoding="utf-8")
+          print("Patched Sec.c (2 #ifndef MDEPKG_NDEBUG blocks disabled) to preserve Titanium Canopy v5 splash framebuffer")
+          PY
+
+          # 3. Apply MiaM1ku UniXNU Menu.c patch (timeout=0 skips UniXNUUiDrawFrame)
+          python3 - "$UEFI_WORK/UniXNU/package/UniXNUPkg/Library/UniXNULib/Menu.c" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          menu_path = Path(sys.argv[1])
+          src = menu_path.read_text(encoding="utf-8")
+          draw_pat = re.compile(r"^[ \t]*UniXNUUiDrawFrame\s*\(\s*Ui\s*,\s*Config\s*\)\s*;", re.MULTILINE)
+          zero_pat = re.compile(
+              r"(^[ \t]*if\s*\(\s*RemainingMs\s*==\s*0\s*\)\s*\{[^}]*?return\s+Config->DefaultIndex\s*;\s*\}[ \t]*\r?\n)",
+              re.MULTILINE | re.DOTALL,
+          )
+          draw_m = draw_pat.search(src)
+          assert draw_m, "UniXNUUiDrawFrame not found"
+          zero_m = zero_pat.search(src)
+          if zero_m and zero_m.start() < draw_m.start():
+              print("UniXNU Menu.c already patched")
+          elif zero_m:
+              block = zero_m.group(1)
+              before = src[:zero_m.start()]
+              after = src[zero_m.end():]
+              if before.endswith("\n\n") and after.startswith("\n"):
+                  after = after[1:]
+              without_zero = before + after
+              draw_m2 = draw_pat.search(without_zero)
+              assert draw_m2
+              menu_path.write_text(without_zero[:draw_m2.start()] + block + "\n" + without_zero[draw_m2.start():], encoding="utf-8")
+              print("Patched UniXNU Menu.c (timeout=0 skips UniXNUUiDrawFrame)")
+          else:
+              sys.exit("ERROR: RemainingMs == 0 block not found in Menu.c")
+          PY
+
+          # 4. Apply MiaM1ku DarwinBoot WindowSize.h patch (0x600000000)
+          WIN_H="$UEFI_WORK/UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/WindowSize.h"
+          if [ -f "$WIN_H" ]; then
+            python3 - "$WIN_H" <<'PY'
+          import re, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          src = p.read_text(encoding="utf-8")
+          m = re.search(r"size\s*<=\s*(0x[0-9A-Fa-f]+)ULL", src)
+          assert m, "upper bound not found in WindowSize.h"
+          cur_max = int(m.group(1), 16)
+          if cur_max < 0x600000000:
+              p.write_text(src[:m.start(1)] + "0x600000000" + src[m.end(1):], encoding="utf-8")
+              print(f"Patched WindowSize.h {cur_max:#x} -> 0x600000000")
+          PY
+          else
+            echo "INFO: WindowSize.h not present in this DarwinBoot revision"
+          fi
+
+      - name: Compile silent baldurPkg DEBUG_CLANGPDB FD and BootShim
+        env:
+          BALDUR_RAM_GB: ${{ inputs.ram_gb }}
+        run: |
+          set -euo pipefail
+          MU="$UEFI_WORK/Mu-Silicium"
+          D="$MU/Mu_Basecore/BaseTools/Bin/mu_nasm_extdep"
+          mkdir -p "$D/Linux-x86-64"
+          echo "version: 20016.1.1" > "$D/extdep_state.yaml"
+          ln -sf /usr/bin/nasm /usr/bin/ndisasm "$D/Linux-x86-64/" 2>/dev/null || true
+
+          python3 -m venv "$UEFI_WORK/venv"
+          "$UEFI_WORK/venv/bin/pip" install -q -r "$MU/pip-requirements.txt"
+          source "$UEFI_WORK/venv/bin/activate"
+
+          cd "$MU"
+          stuart_update -c Platforms/Lenovo/baldurPkg/DeviceBuild.py
+          python3 build_uefi.py -d baldur -r DEBUG
+
+          FD="Build/baldurPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          SHIM="Build/baldurPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd-bootshim"
+          test "$(stat -c %s "$FD")" -eq $((0x300000))
+
+          # Verify FrameBufferSerialPortLib is NOT linked in build report
+          REPORT=$(find Build/baldurPkg/DEBUG_CLANGPDB -maxdepth 2 -name '*REPORT*' -o -name 'BUILD_REPORT.TXT' | head -n 1 || true)
+          if [ -n "$REPORT" ]; then
+            echo "=== Build report FrameBufferSerialPortLib check ==="
+            if grep -q "FrameBufferSerialPortLib" "$REPORT"; then
+              echo "WARNING: FrameBufferSerialPortLib appeared in $REPORT"
+              grep -n "FrameBufferSerialPortLib" "$REPORT" | head -n 20 || true
+            else
+              echo "OK: FrameBufferSerialPortLib NOT linked!"
+            fi
+          fi
+
+          OUT="$UEFI_WORK/artifact"
+          mkdir -p "$OUT"
+          cp "$FD" "$OUT/SILICIUM_UEFI-silent.fd"
+          cp "$SHIM" "$OUT/SILICIUM_UEFI-silent.fd-bootshim"
+          cp "Build/baldurPkg/DEBUG_CLANGPDB/AARCH64/BaldurButtonsDxe.efi" "$OUT/BaldurButtonsDxe.efi" || true
+
+          # Patch BootShim ARM64 Linux Image header (text_offset=0, image_size=0x310000, flags=0xa)
+          python3 - "$OUT/SILICIUM_UEFI-silent.fd-bootshim" "$OUT/baldur-uefi-kernel-silent.img" <<'PY'
+          import struct, sys
+          from pathlib import Path
+          buf = bytearray(Path(sys.argv[1]).read_bytes())
+          struct.pack_into("<QQQ", buf, 8, 0x0, 0x310000, 0xa)
+          Path(sys.argv[2]).write_bytes(buf)
+          print(f"Patched ARM64 header -> {sys.argv[2]} ({len(buf)} B)")
+          PY
+
+          (cd "$OUT" && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          ls -lh "$OUT"
+
+      - name: Upload silent UEFI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baldur-uefi-silent-16gb
+          path: ${{ env.UEFI_WORK }}/artifact
+          retention-days: 14

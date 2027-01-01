@@ -168,10 +168,10 @@ index cba1ef1..3564d1e 100644
      _glass.state = NSVisualEffectStateInactive;
      [_panel orderOut:nil];
 diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
-index a97b347..e4186af 100644
+index 6c3a8b5..c200d64 100644
 --- a/tools/baldur-osk/baldur-osk.m
 +++ b/tools/baldur-osk/baldur-osk.m
-@@ -121,6 +121,7 @@ - (void)sendMods:(uint8_t)mods key:(uint8_t)hid;
+@@ -86,6 +86,7 @@ - (void)sendMods:(uint8_t)mods key:(uint8_t)hid;
  - (void)sendAppleFnDown:(BOOL)down;
  - (void)sendDictationTap;
  - (BOOL)sendMouseButtons:(uint8_t)buttons dx:(int8_t)dx dy:(int8_t)dy wheelY:(int8_t)wheelY wheelX:(int8_t)wheelX;
@@ -179,7 +179,7 @@ index a97b347..e4186af 100644
  @end
  
  @implementation BaldurHidKbd {
-@@ -271,6 +272,24 @@ - (BOOL)sendMouseButtons:(uint8_t)buttons dx:(int8_t)dx dy:(int8_t)dy wheelY:(in
+@@ -236,6 +237,24 @@ - (BOOL)sendMouseButtons:(uint8_t)buttons dx:(int8_t)dx dy:(int8_t)dy wheelY:(in
      return YES;
  }
  
@@ -204,10 +204,10 @@ index a97b347..e4186af 100644
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
      if (!_dev) {
          if (_logCount < 20) {
-@@ -3468,8 +3487,13 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+@@ -2638,8 +2657,13 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+     _hid.onConnectionChanged = ^(BOOL connected) {
          BaldurOskApp *s = weakSelf;
          if (!s) return;
-         if (s->_kbdView) [s->_kbdView setNeedsDisplay:YES];
 -        if (connected && s->_trackpadMode && s->_trackpadOverlay.visible) {
 -            [s->_trackpadOverlay wakeCursor];
 +        if (connected) {
@@ -219,8 +219,8 @@ index a97b347..e4186af 100644
 +            }
          }
      };
- 
-@@ -3519,6 +3543,11 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+     [_hid start];
+@@ -2689,6 +2713,11 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
          if (!s || !s->_hid) return NO;
          return [s->_hid sendMouseButtons:buttons dx:dx dy:dy wheelY:wheelY wheelX:wheelX];
      };
@@ -633,12 +633,12 @@ index 0000000..3832ea4
 +}
 +#endif
 diff --git a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
-index dab2917..eb29aee 100644
+index 339bbbd..f798197 100644
 --- a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
 +++ b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
-@@ -34,7 +34,9 @@
- #include "BaldurBoard.h"
+@@ -35,7 +35,9 @@
  #include "BaldurGpiSpi.h"
+ #include "BaldurTouchDt2w.h"
  #include "BaldurTouchWake.h"
 +#include "BaldurTrackpadEngine.h"
  #include "BaldurVkbdMouse.h"
@@ -646,7 +646,7 @@ index dab2917..eb29aee 100644
  #include "BaldurVkbdVoice.h"
  #include "TouchRotation.h"
  #include "TouchScreenHid.h"
-@@ -466,6 +468,8 @@ class BaldurVkbdCtrlHID : public IOHIDDevice {
+@@ -469,6 +471,8 @@ class BaldurVkbdCtrlHID : public IOHIDDevice {
      IOLock *targetLock = nullptr;
      BaldurVirtualKbdHID *targetKbd = nullptr;
      BaldurVirtualMouseHID *targetMouse = nullptr;
@@ -655,7 +655,7 @@ index dab2917..eb29aee 100644
      uint32_t rxCount = 0;
  public:
      using IOHIDDevice::getReport;
-@@ -477,6 +481,7 @@ public:
+@@ -480,6 +484,7 @@ public:
          return targetLock != nullptr;
      }
      void free() override {
@@ -663,7 +663,7 @@ index dab2917..eb29aee 100644
          setTargetMouse(nullptr);
          setTargetKeyboard(nullptr);
          if (targetLock) { IOLockFree(targetLock); targetLock = nullptr; }
-@@ -500,6 +505,12 @@ public:
+@@ -503,6 +508,12 @@ public:
          if (targetLock) IOLockUnlock(targetLock);
          if (old) old->release();
      }
@@ -676,7 +676,7 @@ index dab2917..eb29aee 100644
      bool start(IOService *provider) override {
          setProperty("HIDDefaultBehavior", kOSBooleanTrue);
          return IOHIDDevice::start(provider);
-@@ -511,12 +522,16 @@ public:
+@@ -514,12 +525,16 @@ public:
      IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override {
          BaldurVirtualKbdHID *kbd = nullptr;
          BaldurVirtualMouseHID *mouse = nullptr;
@@ -693,7 +693,7 @@ index dab2917..eb29aee 100644
              IOLockUnlock(targetLock);
          }
          if (reportType == kIOHIDReportTypeFeature && (options & 0xffu) == 7u && report && kbd) {
-@@ -530,6 +545,17 @@ public:
+@@ -533,6 +548,17 @@ public:
              uint8_t keys[6]{};
              for (size_t i = 0; i < 6; ++i) keys[i] = (avail > 1 + i) ? payload[1 + i] : 0u;
              uint32_t n = __atomic_add_fetch(&rxCount, 1u, __ATOMIC_RELAXED);
@@ -711,7 +711,7 @@ index dab2917..eb29aee 100644
              BaldurVkbdMouseReport mrep{};
              if (baldur_vkbd_decode_mouse(mods, keys, &mrep)) {
                  const IOReturn mrc = mouse ? mouse->emitMouseState(mrep.buttons, mrep.dx, mrep.dy, mrep.wheelY, mrep.wheelX)
-@@ -642,6 +668,14 @@ class BaldurTouchHID : public IOService {
+@@ -652,6 +678,14 @@ class BaldurTouchHID : public IOService {
      BaldurVirtualKbdHID *vkbd=nullptr;
      BaldurVirtualMouseHID *vmouse=nullptr;
      BaldurVkbdCtrlHID *vkbdCtrl=nullptr;
@@ -726,7 +726,7 @@ index dab2917..eb29aee 100644
      baldurtouch::stylus::NtPen penCodec{};
      uint32_t penWanted=0;
      uint8_t penApplied=0;
-@@ -1245,20 +1279,99 @@ void BaldurTouchHID::cancelAllTouches() {
+@@ -1258,6 +1292,45 @@ void BaldurTouchHID::cancelAllTouches() {
      deliverNative(no);
  }
  
@@ -770,7 +770,12 @@ index dab2917..eb29aee 100644
 +}
 +
  void BaldurTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
-     if (__atomic_load_n(&baldurMuted, __ATOMIC_ACQUIRE)) return;
+     if (__atomic_load_n(&baldurMuted, __ATOMIC_ACQUIRE)) {
+         if (__atomic_load_n(&dt2wWanted, __ATOMIC_ACQUIRE)) {
+@@ -1271,18 +1344,58 @@ void BaldurTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
+         }
+         return;
+     }
 +
 +    TrackpadConfig cfg{};
 +    uint32_t gen = 0;
@@ -827,15 +832,15 @@ index dab2917..eb29aee 100644
      NativeOut no;
      nativeUpdate(nativeRouter, nc, outCount, width, height, no);
      deliverNative(no);
-@@ -1686,6 +1799,7 @@ uint32_t BaldurTouchHID::serviceStep() {
-         BaldurTouchHID *self;
+@@ -1771,6 +1884,7 @@ uint32_t BaldurTouchHID::serviceStep() {
          void onSleep() {
+             baldur_s2idle_touch_set_armed(false);
              if (self->irqPin.ok) self->irqPin.mask();
 +            self->resetTrackpadCapture();
              self->releasePen();
              self->cancelAllTouches();
-             self->ackPanelSleep();
-@@ -1844,14 +1958,17 @@ void BaldurTouchHID::releaseBus() {
+             self->softDt2w.reset();
+@@ -1975,14 +2089,17 @@ void BaldurTouchHID::releaseBus() {
      if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
      if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
      if (vkbdCtrl) {
@@ -853,7 +858,7 @@ index dab2917..eb29aee 100644
      if(pen){releasePen();pen->terminate(kIOServiceSynchronous);pen->release();pen=nullptr;}
      if (configured) {
          interrupt.regs[2]=interrupt.intr;
-@@ -1921,6 +2038,7 @@ bool BaldurTouchHID::start(IOService *provider) {
+@@ -2059,6 +2176,7 @@ bool BaldurTouchHID::start(IOService *provider) {
      if(!pen->start(this)){pen->detach(this);OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
      pen->registerService();
  
@@ -861,7 +866,7 @@ index dab2917..eb29aee 100644
      vkbd = new BaldurVirtualKbdHID;
      if (vkbd && vkbd->init() && vkbd->attach(this)) {
          if (vkbd->start(this)) {
-@@ -1941,6 +2059,7 @@ bool BaldurTouchHID::start(IOService *provider) {
+@@ -2079,6 +2197,7 @@ bool BaldurTouchHID::start(IOService *provider) {
              if (vkbdCtrl && vkbdCtrl->init() && vkbdCtrl->attach(this)) {
                  vkbdCtrl->setTargetKeyboard(vkbd);
                  vkbdCtrl->setTargetMouse(vmouse);

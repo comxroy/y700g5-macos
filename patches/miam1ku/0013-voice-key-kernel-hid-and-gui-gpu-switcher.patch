@@ -1,5 +1,5 @@
 diff --git a/tools/baldur-osk/BaldurControlCenter.h b/tools/baldur-osk/BaldurControlCenter.h
-index 36fb408..b926a16 100644
+index 6fb4758..ac3f2ad 100644
 --- a/tools/baldur-osk/BaldurControlCenter.h
 +++ b/tools/baldur-osk/BaldurControlCenter.h
 @@ -45,6 +45,9 @@
@@ -190,10 +190,10 @@ index 36fb408..b926a16 100644
          case kCCActRestartAndroid:  [self.delegate ccRequestRestartToAndroid]; break;
          default: break;
 diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
-index 771afd6..cf2ec6a 100644
+index 855424a..d32f216 100644
 --- a/tools/baldur-osk/baldur-osk.m
 +++ b/tools/baldur-osk/baldur-osk.m
-@@ -103,6 +103,8 @@ @interface BaldurHidKbd : NSObject
+@@ -68,6 +68,8 @@ @interface BaldurHidKbd : NSObject
  @property (nonatomic, copy) void (^onConnectionChanged)(BOOL connected);
  - (void)start;
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid;
@@ -202,7 +202,7 @@ index 771afd6..cf2ec6a 100644
  @end
  
  @implementation BaldurHidKbd {
-@@ -199,6 +201,33 @@ - (IOReturn)writeReportMods:(uint8_t)mods key:(uint8_t)hid {
+@@ -164,6 +166,33 @@ - (IOReturn)writeReportMods:(uint8_t)mods key:(uint8_t)hid {
      return rc;
  }
  
@@ -236,140 +236,7 @@ index 771afd6..cf2ec6a 100644
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
      if (!_dev) {
          if (_logCount < 20) {
-@@ -433,9 +462,11 @@ - (instancetype)initWithKeyView:(BaldurGlassKeyView *)kv;
- @interface BaldurGlassKeyView : NSView
- @property (nonatomic, strong) BaldurHidKbd *hid;
- @property (nonatomic, assign) BOOL dockedMode;
-+@property (nonatomic, assign) int voiceMode; // 0=auto (tap Dictation / hold Fn), 1=Dictation only, 2=Fn PTT only
- @property (nonatomic, copy) void (^onHideRequested)(void);
- @property (nonatomic, copy) void (^onToggleDockMode)(void);
- @property (nonatomic, copy) void (^onUserResized)(NSSize newSize);
-+@property (nonatomic, copy) void (^onVoiceHud)(NSString *title, NSString *sub, NSString *sym);
- - (void)handleDirectTouchEvent:(NSEvent *)event phase:(NSTouchPhase)phase;
- - (BOOL)hasActiveDirectContact;
- @end
-@@ -482,7 +513,9 @@ @implementation BaldurGlassKeyView {
- 
-     int _pressedIdx;
-     BOOL _flickEngaged;
--    BOOL _voiceHeld;     // voice PTT key is being held: synthetic Fn keyDown is outstanding
-+    BOOL _voiceHeld;     // voice key is currently pressed
-+    BOOL _voiceFnSent;   // kernel Apple Fn down was emitted and needs release
-+    NSTimer *_voiceHoldTimer;
-     NSPoint _downViewPt;
-     NSTimer *_repeatTimer;
- 
-@@ -630,7 +663,11 @@ - (void)drawRect:(NSRect)dirtyRect {
-             stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
-             fg = [NSColor whiteColor];
-         } else if (active) {
--            fill = [NSColor colorWithSRGBRed:0.08 green:0.52 blue:1.00 alpha:0.78];
-+            if (sp->action == kActVoice && _voiceFnSent) {
-+                fill = [NSColor colorWithSRGBRed:0.96 green:0.24 blue:0.22 alpha:0.90];
-+            } else {
-+                fill = [NSColor colorWithSRGBRed:0.08 green:0.52 blue:1.00 alpha:0.78];
-+            }
-             stroke = [NSColor colorWithWhite:1.0 alpha:0.35];
-             fg = [NSColor whiteColor];
-         } else if (sp->style == kStyleTopBar) {
-@@ -757,34 +794,86 @@ - (void)stopRepeat {
-     _repeatTimer = nil;
- }
- 
--// Voice input key (PTT): hold = synthetic Fn keyDown (keyCode 63 + kCGEventFlagMaskSecondaryFn), release = keyUp.
--// WeType's "hold Fn to talk" hotkey ignores Fn+Space toggles and bare Fn without the flag (verified on device).
--- (void)postVoiceFnKey:(BOOL)down {
--    CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)63, down ? true : false);
-+// Voice input key (Zero-TCC kernel HID):
-+//   - Apple Fn / Globe (Usage Page 0x00FF, Usage 0x03) via BaldurVirtualKbdHID Report ID 2
-+//   - Consumer Dictation (Usage Page 0x000C, Usage 0x00CF) via BaldurVirtualKbdHID Report ID 3
-+// Also posts kCGEventFlagsChanged (keyCode 63) as an optional secondary fallback when TCC is granted.
-+- (void)postVoiceFnFallback:(BOOL)down {
-+    CGEventRef ev = CGEventCreate(NULL);
-     if (!ev) return;
-+    CGEventSetType(ev, kCGEventFlagsChanged);
-+    CGEventSetIntegerValueField(ev, kCGKeyboardEventKeycode, 63);
-     CGEventSetFlags(ev, down ? kCGEventFlagMaskSecondaryFn : (CGEventFlags)0);
-     CGEventPost(kCGHIDEventTap, ev);
-     CFRelease(ev);
- }
- 
-+- (void)engageVoiceFnPtt {
-+    if (_voiceFnSent) return;
-+    _voiceFnSent = YES;
-+    [self.hid sendAppleFnDown:YES];
-+    [self postVoiceFnFallback:YES];
-+    oskLog("baldur-osk: voice PTT engaged (kernel AppleFn 0xFF:0x03)");
-+    [self setNeedsDisplay:YES];
-+}
-+
- - (void)voiceKeyDown {
-     if (_voiceHeld) return;
-     _voiceHeld = YES;
--    [self postVoiceFnKey:YES];
--    oskLog("baldur-osk: voice PTT down (Fn 63)");
-+    _voiceFnSent = NO;
-+    [_voiceHoldTimer invalidate];
-+    _voiceHoldTimer = nil;
-+
-+    if (self.voiceMode == 2) {
-+        // Fn PTT only: engage immediately on press (WeType hold-Fn-to-talk)
-+        [self engageVoiceFnPtt];
-+    } else if (self.voiceMode == 0) {
-+        // Auto mode: tap (<0.22s) triggers macOS Dictation (0x0C:0x00CF); hold (>=0.22s) engages Fn PTT
-+        __weak typeof(self) weakSelf = self;
-+        _voiceHoldTimer = [NSTimer scheduledTimerWithTimeInterval:0.22 repeats:NO block:^(NSTimer *t) {
-+            (void)t;
-+            BaldurGlassKeyView *s = weakSelf;
-+            if (!s || !s->_voiceHeld) return;
-+            s->_voiceHoldTimer = nil;
-+            [s engageVoiceFnPtt];
-+        }];
-+    }
-     [self setNeedsDisplay:YES];
- }
- 
- - (void)voiceKeyUp {
--    if (!_voiceHeld) return;
-+    if (!_voiceHeld && !_voiceFnSent) return;
-+    BOOL wasHeld = _voiceHeld;
-+    BOOL wasFnSent = _voiceFnSent;
-     _voiceHeld = NO;
--    [self postVoiceFnKey:NO];
--    oskLog("baldur-osk: voice PTT up");
-+    _voiceFnSent = NO;
-+    [_voiceHoldTimer invalidate];
-+    _voiceHoldTimer = nil;
-+
-+    if (wasFnSent) {
-+        [self.hid sendAppleFnDown:NO];
-+        [self postVoiceFnFallback:NO];
-+        oskLog("baldur-osk: voice PTT released (kernel AppleFn up)");
-+    } else if (wasHeld && (self.voiceMode == 0 || self.voiceMode == 1)) {
-+        // Short tap in Auto mode, or any tap in System Dictation mode -> F5 Voice Command (0x0C:0x00CF)
-+        [self.hid sendDictationTap];
-+        if (self.onVoiceHud) {
-+            self.onVoiceHud(@"语音听写", @"已发送系统听写键 (F5)", @"mic.fill");
-+        }
-+    }
-     [self setNeedsDisplay:YES];
- }
- 
- - (void)releaseVoiceKeyIfHeld {
--    [self voiceKeyUp];
-+    [_voiceHoldTimer invalidate];
-+    _voiceHoldTimer = nil;
-+    if (_voiceFnSent) {
-+        _voiceFnSent = NO;
-+        [self.hid sendAppleFnDown:NO];
-+        [self postVoiceFnFallback:NO];
-+    }
-+    _voiceHeld = NO;
-+    [self setNeedsDisplay:YES];
- }
- 
- - (void)emitKeySpec:(const KeySpec *)sp useFlick:(BOOL)useFlick {
-@@ -1442,6 +1531,7 @@ @implementation BaldurOskApp {
+@@ -717,6 +746,7 @@ @implementation BaldurOskApp {
      BOOL _rotLocked;
      BOOL _autoPopupEnabled;
      int _autoPopupMode;                  // 0 = off, 1 = click-gated (default), 2 = always
@@ -377,7 +244,7 @@ index 771afd6..cf2ec6a 100644
      NSTimeInterval _lastPointerClickAt;  // last global left-click (click-gated auto-popup)
      BOOL _hideOskOnExternalKbd;
      BOOL _dynamicVolumeKeys;
-@@ -1620,6 +1710,16 @@ - (BaldurControlCenterState *)snapshotControlCenterState {
+@@ -894,6 +924,16 @@ - (BaldurControlCenterState *)snapshotControlCenterState {
      st.bypassLimitPct = bpLim;
      st.bypassChargeHeld = bpHeld;
      st.bypassExternalPower = bpExt;
@@ -394,14 +261,13 @@ index 771afd6..cf2ec6a 100644
      return st;
  }
  
-@@ -2517,6 +2617,111 @@ static BOOL baldurRestartMenuEnabled(void) {
+@@ -1796,6 +1836,110 @@ static BOOL baldurRestartMenuEnabled(void) {
      return enabled;
  }
  
 +- (void)ccSelectVoiceKeyMode:(int)mode {
 +    if (mode < 0 || mode > 2) mode = 0;
 +    _voiceKeyMode = mode;
-+    _kbdView.voiceMode = mode;
 +    [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:@"BaldurOskVoiceModeV1"];
 +    [self refreshControlCenter];
 +    NSString *sub = (mode == 1) ? @"点击直接发送 F5 听写键"
@@ -506,7 +372,7 @@ index 771afd6..cf2ec6a 100644
  - (void)ccRequestRestartToAndroid {
      [_controlCenter hide];
      // Defer modal alert to next main-queue turn so touch/mouse event handling & popover teardown finish cleanly.
-@@ -3117,6 +3322,9 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+@@ -2374,6 +2518,9 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
      }
      _autoPopupMode = (int)autoMode;
      _autoPopupEnabled = (_autoPopupMode != 0);
@@ -516,18 +382,6 @@ index 771afd6..cf2ec6a 100644
      _hideOskOnExternalKbd = ([ud objectForKey:@"BaldurHideOskOnExtKbd"] == nil) ? YES : [ud boolForKey:@"BaldurHideOskOnExtKbd"];
      // Default OFF so physical Vol+ is always Volume Up and Vol- is always Volume Down in all orientations.
      _dynamicVolumeKeys = ([ud objectForKey:@"BaldurDynamicVolumeKeysV2"] == nil) ? NO : [ud boolForKey:@"BaldurDynamicVolumeKeysV2"];
-@@ -3171,6 +3379,11 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-     oskLog("baldur-osk: launching pid=%d uid=%u", (int)getpid(), (unsigned)getuid());
- 
-     [self buildPanels];
-+    _kbdView.voiceMode = _voiceKeyMode;
-+    _kbdView.onVoiceHud = ^(NSString *title, NSString *sub, NSString *sym) {
-+        BaldurOskApp *s = weakSelf;
-+        if (s) [s showRotationHud:title subtitle:sub symbol:sym];
-+    };
-     _hid.onConnectionChanged = ^(BOOL connected) {
-         (void)connected;
-         BaldurOskApp *s = weakSelf;
 diff --git a/xnu-kit/drivers/board/baldur/touch/BaldurVkbdVoice.h b/xnu-kit/drivers/board/baldur/touch/BaldurVkbdVoice.h
 new file mode 100644
 index 0000000..cfc5796
@@ -583,18 +437,18 @@ index 0000000..cfc5796
 +}
 +#endif
 diff --git a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
-index a92397e..b5f30e8 100644
+index 8f6b3a2..317e480 100644
 --- a/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
 +++ b/xnu-kit/drivers/board/baldur/touch/Nt36536.cpp
-@@ -34,6 +34,7 @@
- #include "BaldurBoard.h"
+@@ -35,6 +35,7 @@
  #include "BaldurGpiSpi.h"
+ #include "BaldurTouchDt2w.h"
  #include "BaldurTouchWake.h"
 +#include "BaldurVkbdVoice.h"
  #include "TouchRotation.h"
  #include "TouchScreenHid.h"
  #include "TouchNative.h"
-@@ -244,6 +245,40 @@ static constexpr uint8_t kBaldurVkbdDesc[] = {
+@@ -247,6 +248,40 @@ static constexpr uint8_t kBaldurVkbdDesc[] = {
      0x19, 0x00,       //   Usage Minimum (0)
      0x2A, 0xFF, 0x00, //   Usage Maximum (255)
      0x81, 0x00,       //   Input (Data, Array)
@@ -635,7 +489,7 @@ index a92397e..b5f30e8 100644
      0xC0              // End Collection
  };
  
-@@ -303,6 +338,21 @@ public:
+@@ -306,6 +341,21 @@ public:
          }
          return rc;
      }
@@ -657,7 +511,7 @@ index a92397e..b5f30e8 100644
      OSString *newTransportString() const override { return OSString::withCString("USB"); }
      OSString *newManufacturerString() const override { return OSString::withCString("Lenovo"); }
      OSString *newProductString() const override { return OSString::withCString("Baldur Virtual Keyboard"); }
-@@ -370,6 +420,35 @@ public:
+@@ -373,6 +423,35 @@ public:
              uint8_t keys[6]{};
              for (size_t i = 0; i < 6; ++i) keys[i] = (avail > 1 + i) ? payload[1 + i] : 0u;
              uint32_t n = __atomic_add_fetch(&rxCount, 1u, __ATOMIC_RELAXED);

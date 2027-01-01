@@ -1,4 +1,4 @@
-name: MiaM1ku Baldur Kernel (v10 / v0.3.2 + 17 Custom Patches)
+name: MiaM1ku Baldur Kernel (v11 / v0.3.6 + 17 Custom Patches)
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
       miam1ku_ref:
         description: MiaM1ku/Y700-5th-Gen-macOS commit SHA or tag
         type: string
-        default: 6ed3487ac10efb8e0338208bbd133b10ee5632da
+        default: 6976be75975bb54fcd100ed0cd6f5f406650496f
       apply_patch:
         description: Apply patches/miam1ku/*.patch
         type: boolean
@@ -27,7 +27,7 @@ concurrency:
 
 env:
   MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
-  MIAM1KU_REF: ${{ inputs.miam1ku_ref || '6ed3487ac10efb8e0338208bbd133b10ee5632da' }}
+  MIAM1KU_REF: ${{ inputs.miam1ku_ref || '6976be75975bb54fcd100ed0cd6f5f406650496f' }}
 
 jobs:
   build-collection:
@@ -221,7 +221,7 @@ jobs:
           /tmp/trackpad_engine_host
           rm -f /tmp/vkbd_voice_hid_host /tmp/vkbd_mouse_hid_host /tmp/trackpad_engine_host
 
-          # v10 (v0.3.2): run full upstream Baldur C++ host unit test suite (49 tests)
+          # v11 (v0.3.6): run full upstream Baldur C++ host unit test suite (53 tests)
           bash "$CI_SRC/tools/run-baldur-host-tests.sh"
 
           # Verify static v0.2.26/v0.2.28/v0.2.29 hotfix contracts
@@ -232,8 +232,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.CI_INPUTS }}/products
-          key: miam1ku-products-v10-6ed3487-${{ hashFiles('patches/miam1ku/**') }}
+          key: miam1ku-products-v11-6976be75-${{ hashFiles('patches/miam1ku/**') }}
           restore-keys: |
+            miam1ku-products-v11-6976be75-
             miam1ku-products-v10-6ed3487-
             miam1ku-products-v9-20e2ea0-
             miam1ku-products-v8-a9e6b8d-
@@ -277,9 +278,22 @@ jobs:
             "https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
           echo "faef4393becf65c88a2791770904909babf1826d23d2ea478bf878a6417851ab  $KDK_DMG" | sha256sum -c -
 
+          # 4. sherpa-onnx v1.12.23 static libs for v0.3.5+ TouchKeys baldur-osk
+          echo "=== Fetching sherpa-onnx v1.12.23 ==="
+          SHERPA_NAME="sherpa-onnx-v1.12.23-osx-universal2-static-no-tts"
+          SHERPA_SHA="6585223c9c1c3bfc8a0a43cac4f2ed23da32edd5097bc9b64bde33a3ab54ddc0"
+          mkdir -p "$CI_INPUTS/sherpa-onnx"
+          SHERPA_TAR="$CI_INPUTS/sherpa-onnx/${SHERPA_NAME}.tar.bz2"
+          curl -fSL --retry 5 --retry-delay 5 \
+            -o "$SHERPA_TAR" \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.23/${SHERPA_NAME}.tar.bz2"
+          echo "${SHERPA_SHA}  $SHERPA_TAR" | sha256sum -c -
+          tar -xjf "$SHERPA_TAR" -C "$CI_INPUTS/sherpa-onnx"
+          rm -f "$SHERPA_TAR"
+
           ls -lh "$CI_INPUTS"
 
-      - name: Build MiaM1ku kernelcollection-persistent.bin, baldur-osk and sm8750-rotated
+      - name: Build MiaM1ku kernelcollection-persistent.bin, baldur-osk, baldur-pen-bridge and sm8750-rotated
         run: |
           set -euo pipefail
           # When XNU is restored from product cache, tools/build skips container_image(); ensure it exists first.
@@ -292,18 +306,32 @@ jobs:
             --inputs "$CI_INPUTS" \
             --output "$CI_OUT"
 
-          # Cross-compile upgraded v4 baldur-osk (zero-TCC voice key + GUI GPU driver switcher)
+          # Cross-compile upgraded v11 baldur-osk (TouchKeys + sherpa-onnx + voice key + GUI GPU switcher + trackpad)
           docker run --rm -v "$CI_BASE:/work" "$TAG" bash -lc '
             set -euo pipefail
+            SDK=/work/inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts
             clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
               -O2 -Wall -Wextra -fobjc-arc \
-              -framework Cocoa -framework CoreGraphics -framework CoreServices \
+              -I"$SDK/include" -I/work/src/tools/baldur-osk -I/work/src/tools/baldur-osk/touchkeys \
+              /work/src/tools/baldur-osk/baldur-osk.m \
+              /work/src/tools/baldur-osk/touchkeys/BaldurKeys.m \
+              /work/src/tools/baldur-osk/touchkeys/BaldurPinyin.m \
+              "$SDK"/lib/*.a -lc++ \
+              -framework Cocoa -framework Carbon -framework CoreGraphics -framework CoreServices \
               -framework ApplicationServices -framework IOKit -framework QuartzCore \
+              -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
+              -framework AudioToolbox -framework CoreText \
+              -Wl,-dead_strip -Wl,-adhoc_codesign \
+              -o /work/out/baldur-osk
+            clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
+              -O2 -Wall -Wextra -Werror \
+              -I/work/src/tools/baldur-pen \
+              /work/src/tools/baldur-pen/baldur-pen-bridge.c \
+              -framework ApplicationServices -framework IOKit -framework CoreFoundation \
               -Wl,-adhoc_codesign \
-              -o /work/out/baldur-osk \
-              /work/src/tools/baldur-osk/baldur-osk.m
+              -o /work/out/baldur-pen-bridge
           '
-          ls -lh "$CI_OUT/baldur-osk"
+          ls -lh "$CI_OUT/baldur-osk" "$CI_OUT/baldur-pen-bridge"
 
           # Cross-compile sm8750-rotated
           python3 "$CI_SRC/xnu-kit/drivers/soc/sensors/board-header.py" \
@@ -333,7 +361,7 @@ jobs:
           '
           ls -lh "$CI_OUT/sm8750-rotated"
 
-      - name: Verify and package kernelcollection-persistent.bin, baldur-osk and sm8750-rotated
+      - name: Verify and package kernelcollection-persistent.bin, baldur-osk, baldur-pen-bridge and sm8750-rotated
         run: |
           set -euo pipefail
           KC="$CI_OUT/kernelcollection-persistent.bin"
@@ -353,12 +381,17 @@ jobs:
           cp "$CI_OUT/collection-persistent.log" "$PKG/"
           cp "$CI_OUT/kernelcollection-persistent.natives.json" "$PKG/"
           cp "$CI_OUT/baldur-osk" "$PKG/"
+          cp "$CI_OUT/baldur-pen-bridge" "$PKG/"
           cp "$CI_OUT/sm8750-rotated" "$PKG/"
-          python3 - "$CI_SRC/xnu-kit/tools/build-support" "$PKG/baldur-osk" "$PKG/baldur-osk.cdhash" "$PKG/sm8750-rotated" "$PKG/sm8750-rotated.cdhash" <<'PY'
+          python3 - "$CI_SRC/xnu-kit/tools/build-support" \
+            "$PKG/baldur-osk" "$PKG/baldur-osk.cdhash" \
+            "$PKG/baldur-pen-bridge" "$PKG/baldur-pen-bridge.cdhash" \
+            "$PKG/sm8750-rotated" "$PKG/sm8750-rotated.cdhash" <<'PY'
           import sys, pathlib
           sys.path.insert(0, sys.argv[1])
           import trustcache
-          for binary, out in ((sys.argv[2], sys.argv[3]), (sys.argv[4], sys.argv[5])):
+          pairs = list(zip(sys.argv[2::2], sys.argv[3::2]))
+          for binary, out in pairs:
               h = trustcache.cdhash(pathlib.Path(binary))
               pathlib.Path(out).write_text(h.hex() + "\n")
               print(pathlib.Path(binary).name + " cdhash:", h.hex())
@@ -369,7 +402,7 @@ jobs:
           )
           (
             cd "$PKG"
-            sha256sum kernelcollection-persistent.bin.gz kernelcollection-persistent.bin.zst baldur-osk sm8750-rotated >> SHA256SUMS.txt
+            sha256sum kernelcollection-persistent.bin.gz kernelcollection-persistent.bin.zst baldur-osk baldur-pen-bridge sm8750-rotated >> SHA256SUMS.txt
           )
           cat "$PKG/SHA256SUMS.txt"
           ls -lh "$PKG"
