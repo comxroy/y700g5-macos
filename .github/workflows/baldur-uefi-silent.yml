@@ -19,7 +19,7 @@ on:
       mu_silicium_ref:
         description: Project-Silicium/Mu-Silicium commit SHA
         type: string
-        default: 87f3ad385d00d8597f3c3e53dcaffa4b6976dc03
+        default: 08e225dcf92bf954fae48ac6eda3d2d572191d12
       ram_gb:
         description: RAM SKU (GB)
         type: choice
@@ -52,7 +52,7 @@ jobs:
         env:
           MIAM1KU_REF: ${{ inputs.miam1ku_ref || '6976be75975bb54fcd100ed0cd6f5f406650496f' }}
           UNIXNU_REF: ${{ inputs.unixnu_ref || '47657585ad2b357de7d544e7bd94057d0cef6c13' }}
-          MU_REF: ${{ inputs.mu_silicium_ref || '87f3ad385d00d8597f3c3e53dcaffa4b6976dc03' }}
+          MU_REF: ${{ inputs.mu_silicium_ref || '08e225dcf92bf954fae48ac6eda3d2d572191d12' }}
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/uefi-work"
