@@ -1,6 +1,11 @@
 name: Build NMAdrenoMetal v12 (Adreno 840 Wave 1+2+3)
 
 on:
+  push:
+    branches:
+      - miam1ku/awdl-sta-first
+    paths:
+      - '.github/workflows/build-nativemetal-v12.yml'
   workflow_dispatch:
     inputs:
       miam1ku_ref:
