@@ -1,4 +1,4 @@
-name: MiaM1ku Baldur Kernel (v11 / v0.3.6 + 17 Custom Patches)
+name: MiaM1ku Baldur Kernel (v12 / v0.3.8+ HEAD + 18 Custom Patches)
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
       miam1ku_ref:
         description: MiaM1ku/Y700-5th-Gen-macOS commit SHA or tag
         type: string
-        default: 6976be75975bb54fcd100ed0cd6f5f406650496f
+        default: c795f3bd9feb4786cb1cd8abd159c3e1a319e718
       apply_patch:
         description: Apply patches/miam1ku/*.patch
         type: boolean
@@ -27,7 +27,7 @@ concurrency:
 
 env:
   MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
-  MIAM1KU_REF: ${{ inputs.miam1ku_ref || '6976be75975bb54fcd100ed0cd6f5f406650496f' }}
+  MIAM1KU_REF: ${{ inputs.miam1ku_ref || 'c795f3bd9feb4786cb1cd8abd159c3e1a319e718' }}
 
 jobs:
   build-collection:
@@ -201,7 +201,10 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
             -I"$SENS/Sm8750Sensors" "$SENS/tests/als_calm_host.cpp" -o /tmp/als_calm_host
           /tmp/als_calm_host
-          rm -f /tmp/als_calm_host
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$SENS/Sm8750Rotate" "$SENS/Sm8750Rotate/tests/hz_policy_host.c" -lm -o /tmp/hz_policy_host
+          /tmp/hz_policy_host
+          rm -f /tmp/als_calm_host /tmp/hz_policy_host
 
           OSK="$CI_SRC/tools/baldur-osk"
           gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -221,7 +224,7 @@ jobs:
           /tmp/trackpad_engine_host
           rm -f /tmp/vkbd_voice_hid_host /tmp/vkbd_mouse_hid_host /tmp/trackpad_engine_host
 
-          # v11 (v0.3.6): run full upstream Baldur C++ host unit test suite (53 tests)
+          # v12 (v0.3.8+ HEAD): run full upstream Baldur C++ host unit test suite
           bash "$CI_SRC/tools/run-baldur-host-tests.sh"
 
           # Verify static v0.2.26/v0.2.28/v0.2.29 hotfix contracts
@@ -232,8 +235,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.CI_INPUTS }}/products
-          key: miam1ku-products-v11-6976be75-${{ hashFiles('patches/miam1ku/**') }}
+          key: miam1ku-products-v12-c795f3bd-${{ hashFiles('patches/miam1ku/**') }}
           restore-keys: |
+            miam1ku-products-v12-c795f3bd-
             miam1ku-products-v11-6976be75-
             miam1ku-products-v10-6ed3487-
             miam1ku-products-v9-20e2ea0-
@@ -306,7 +310,7 @@ jobs:
             --inputs "$CI_INPUTS" \
             --output "$CI_OUT"
 
-          # Cross-compile upgraded v11 baldur-osk (TouchKeys + sherpa-onnx + voice key + GUI GPU switcher + trackpad)
+          # Cross-compile upgraded v12 baldur-osk (TouchKeys + settings panel + embedded Info.plist + sherpa-onnx + voice key + GUI GPU switcher + trackpad)
           docker run --rm -v "$CI_BASE:/work" "$TAG" bash -lc '
             set -euo pipefail
             SDK=/work/inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts
@@ -321,6 +325,7 @@ jobs:
               -framework ApplicationServices -framework IOKit -framework QuartzCore \
               -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
               -framework AudioToolbox -framework CoreText \
+              -Wl,-sectcreate,__TEXT,__info_plist,/work/src/tools/baldur-osk/Info.plist \
               -Wl,-dead_strip -Wl,-adhoc_codesign \
               -o /work/out/baldur-osk
             clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \

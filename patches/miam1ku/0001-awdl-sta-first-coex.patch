@@ -1,8 +1,8 @@
 diff --git a/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
-index a031485..471839e 100644
+index f283235..1c05997 100644
 --- a/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 +++ b/xnu-kit/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
-@@ -4981,6 +4981,53 @@ bool gAwdlDmaFailed;   // this radio pass could not give AWDL its DMA
+@@ -4982,6 +4982,53 @@ bool gAwdlDmaFailed;   // this radio pass could not give AWDL its DMA
  uint64_t gAwdlLastPropMs;
  uint32_t gAwdlLastPropState = 0xffffffffu;
  
@@ -56,7 +56,7 @@ index a031485..471839e 100644
  void awdlWakeLadder()
  {
    if (!gTxLock) return;
-@@ -5127,7 +5174,7 @@ __attribute__((noinline)) void awdlDrainInbox()
+@@ -5128,7 +5175,7 @@ __attribute__((noinline)) void awdlDrainInbox()
    }
    while (gAwdlInbox->dataCount > 0) {
      const AwdlDataItem &d = gAwdlInbox->dataQ[gAwdlInbox->dataHead];
@@ -65,7 +65,7 @@ index a031485..471839e 100644
      gAwdlInbox->dataHead = (gAwdlInbox->dataHead + 1) % kAwdlInboxDataCap;
      --gAwdlInbox->dataCount;
    }
-@@ -5177,7 +5224,9 @@ __attribute__((noinline)) void awdlTurn(IOService *owner, uint64_t now)
+@@ -5178,7 +5225,9 @@ __attribute__((noinline)) void awdlTurn(IOService *owner, uint64_t now)
      note("level 8: AWDL DMA allocation failed (arena %u/%u)", gArena.used, gArena.bytes);
    }
    const AwdlBridgeIo io = awdlBridgeIo();
@@ -76,7 +76,7 @@ index a031485..471839e 100644
    awdlPublishProperty(owner, now, false);
  }
  
-@@ -5718,17 +5767,22 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
+@@ -5719,17 +5768,22 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
  __attribute__((noinline)) void psTurn()
  {
    const bool awdlActive = awdlInUse();

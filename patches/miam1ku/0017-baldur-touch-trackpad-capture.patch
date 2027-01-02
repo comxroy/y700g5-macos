@@ -168,10 +168,10 @@ index cba1ef1..3564d1e 100644
      _glass.state = NSVisualEffectStateInactive;
      [_panel orderOut:nil];
 diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
-index 6c3a8b5..c200d64 100644
+index 509281c..33b52fc 100644
 --- a/tools/baldur-osk/baldur-osk.m
 +++ b/tools/baldur-osk/baldur-osk.m
-@@ -86,6 +86,7 @@ - (void)sendMods:(uint8_t)mods key:(uint8_t)hid;
+@@ -775,6 +775,7 @@ - (void)sendMods:(uint8_t)mods key:(uint8_t)hid;
  - (void)sendAppleFnDown:(BOOL)down;
  - (void)sendDictationTap;
  - (BOOL)sendMouseButtons:(uint8_t)buttons dx:(int8_t)dx dy:(int8_t)dy wheelY:(int8_t)wheelY wheelX:(int8_t)wheelX;
@@ -179,7 +179,7 @@ index 6c3a8b5..c200d64 100644
  @end
  
  @implementation BaldurHidKbd {
-@@ -236,6 +237,24 @@ - (BOOL)sendMouseButtons:(uint8_t)buttons dx:(int8_t)dx dy:(int8_t)dy wheelY:(in
+@@ -925,6 +926,24 @@ - (BOOL)sendMouseButtons:(uint8_t)buttons dx:(int8_t)dx dy:(int8_t)dy wheelY:(in
      return YES;
  }
  
@@ -204,7 +204,7 @@ index 6c3a8b5..c200d64 100644
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
      if (!_dev) {
          if (_logCount < 20) {
-@@ -2638,8 +2657,13 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+@@ -3253,8 +3272,13 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
      _hid.onConnectionChanged = ^(BOOL connected) {
          BaldurOskApp *s = weakSelf;
          if (!s) return;
@@ -220,7 +220,7 @@ index 6c3a8b5..c200d64 100644
          }
      };
      [_hid start];
-@@ -2689,6 +2713,11 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+@@ -3355,6 +3379,11 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
          if (!s || !s->_hid) return NO;
          return [s->_hid sendMouseButtons:buttons dx:dx dy:dy wheelY:wheelY wheelX:wheelX];
      };

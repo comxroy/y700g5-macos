@@ -266,10 +266,10 @@ index ac22fc4..cba1ef1 100644
      [_panel orderOut:nil];
      _padView = nil;
 diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
-index 3e966b0..6c3a8b5 100644
+index 0df50d6..509281c 100644
 --- a/tools/baldur-osk/baldur-osk.m
 +++ b/tools/baldur-osk/baldur-osk.m
-@@ -85,6 +85,7 @@ - (void)start;
+@@ -774,6 +774,7 @@ - (void)start;
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid;
  - (void)sendAppleFnDown:(BOOL)down;
  - (void)sendDictationTap;
@@ -277,7 +277,7 @@ index 3e966b0..6c3a8b5 100644
  @end
  
  @implementation BaldurHidKbd {
-@@ -208,6 +209,33 @@ - (void)sendDictationTap {
+@@ -897,6 +898,33 @@ - (void)sendDictationTap {
      });
  }
  
@@ -311,7 +311,7 @@ index 3e966b0..6c3a8b5 100644
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
      if (!_dev) {
          if (_logCount < 20) {
-@@ -2607,6 +2635,13 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+@@ -3222,6 +3250,13 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
      _docked = !baldurKeysFloating() && !baldurKeysNine();
  
      [self buildPanels];
@@ -325,8 +325,8 @@ index 3e966b0..6c3a8b5 100644
      [_hid start];
  
      // Fast, minimal LoginWindow (uid=0) path: show TouchKeys English OSK above LoginWindow immediately!
-@@ -2649,6 +2684,11 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-     [self syncSystemScreenLockPolicy];
+@@ -3315,6 +3350,11 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+     };
  
      _trackpadOverlay = [[BaldurTrackpadOverlayController alloc] init];
 +    _trackpadOverlay.onMouseReport = ^BOOL(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheelY, int8_t wheelX) {

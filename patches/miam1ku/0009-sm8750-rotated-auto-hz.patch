@@ -1,0 +1,630 @@
+diff --git a/xnu-kit/drivers/soc/sensors/Sm8750Rotate/HzPolicy.h b/xnu-kit/drivers/soc/sensors/Sm8750Rotate/HzPolicy.h
+new file mode 100644
+index 0000000..906dbb4
+--- /dev/null
++++ b/xnu-kit/drivers/soc/sensors/Sm8750Rotate/HzPolicy.h
+@@ -0,0 +1,227 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Pure C99/C++ refresh-rate and idle-backoff policy integrated into sm8750-rotated.
++// Shared between daemon/sm8750-rotated.m and tests/hz_policy_host.c.
++#pragma once
++
++#include <ctype.h>
++#include <math.h>
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct ParHzConfig {
++    int ac_hz;
++    int bat_quiet_hz;
++    int lpm_hz;
++    bool idle_hz_enable;
++    int idle_hz;
++    double idle_timeout_sec;
++    bool idle_on_ac;
++    unsigned poll_ms;
++    unsigned bat_poll_ms;      // 0 = fall back to poll_ms
++    unsigned idle_wake_poll_ms;
++    unsigned asleep_poll_ms;
++} ParHzConfig;
++
++typedef struct ParHzInput {
++    bool external_power;
++    bool low_power_mode;
++    bool display_asleep;
++    bool manual_paused;
++    double hid_idle_sec;       // < 0 if unavailable
++} ParHzInput;
++
++typedef struct ParHzDecision {
++    int target_hz;             // 0 = leave current refresh rate untouched
++    unsigned next_sleep_ms;
++    bool is_idle_dropped;
++} ParHzDecision;
++
++static inline int par_hz_clamp_int(int v, int lo, int hi)
++{
++    return v < lo ? lo : (v > hi ? hi : v);
++}
++
++static inline unsigned par_hz_clamp_uint(unsigned v, unsigned lo, unsigned hi)
++{
++    return v < lo ? lo : (v > hi ? hi : v);
++}
++
++static inline double par_hz_clamp_double(double v, double lo, double hi)
++{
++    if (isnan(v)) return lo;
++    return v < lo ? lo : (v > hi ? hi : v);
++}
++
++static inline void par_hz_defaults(ParHzConfig *cfg)
++{
++    if (!cfg) return;
++    cfg->ac_hz = 165;
++    cfg->bat_quiet_hz = 120;
++    cfg->lpm_hz = 120;
++    cfg->idle_hz_enable = false;
++    cfg->idle_hz = 60;
++    cfg->idle_timeout_sec = 5.0;
++    cfg->idle_on_ac = false;
++    cfg->poll_ms = 2000u;
++    cfg->bat_poll_ms = 0u;
++    cfg->idle_wake_poll_ms = 250u;
++    cfg->asleep_poll_ms = 10000u;
++}
++
++static inline bool par_hz_apply_kv(ParHzConfig *cfg, const char *key, const char *val)
++{
++    if (!cfg || !key || !val || !*key || !*val) return false;
++    if (strcmp(key, "AC_HZ") == 0) {
++        cfg->ac_hz = par_hz_clamp_int(atoi(val), 30, 240);
++        return true;
++    }
++    if (strcmp(key, "BAT_QUIET_HZ") == 0) {
++        cfg->bat_quiet_hz = par_hz_clamp_int(atoi(val), 30, 240);
++        return true;
++    }
++    if (strcmp(key, "LPM_HZ") == 0) {
++        cfg->lpm_hz = par_hz_clamp_int(atoi(val), 30, 240);
++        return true;
++    }
++    if (strcmp(key, "IDLE_HZ_ENABLE") == 0) {
++        cfg->idle_hz_enable = (atoi(val) != 0);
++        return true;
++    }
++    if (strcmp(key, "IDLE_HZ") == 0) {
++        cfg->idle_hz = par_hz_clamp_int(atoi(val), 30, 240);
++        return true;
++    }
++    if (strcmp(key, "IDLE_HZ_TIMEOUT_SEC") == 0) {
++        cfg->idle_timeout_sec = par_hz_clamp_double(atof(val), 1.0, 300.0);
++        return true;
++    }
++    if (strcmp(key, "IDLE_HZ_ON_AC") == 0) {
++        cfg->idle_on_ac = (atoi(val) != 0);
++        return true;
++    }
++    if (strcmp(key, "POLL_INTERVAL") == 0) {
++        const int sec = par_hz_clamp_int(atoi(val), 1, 60);
++        cfg->poll_ms = (unsigned)sec * 1000u;
++        return true;
++    }
++    if (strcmp(key, "BAT_POLL_INTERVAL") == 0) {
++        const int sec = par_hz_clamp_int(atoi(val), 1, 60);
++        cfg->bat_poll_ms = (unsigned)sec * 1000u;
++        return true;
++    }
++    if (strcmp(key, "IDLE_WAKE_POLL_MS") == 0) {
++        cfg->idle_wake_poll_ms = par_hz_clamp_uint((unsigned)atoi(val), 50u, 2000u);
++        return true;
++    }
++    if (strcmp(key, "ASLEEP_POLL_SEC") == 0) {
++        const int sec = par_hz_clamp_int(atoi(val), 2, 120);
++        cfg->asleep_poll_ms = (unsigned)sec * 1000u;
++        return true;
++    }
++    return false;
++}
++
++static inline void par_hz_trim(char *s)
++{
++    size_t len = strlen(s);
++    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' || isspace((unsigned char)s[len - 1]))) {
++        s[--len] = '\0';
++    }
++}
++
++static inline bool par_hz_parse_line(ParHzConfig *cfg, const char *raw)
++{
++    if (!cfg || !raw) return false;
++    char buf[256];
++    size_t n = strlen(raw);
++    if (n >= sizeof buf) n = sizeof buf - 1;
++    memcpy(buf, raw, n);
++    buf[n] = '\0';
++
++    char *p = buf;
++    while (*p && isspace((unsigned char)*p)) p++;
++    if (*p == '\0' || *p == '#') return false;
++    char *eq = strchr(p, '=');
++    if (!eq) return false;
++    *eq = '\0';
++    char *key = p;
++    char *val = eq + 1;
++    par_hz_trim(key);
++    while (*val && isspace((unsigned char)*val)) val++;
++    char *hash = strchr(val, '#');
++    if (hash) *hash = '\0';
++    par_hz_trim(val);
++    size_t vlen = strlen(val);
++    if (vlen >= 2 && ((val[0] == '"' && val[vlen - 1] == '"') || (val[0] == '\'' && val[vlen - 1] == '\''))) {
++        val[vlen - 1] = '\0';
++        val++;
++    }
++    return par_hz_apply_kv(cfg, key, val);
++}
++
++static inline ParHzDecision par_hz_decide(const ParHzConfig *cfg, const ParHzInput *in)
++{
++    ParHzDecision d = {0, 2000u, false};
++    if (!cfg || !in) return d;
++
++    const unsigned basePollMs = par_hz_clamp_uint(cfg->poll_ms, 250u, 60000u);
++    const unsigned pollMs = (!in->external_power && cfg->bat_poll_ms >= 250u)
++                                ? par_hz_clamp_uint(cfg->bat_poll_ms, 250u, 60000u)
++                                : basePollMs;
++    const unsigned wakeMs = par_hz_clamp_uint(cfg->idle_wake_poll_ms, 50u, pollMs);
++    const unsigned asleepMs = par_hz_clamp_uint(cfg->asleep_poll_ms, pollMs, 120000u);
++
++    if (in->manual_paused) {
++        d.target_hz = 0;
++        d.next_sleep_ms = pollMs;
++        return d;
++    }
++    if (in->display_asleep) {
++        d.target_hz = 0;
++        d.next_sleep_ms = asleepMs;
++        return d;
++    }
++
++    const int baseHz = in->low_power_mode
++                           ? par_hz_clamp_int(cfg->lpm_hz, 30, 240)
++                           : (in->external_power ? par_hz_clamp_int(cfg->ac_hz, 30, 240)
++                                                 : par_hz_clamp_int(cfg->bat_quiet_hz, 30, 240));
++    const int idleHz = par_hz_clamp_int(cfg->idle_hz, 30, 240);
++    const bool idleAllowed = cfg->idle_hz_enable && (!in->external_power || cfg->idle_on_ac) &&
++                             (idleHz < baseHz) && (in->hid_idle_sec >= 0.0);
++
++    if (!idleAllowed) {
++        d.target_hz = baseHz;
++        d.next_sleep_ms = pollMs;
++        return d;
++    }
++
++    const double timeoutSec = par_hz_clamp_double(cfg->idle_timeout_sec, 1.0, 300.0);
++    if (in->hid_idle_sec >= timeoutSec) {
++        d.target_hz = idleHz;
++        d.is_idle_dropped = true;
++        d.next_sleep_ms = wakeMs;
++        return d;
++    }
++
++    d.target_hz = baseHz;
++    d.is_idle_dropped = false;
++    const double remainMs = ceil((timeoutSec - in->hid_idle_sec) * 1000.0);
++    if (remainMs <= (double)wakeMs) {
++        d.next_sleep_ms = wakeMs;
++    } else if (remainMs < (double)pollMs) {
++        d.next_sleep_ms = (unsigned)remainMs;
++    } else {
++        d.next_sleep_ms = pollMs;
++    }
++    return d;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m b/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m
+index 048f813..55eaaf0 100644
+--- a/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m
++++ b/xnu-kit/drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m
+@@ -32,6 +32,8 @@
+ #include <CoreGraphics/CoreGraphics.h>
+ #include <IOKit/IOKitLib.h>
+ #include <IOKit/IOMessage.h>
++#include <IOKit/ps/IOPowerSources.h>
++#include <IOKit/ps/IOPSKeys.h>
+ #include <dispatch/dispatch.h>
+ #include <dlfcn.h>
+ #include <math.h>
+@@ -44,10 +46,12 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+ #include <sys/sysctl.h>
+ #include <time.h>
+ #include <unistd.h>
+ #include "AutoRotate.h"
++#include "HzPolicy.h"
+ #include "TouchRotation.h"
+ 
+ #define APP "org.baldur.sm8750-rotated"
+@@ -311,6 +315,9 @@ static void preserveDisplayMode(CGDirectDisplayID d, CGDisplayModeRef previous,
+     CFRelease(modes);
+ }
+ 
++static int gHzRotating;
++static void hzTick(void);
++
+ static int applyRotation(CGDirectDisplayID d, int degrees, char *why, size_t cap)
+ {
+     if (!gMp.ready) {
+@@ -327,6 +334,7 @@ static int applyRotation(CGDirectDisplayID d, int degrees, char *why, size_t cap
+         return 0;
+     }
+     const int before = degreesShown(d);
++    gHzRotating = 1;
+     CGDisplayFadeReservationToken fadeTok = kCGDisplayFadeReservationInvalidToken;
+     // Not on the first rotation: right after the login a black display that has to come back is one thing more that can go wrong.
+     static int rotatedBefore;
+@@ -352,6 +360,7 @@ static int applyRotation(CGDirectDisplayID d, int degrees, char *why, size_t cap
+         CGDisplayFade(fadeTok, 0.16f, kCGDisplayBlendSolidColor, kCGDisplayBlendNormal, 0.0f, 0.0f, 0.0f, false);
+         CGReleaseDisplayFadeReservation(fadeTok);
+     }
++    gHzRotating = 0;
+     snprintf(why, cap, "asked");
+     return 1;
+ }
+@@ -424,6 +433,158 @@ static int pushTouch(int degrees)
+     return 1;
+ }
+ 
++// ------------------------------------------------------------------------------------------------------------- integrated Hz auto policy
++#define HZ_POLICY_CONF "/etc/baldur_power_policy.conf"
++#define HZ_PAUSE_FILE "/tmp/baldur-hz-auto.pause"
++
++static CFRunLoopTimerRef gHzTimer;
++static ParHzConfig gHzCfg;
++static int gHzEnabled = 1, gHzLastTarget = -1;
++static time_t gHzCfgMtime;
++static int gHzCfgLoaded;
++
++static void hzReloadConfig(int force)
++{
++    struct stat st;
++    if (stat(HZ_POLICY_CONF, &st) != 0) {
++        if (!gHzCfgLoaded || force) {
++            par_hz_defaults(&gHzCfg);
++            gHzCfgMtime = 0;
++            gHzCfgLoaded = 1;
++        }
++        return;
++    }
++    if (!force && gHzCfgLoaded && st.st_mtime == gHzCfgMtime) return;
++    ParHzConfig next;
++    par_hz_defaults(&next);
++    FILE *fp = fopen(HZ_POLICY_CONF, "r");
++    if (fp) {
++        char line[256];
++        while (fgets(line, sizeof line, fp)) par_hz_parse_line(&next, line);
++        fclose(fp);
++    }
++    gHzCfg = next;
++    gHzCfgMtime = st.st_mtime;
++    gHzCfgLoaded = 1;
++    note("hz-auto config loaded: ac=%d bat=%d lpm=%d idle_en=%d idle=%d timeout=%.1fs poll=%ums bat_poll=%ums",
++         gHzCfg.ac_hz, gHzCfg.bat_quiet_hz, gHzCfg.lpm_hz, gHzCfg.idle_hz_enable ? 1 : 0,
++         gHzCfg.idle_hz, gHzCfg.idle_timeout_sec, gHzCfg.poll_ms, gHzCfg.bat_poll_ms);
++}
++
++static bool hzReadExternalPower(void)
++{
++    CFTypeRef blob = IOPSCopyPowerSourcesInfo();
++    if (!blob) return true;
++    CFStringRef type = IOPSGetProvidingPowerSourceType(blob);
++    bool onAc = true;
++    if (type && CFStringCompare(type, CFSTR(kIOPSBatteryPowerValue), 0) == kCFCompareEqualTo) {
++        onAc = false;
++    }
++    CFRelease(blob);
++    return onAc;
++}
++
++static bool hzIsManuallyPaused(void)
++{
++    if (access("/tmp/baldur_power_manual", F_OK) == 0 || access(HZ_PAUSE_FILE, F_OK) == 0) return true;
++    Boolean valid = false;
++    return CFPreferencesGetAppBooleanValue(CFSTR("HzAutoPaused"), CFSTR(APP), &valid) && valid;
++}
++
++static void hzApplyRefreshRate(CGDirectDisplayID d, int targetHz)
++{
++    if (!d || targetHz <= 0) return;
++    CGDisplayModeRef current = CGDisplayCopyDisplayMode(d);
++    if (!current) return;
++    const double curHz = CGDisplayModeGetRefreshRate(current);
++    if (fabs(curHz - (double)targetHz) < 0.5) {
++        CGDisplayModeRelease(current);
++        return;
++    }
++    const size_t w = CGDisplayModeGetWidth(current);
++    const size_t h = CGDisplayModeGetHeight(current);
++    const size_t pw = CGDisplayModeGetPixelWidth(current);
++    const size_t ph = CGDisplayModeGetPixelHeight(current);
++    CGDisplayModeRelease(current);
++
++    NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
++    CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
++    if (!modes) return;
++    CGDisplayModeRef best = NULL;
++    double bestDiff = 1e9;
++    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
++        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
++        if (CGDisplayModeGetWidth(m) != w || CGDisplayModeGetHeight(m) != h ||
++            CGDisplayModeGetPixelWidth(m) != pw || CGDisplayModeGetPixelHeight(m) != ph) continue;
++        const double diff = fabs(CGDisplayModeGetRefreshRate(m) - (double)targetHz);
++        if (diff < bestDiff) {
++            bestDiff = diff;
++            best = m;
++        }
++    }
++    if (best && bestDiff <= 1.5) {
++        CGDisplayConfigRef cfg = NULL;
++        CGError err = CGBeginDisplayConfiguration(&cfg);
++        if (err == kCGErrorSuccess) {
++            err = CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
++            if (err == kCGErrorSuccess) err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
++            else CGCancelDisplayConfiguration(cfg);
++        }
++        if (err == kCGErrorSuccess) {
++            note("hz-auto display %#x refresh %.0f -> %.0f Hz (target %d)",
++                 d, curHz, CGDisplayModeGetRefreshRate(best), targetHz);
++        } else {
++            os_log_error(gLog, "hz-auto mode switch to %d Hz failed (%d)", targetHz, err);
++        }
++    }
++    CFRelease(modes);
++}
++
++static void hzTick(void)
++{
++    @autoreleasepool {
++        if (!gRunning || !gHzEnabled) {
++            if (gHzTimer) CFRunLoopTimerSetNextFireDate(gHzTimer, CFAbsoluteTimeGetCurrent() + 1e9);
++            return;
++        }
++        if (gHzRotating) {
++            if (gHzTimer) CFRunLoopTimerSetNextFireDate(gHzTimer, CFAbsoluteTimeGetCurrent() + 0.25);
++            return;
++        }
++        hzReloadConfig(0);
++        const CGDirectDisplayID d = panelDisplay();
++        ParHzInput in;
++        in.external_power = hzReadExternalPower();
++        in.low_power_mode = [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? true : false;
++        in.display_asleep = (!d || CGDisplayIsAsleep(d)) ? true : false;
++        in.manual_paused = hzIsManuallyPaused();
++        in.hid_idle_sec = (gHzCfg.idle_hz_enable && !in.display_asleep)
++                              ? (double)CGEventSourceSecondsSinceLastEventType(
++                                    kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType)
++                              : -1.0;
++        const ParHzDecision dec = par_hz_decide(&gHzCfg, &in);
++        if (dec.target_hz != gHzLastTarget) {
++            note("hz-auto decision: target=%d Hz (ac=%d lpm=%d asleep=%d paused=%d idle=%.1fs next=%ums)",
++                 dec.target_hz, in.external_power ? 1 : 0, in.low_power_mode ? 1 : 0,
++                 in.display_asleep ? 1 : 0, in.manual_paused ? 1 : 0, in.hid_idle_sec, dec.next_sleep_ms);
++            gHzLastTarget = dec.target_hz;
++        }
++        if (dec.target_hz > 0 && d && onConsole() && sessionSettled()) {
++            hzApplyRefreshRate(d, dec.target_hz);
++        }
++        if (gHzTimer) {
++            const double delay = (double)dec.next_sleep_ms / 1000.0;
++            CFRunLoopTimerSetNextFireDate(gHzTimer, CFAbsoluteTimeGetCurrent() + (delay > 0.05 ? delay : 0.05));
++        }
++    }
++}
++
++static void hzPowerSourceChanged(void *ctx)
++{
++    (void)ctx;
++    hzTick();
++}
++
+ // ------------------------------------------------------------------------------------------------------------- the policy
+ static CFRunLoopTimerRef gTimer, gSensorsTimer;
+ static long gSensorsSeq = -1;
+@@ -610,6 +771,7 @@ static void reconfigured(CGDirectDisplayID display, CGDisplayChangeSummaryFlags
+         @autoreleasepool {
+             runPolicy();
+             sensorsTick();
++            hzTick();
+         }
+     }
+ }
+@@ -648,6 +810,14 @@ static void probe(void)
+     printf("  BaldurTouch: %s, %s %s\n", gTouch.service ? "found" : "not found", PAT_PROPERTY,
+            readNumber(gTouch.service, PAT_PROPERTY, &v) ? (v == 0 ? "0" : v == 90 ? "90" : v == 180 ? "180" : v == 270 ? "270" : "?") : "absent");
+     printf("  session on the console: %d; rotation lock (preference Locked): %d\n", onConsole(), gAgent.locked);
++    hzReloadConfig(1);
++    CGDisplayModeRef mode = d ? CGDisplayCopyDisplayMode(d) : NULL;
++    const double curHz = mode ? CGDisplayModeGetRefreshRate(mode) : 0.0;
++    if (mode) CGDisplayModeRelease(mode);
++    printf("  hz-auto: enabled %d, ac %d, lpm %d, paused %d, cur %.0f Hz, cfg ac=%d bat=%d lpm=%d idle=%d(%dHz/%.1fs)\n",
++           gHzEnabled, hzReadExternalPower() ? 1 : 0, [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? 1 : 0,
++           hzIsManuallyPaused() ? 1 : 0, curHz, gHzCfg.ac_hz, gHzCfg.bat_quiet_hz, gHzCfg.lpm_hz,
++           gHzCfg.idle_hz_enable ? 1 : 0, gHzCfg.idle_hz, gHzCfg.idle_timeout_sec);
+ }
+ 
+ static int setOnce(int degrees, int touch)
+@@ -734,26 +904,50 @@ int main(int argc, char **argv)
+             sensorsTick();
+         });
+         CFRunLoopAddTimer(CFRunLoopGetMain(), gSensorsTimer, kCFRunLoopDefaultMode);
++        gHzEnabled = (int)bootNumber("sm8750-rotate-hz", 1, 0, 1);
++        hzReloadConfig(1);
++        gHzTimer = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0, ^(CFRunLoopTimerRef t) {
++            (void)t;
++            hzTick();
++        });
++        CFRunLoopAddTimer(CFRunLoopGetMain(), gHzTimer, kCFRunLoopDefaultMode);
++        CFRunLoopSourceRef psSrc = IOPSNotificationCreateRunLoopSource(hzPowerSourceChanged, NULL);
++        if (psSrc) {
++            CFRunLoopAddSource(CFRunLoopGetMain(), psSrc, kCFRunLoopDefaultMode);
++            CFRelease(psSrc);
++        }
++        [[NSNotificationCenter defaultCenter] addObserverForName:NSProcessInfoPowerStateDidChangeNotification
++                                                          object:nil
++                                                           queue:[NSOperationQueue mainQueue]
++                                                      usingBlock:^(NSNotification *n) {
++            (void)n;
++            hzTick();
++        }];
+         CGDisplayRegisterReconfigurationCallback(reconfigured, NULL);
+         signal(SIGHUP, SIG_IGN);
+         dispatch_source_t hup = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGHUP, 0, dispatch_get_main_queue());
+         dispatch_source_set_event_handler(hup, ^{
+             reloadPrefs();
++            hzReloadConfig(1);
+             readInputs();
+             runPolicy();
++            hzTick();
+         });
+         dispatch_resume(hup);
+         int token = 0;
+         notify_register_dispatch(PREFS_NOTIFICATION, &token, dispatch_get_main_queue(), ^(int t) {
+             (void)t;
+             reloadPrefs();
++            hzReloadConfig(1);
+             readInputs();
+             runPolicy();
++            hzTick();
+         });
+         gRunning = 1;
+         readInputs();
+         runPolicy();
+         sensorsTick();
++        hzTick();
+         CFRunLoopRun();
+     }
+     return 0;
+diff --git a/xnu-kit/drivers/soc/sensors/Sm8750Rotate/tests/hz_policy_host.c b/xnu-kit/drivers/soc/sensors/Sm8750Rotate/tests/hz_policy_host.c
+new file mode 100644
+index 0000000..3559052
+--- /dev/null
++++ b/xnu-kit/drivers/soc/sensors/Sm8750Rotate/tests/hz_policy_host.c
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for Sm8750Rotate/HzPolicy.h (AC/Battery/LPM, BAT_POLL_INTERVAL,
++// manual pause, display sleep, HID-idle backoff, config parsing).
++#include <assert.h>
++#include <math.h>
++#include <stdio.h>
++#include "../HzPolicy.h"
++
++static void testDefaultsAndPowerModes(void)
++{
++    ParHzConfig cfg;
++    par_hz_defaults(&cfg);
++    assert(cfg.ac_hz == 165);
++    assert(cfg.bat_quiet_hz == 120);
++    assert(cfg.lpm_hz == 120);
++    assert(!cfg.idle_hz_enable);
++    assert(cfg.poll_ms == 2000u);
++    assert(cfg.bat_poll_ms == 0u);
++    assert(cfg.asleep_poll_ms == 10000u);
++
++    ParHzInput in = {.external_power = true, .low_power_mode = false, .display_asleep = false, .manual_paused = false, .hid_idle_sec = 0.0};
++    ParHzDecision d = par_hz_decide(&cfg, &in);
++    assert(d.target_hz == 165 && !d.is_idle_dropped && d.next_sleep_ms == 2000u);
++
++    in.external_power = false;
++    d = par_hz_decide(&cfg, &in);
++    assert(d.target_hz == 120 && !d.is_idle_dropped && d.next_sleep_ms == 2000u);
++
++    cfg.lpm_hz = 60;
++    in.external_power = true;
++    in.low_power_mode = true;
++    d = par_hz_decide(&cfg, &in);
++    assert(d.target_hz == 60 && !d.is_idle_dropped);
++}
++
++static void testConfigParsingAndBatPoll(void)
++{
++    ParHzConfig cfg;
++    par_hz_defaults(&cfg);
++    assert(!par_hz_parse_line(&cfg, "# comment"));
++    assert(!par_hz_parse_line(&cfg, "   "));
++    assert(par_hz_parse_line(&cfg, "AC_HZ=165 # full rate"));
++    assert(par_hz_parse_line(&cfg, "BAT_QUIET_HZ=\"90\""));
++    assert(par_hz_parse_line(&cfg, "LPM_HZ='60'"));
++    assert(par_hz_parse_line(&cfg, "POLL_INTERVAL=3"));
++    assert(par_hz_parse_line(&cfg, "BAT_POLL_INTERVAL=5"));
++    assert(par_hz_parse_line(&cfg, "ASLEEP_POLL_SEC=15"));
++    assert(par_hz_parse_line(&cfg, "IDLE_HZ_ENABLE=1"));
++    assert(par_hz_parse_line(&cfg, "IDLE_HZ=60"));
++    assert(par_hz_parse_line(&cfg, "IDLE_HZ_TIMEOUT_SEC=4.5"));
++    assert(par_hz_parse_line(&cfg, "IDLE_HZ_ON_AC=0"));
++    assert(par_hz_parse_line(&cfg, "IDLE_WAKE_POLL_MS=200"));
++    assert(!par_hz_parse_line(&cfg, "UNKNOWN_KEY=123"));
++
++    assert(cfg.ac_hz == 165);
++    assert(cfg.bat_quiet_hz == 90);
++    assert(cfg.lpm_hz == 60);
++    assert(cfg.poll_ms == 3000u);
++    assert(cfg.bat_poll_ms == 5000u);
++    assert(cfg.asleep_poll_ms == 15000u);
++    assert(cfg.idle_hz_enable);
++    assert(cfg.idle_hz == 60);
++    assert(fabs(cfg.idle_timeout_sec - 4.5) < 1e-6);
++    assert(!cfg.idle_on_ac);
++    assert(cfg.idle_wake_poll_ms == 200u);
++
++    // Battery uses BAT_POLL_INTERVAL (5000ms); AC uses POLL_INTERVAL (3000ms).
++    ParHzInput in = {.external_power = true, .hid_idle_sec = 10.0};
++    ParHzDecision d = par_hz_decide(&cfg, &in);
++    assert(d.target_hz == 165 && !d.is_idle_dropped && d.next_sleep_ms == 3000u);
++
++    in.external_power = false;
++    in.hid_idle_sec = 0.0;
++    d = par_hz_decide(&cfg, &in);
++    assert(d.target_hz == 90 && !d.is_idle_dropped && d.next_sleep_ms == 4500u);
++
++    in.hid_idle_sec = 4.6;
++    d = par_hz_decide(&cfg, &in);
++    assert(d.target_hz == 60 && d.is_idle_dropped && d.next_sleep_ms == 200u);
++}
++
++static void testPauseAndDisplaySleep(void)
++{
++    ParHzConfig cfg;
++    par_hz_defaults(&cfg);
++    cfg.bat_poll_ms = 4000u;
++    cfg.asleep_poll_ms = 12000u;
++
++    ParHzInput in = {.external_power = false, .manual_paused = true, .display_asleep = false, .hid_idle_sec = 10.0};
++    ParHzDecision d = par_hz_decide(&cfg, &in);
++    assert(d.target_hz == 0 && d.next_sleep_ms == 4000u);
++
++    in.manual_paused = false;
++    in.display_asleep = true;
++    d = par_hz_decide(&cfg, &in);
++    assert(d.target_hz == 0 && d.next_sleep_ms == 12000u);
++}
++
++int main(void)
++{
++    testDefaultsAndPowerModes();
++    testConfigParsingAndBatPoll();
++    testPauseAndDisplaySleep();
++    puts("hz_policy_host: all checks passed");
++    return 0;
++}

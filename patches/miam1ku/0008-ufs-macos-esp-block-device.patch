@@ -125,7 +125,7 @@ index 2eb5b8c..970f42c 100644
    ram->joinPower();   // UniXNU-piano: native-ufs-suspend=1 with the store open read-write (PowerHold.h); else nothing
    ram->registerService();
 diff --git a/xnu-kit/drivers/soc/ufs/Baldur.h b/xnu-kit/drivers/soc/ufs/Baldur.h
-index 2a06322..aa461e5 100644
+index e3be8fc..029abd0 100644
 --- a/xnu-kit/drivers/soc/ufs/Baldur.h
 +++ b/xnu-kit/drivers/soc/ufs/Baldur.h
 @@ -42,4 +42,6 @@ constexpr unsigned kUfsStream = 0x60;
@@ -136,10 +136,10 @@ index 2a06322..aa461e5 100644
 +constexpr char kEspName[] = "macos_esp";
  #endif
 diff --git a/xnu-kit/drivers/soc/ufs/NativeUfs.cpp b/xnu-kit/drivers/soc/ufs/NativeUfs.cpp
-index 209861f..b0bf419 100644
+index 3a9a8c2..79c876e 100644
 --- a/xnu-kit/drivers/soc/ufs/NativeUfs.cpp
 +++ b/xnu-kit/drivers/soc/ufs/NativeUfs.cpp
-@@ -1367,6 +1367,15 @@ static unsigned storeMode (void)
+@@ -1372,6 +1372,15 @@ static unsigned storeMode (void)
    }
    return static_cast<unsigned> (cached);
  }
@@ -155,7 +155,7 @@ index 209861f..b0bf419 100644
  }
  
  extern "C" unsigned native_ufs_store_mode (void) { return storeMode (); }
-@@ -1555,6 +1564,45 @@ extern "C" int native_ufs_store_sync (void)
+@@ -1558,6 +1567,45 @@ extern "C" int native_ufs_store_sync (void)
    return ok;
  }
  
@@ -201,19 +201,11 @@ index 209861f..b0bf419 100644
  // Unmap of the store's freed pages (RootUnmap.h). native_ufs_store_unmap_open asks LUN 0, once the window is open read-write, what
  // Linux's sd asks it: READ CAPACITY(16), the Block Limits and the Logical Block Provisioning VPD pages. When the LU supports UNMAP
  // it returns 1 with the blocks per command in *maxBlocks, and native_ufs_store_unmap may then unmap the window's blocks from `floor`
-@@ -2393,6 +2441,7 @@ bool NativeUfs::startRoot (IOService *provider)
-   publishUnitSeed (layout);
-   native_ufs_root_step = 3;
-   gAllowedData = layout.macos;
-+  if (layout.esp.first && espMode () == 1) gAllowedEsp = layout.esp;   // native-ufs-esp=1 arms the macos_esp window
-   gStoreGeometry = { layout.gptEntriesLba, layout.gptHeaderCrc, layout.gptEntriesCrc, layout.gptEntryCount };
-   if (!IOService::start (provider)) {
-     rootDiagnosticFailure ("IOService start failed");
 diff --git a/xnu-kit/drivers/soc/ufs/RootCommands.h b/xnu-kit/drivers/soc/ufs/RootCommands.h
-index a084713..8d98ada 100644
+index 91b3a6e..3d673b7 100644
 --- a/xnu-kit/drivers/soc/ufs/RootCommands.h
 +++ b/xnu-kit/drivers/soc/ufs/RootCommands.h
-@@ -108,6 +108,7 @@ struct PartitionRange {
+@@ -121,6 +121,7 @@ struct PartitionRange {
  // Published only after the complete LUN 0 GPT has been validated and its macos partition found.
  static PartitionRange gAllowedData;
  static PartitionRange gAllowedDiag;
@@ -221,7 +213,15 @@ index a084713..8d98ada 100644
  static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
  // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
  static uint64_t gStoreUnmapFloor;
-@@ -155,14 +156,14 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
+@@ -128,6 +129,7 @@ static uint64_t gStoreUnmapFloor;
+ static bool gLun4GptWriteArmed = false;
+ static baldur_slot::Lun4WriteRanges gLun4GptRanges = {};
+ static unsigned storeMode ();
++static unsigned espMode ();
+ 
+ static bool hostLun4GptWriteArm (const baldur_slot::Lun4WriteRanges &ranges)
+ {
+@@ -168,14 +170,14 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
            !baldur_slot::lun4WriteAllowed (armed, gLun4GptRanges, lba, blocks)) {
          return kIOReturnNotWritable;
        }
@@ -238,7 +238,7 @@ index a084713..8d98ada 100644
            !ufsUnmapAllowed (cdb, slot.data, dataBytes, gStoreRegionFirst + gStoreUnmapFloor, gStoreRegionFirst + gStoreRegionBlocks,
                              &lba, &blocks) ||
            !gAllowedData.contains (lba, blocks)) return kIOReturnNotWritable;
-@@ -170,11 +171,12 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
+@@ -183,11 +185,12 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
        const uint64_t lba = (uint32_t (cdb[2]) << 24) | (uint32_t (cdb[3]) << 16) |
                             (uint32_t (cdb[4]) << 8) | cdb[5];
        const uint32_t blocks = (uint32_t (cdb[7]) << 8) | cdb[8];
@@ -249,31 +249,32 @@ index a084713..8d98ada 100644
 -      const bool inDiag = gAllowedDiag.contains (lba, blocks);
 -      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || !(inStore || inDiag)) return kIOReturnNotWritable;
 +      const bool inDiag = storeMode () == 2 && gAllowedDiag.contains (lba, blocks);
-+      const bool inEsp = gAllowedEsp.contains (lba, blocks);   // macos_esp: GA in the GPT name, no store window needed
++      const bool inEsp = espMode () == 1 && gAllowedEsp.contains (lba, blocks);   // macos_esp: GPT name + native-ufs-esp=1
 +      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || !(inStore || inDiag || inEsp)) return kIOReturnNotWritable;
      }
  #else
      return kIOReturnNotWritable;
-@@ -777,7 +779,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+@@ -839,7 +842,8 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
    return kIOReturnNotWritable;
  #else
-   if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
+   if (!src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
 -      !(gAllowedData.contains (lba, blocks) || gAllowedDiag.contains (lba, blocks))) {
-+      !(gAllowedData.contains (lba, blocks) || gAllowedDiag.contains (lba, blocks) || gAllowedEsp.contains (lba, blocks))) {
++      !(gAllowedData.contains (lba, blocks) || gAllowedDiag.contains (lba, blocks) ||
++        (espMode () == 1 && gAllowedEsp.contains (lba, blocks)))) {
      return kIOReturnBadArgument;
    }
-   bool pooled;
-@@ -998,7 +1000,7 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
+   if (blocks > kDataMax / 4096) {
+@@ -1053,7 +1057,7 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
  #if !NATIVE_UFS_DATA_WRITES
      return kIOReturnNotWritable;
  #else
 -    if (!gAllowedData.contains (lba, blocks)) return kIOReturnNotWritable;
-+    if (!gAllowedData.contains (lba, blocks) && !gAllowedEsp.contains (lba, blocks)) return kIOReturnNotWritable;
++    if (!gAllowedData.contains (lba, blocks) && !(espMode () == 1 && gAllowedEsp.contains (lba, blocks))) return kIOReturnNotWritable;
  #endif
    }
    const uint32_t dataBytes = blocks * 4096U;
 diff --git a/xnu-kit/drivers/soc/ufs/RootLayout.h b/xnu-kit/drivers/soc/ufs/RootLayout.h
-index 47e9ce3..dbd0c59 100644
+index 7126a4b..0df0168 100644
 --- a/xnu-kit/drivers/soc/ufs/RootLayout.h
 +++ b/xnu-kit/drivers/soc/ufs/RootLayout.h
 @@ -6,9 +6,11 @@
@@ -285,10 +286,10 @@ index 47e9ce3..dbd0c59 100644
    uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
    uint8_t macosGuid[16];                  // UniquePartitionGUID, as stored (BaldurUnitSeed.h)
 +  uint8_t espGuid[16];                    // UniquePartitionGUID of macos_esp, as stored
+   PartitionRange diagnostic;             // optional write window on macos_nvram
  };
  
- // UniXNU-piano: allocated in NativeUfs::start (k27 links native kexts into gaps of the kernel collection, where a 128 KiB
-@@ -121,6 +123,16 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
+@@ -142,6 +144,16 @@ static bool findStoreLayout (StoreLayout *layout, const char **why, IOReturn &re
      IOLog ("NativeUfs: GPT LUN0 entry=%u name=%s type=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x first=%llu last=%llu\n",
             index + 1, label, le32 (entry), entry[4] | (entry[5] << 8), entry[6] | (entry[7] << 8),
             entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14], entry[15], entryFirst, entryLast);
@@ -305,11 +306,64 @@ index 47e9ce3..dbd0c59 100644
      if (memcmp (entry, apfs, sizeof (apfs)) || strcmp (label, kMacosName)) continue;
      if (layout->macos.first) {
        *why = "duplicate macos partition";
+@@ -191,6 +203,7 @@ static RootTransport rootCheckTransport (Queue &queue, Port &port, const StoreLa
+   if (usable && !pending && layout) {
+     gAllowedData = layout->macos;
+     gAllowedDiag = layout->diagnostic;
++    gAllowedEsp = layout->esp;
+     gStoreGeometry = { layout->gptEntriesLba, layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
+     __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
+     __atomic_store_n (&gRootOutcome, 1, __ATOMIC_RELEASE);
+diff --git a/xnu-kit/drivers/soc/ufs/tests/coherent_dma_host.cpp b/xnu-kit/drivers/soc/ufs/tests/coherent_dma_host.cpp
+index 4329ef4..e72aa67 100644
+--- a/xnu-kit/drivers/soc/ufs/tests/coherent_dma_host.cpp
++++ b/xnu-kit/drivers/soc/ufs/tests/coherent_dma_host.cpp
+@@ -166,6 +166,7 @@ static void hostDmaCleanPhys (const struct UfsPrd *, unsigned) {}
+ static void hostDmaCivacPhys (const struct UfsPrd *, unsigned) {}
+ static void hostDmaInvalPhys (const struct UfsPrd *, unsigned) {}
+ static unsigned storeMode (void) { return 2; }
++static unsigned espMode (void) { return 0; }
+ 
+ static void hostAhitLock () { assert (!gAhitLocked); gAhitLocked = true; }
+ static void hostAhitUnlock () { assert (gAhitLocked); gAhitLocked = false; }
+diff --git a/xnu-kit/drivers/soc/ufs/tests/command_faults.h b/xnu-kit/drivers/soc/ufs/tests/command_faults.h
+index 8640b6f..4ee5e3b 100644
+--- a/xnu-kit/drivers/soc/ufs/tests/command_faults.h
++++ b/xnu-kit/drivers/soc/ufs/tests/command_faults.h
+@@ -176,6 +176,7 @@ static void hostDmaCleanPhys (const UfsPrd *, unsigned) {}
+ static void hostDmaCivacPhys (const UfsPrd *, unsigned) {}
+ static void hostDmaInvalPhys (const UfsPrd *, unsigned) {}
+ static unsigned storeMode () { return 2; }
++static unsigned espMode () { return 0; }
+ 
+ #include "../RootCommands.h"
+ 
+diff --git a/xnu-kit/drivers/soc/ufs/tests/root_power_ahit.cpp b/xnu-kit/drivers/soc/ufs/tests/root_power_ahit.cpp
+index 7a3debc..0e96c68 100644
+--- a/xnu-kit/drivers/soc/ufs/tests/root_power_ahit.cpp
++++ b/xnu-kit/drivers/soc/ufs/tests/root_power_ahit.cpp
+@@ -457,6 +457,7 @@ struct UfsSlot;
+ struct UfsPrd;
+ bool writableStore = false;
+ static unsigned storeMode () { return writableStore ? 2 : 0; }
++static unsigned espMode () { return 0; }
+ uint64_t gDmaLimit = UINT64_MAX;
+ void cacheCivac (const void *, size_t) {}
+ void cacheClean (const void *, size_t) {}
 diff --git a/xnu-kit/drivers/soc/ufs/tests/root_publication.cpp b/xnu-kit/drivers/soc/ufs/tests/root_publication.cpp
-index 4ac9f97..7d6c955 100644
+index bd2c1a4..ec9de61 100644
 --- a/xnu-kit/drivers/soc/ufs/tests/root_publication.cpp
 +++ b/xnu-kit/drivers/soc/ufs/tests/root_publication.cpp
-@@ -151,6 +151,8 @@ void testTabletLayout ()
+@@ -20,7 +20,7 @@ namespace {
+ using IOReturn = int;
+ constexpr IOReturn kIOReturnSuccess = 0, kIOReturnIOError = 1;
+ struct PartitionRange { uint64_t first, last; };
+-PartitionRange gAllowedData, gAllowedDiag;
++PartitionRange gAllowedData, gAllowedDiag, gAllowedEsp;
+ UfsRootDiagnostics gRootDiagnostic;
+ struct IOLock { bool held = false; } gHostLock, gIrqLock, gTimeoutLock;
+ void IOLockLock (IOLock *lock) { assert (!lock->held); lock->held = true; }
+@@ -289,6 +289,8 @@ void testTabletLayout ()
    assert (gLogLines - lines == gpt.parts.size ());  // one console line per used entry
    assert (found.layout.macos.first == 98254848 && found.layout.macos.last == 124196858);
    assert (gRootDiagnostic.first == 98254848 && gRootDiagnostic.last == 124196858);
@@ -318,7 +372,7 @@ index 4ac9f97..7d6c955 100644
    // The persistent store compares these GPT facts before and after it writes.
    assert (found.layout.gptEntriesLba == 2 && found.layout.gptEntryCount == 128);
    assert (found.layout.gptHeaderCrc == le32 (gBlocks[1].data () + 16));
-@@ -191,6 +193,23 @@ void testNoSystemDisk ()
+@@ -329,6 +331,23 @@ void testNoSystemDisk ()
    assert (refused (gpt, "no macos partition"));
  }
  
@@ -342,7 +396,16 @@ index 4ac9f97..7d6c955 100644
  void testEntryCount ()
  {
    // Every entry of the declared count is searched, in each of the four entry blocks.
-@@ -304,10 +323,12 @@ int main ()
+@@ -499,7 +518,7 @@ void testPublication (FaultTime fault, bool recovered, bool corruptGpt = false,
+   gRootOutcome = 0;
+   gLayoutReady = false;
+   gStoreGeometry = {};
+-  gAllowedData = gAllowedDiag = {};
++  gAllowedData = gAllowedDiag = gAllowedEsp = {};
+   native_ufs_root_failure = nullptr;
+   gRootDiagnosticEnabled = detailed;
+   gCompleteRead = completeRootRead;
+@@ -680,10 +699,12 @@ int main ()
    assert (rootCrc32 (reinterpret_cast<const uint8_t *> ("123456789"), 9) == 0xcbf43926U);
    assert (crc32 (reinterpret_cast<const uint8_t *> ("123456789"), 9) == 0xcbf43926U);
    assert (!strcmp (kMacosName, "macos"));

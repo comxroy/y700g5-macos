@@ -1,7 +1,8 @@
 diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
+index 33b52fc..ddbea85 100644
 --- a/tools/baldur-osk/baldur-osk.m
 +++ b/tools/baldur-osk/baldur-osk.m
-@@ -652,7 +652,11 @@
+@@ -1347,7 +1347,11 @@ - (void)drawRect:(NSRect)dirtyRect {
  // -----------------------------------------------------------------------------
  @interface BaldurOskApp : NSObject <NSApplicationDelegate, BaldurControlCenterDelegate>
  - (BOOL)isSystemScreenLocked;
@@ -12,8 +13,8 @@ diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
 +- (void)sendHidAppleFnDown:(BOOL)down;
  - (BOOL)autoPopupEnabled;
  - (void)toggleAutoPopupFromKeyboard;
- @end
-@@ -755,12 +759,94 @@
+ - (void)ccOpenOskSettings;
+@@ -1458,12 +1462,94 @@ BOOL juniorInsertTrialVoice(NSString *text) {
      return NO;
  }
  
@@ -108,7 +109,7 @@ diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
          }
          CFRelease(ev);
      });
-@@ -1902,6 +1988,7 @@
+@@ -2621,6 +2707,7 @@ - (void)ccSelectVoiceKeyMode:(int)mode {
      if (mode < 0 || mode > 2) mode = 0;
      _voiceKeyMode = mode;
      [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:@"BaldurOskVoiceModeV1"];
@@ -116,7 +117,7 @@ diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
      [self refreshControlCenter];
      NSString *sub = (mode == 1) ? @"点击直接发送 F5 听写键"
                    : ((mode == 2) ? @"按住发送内核硬件 Fn 键" : @"短按系统听写 · 长按微信 Fn");
-@@ -2043,10 +2130,26 @@
+@@ -2762,12 +2849,28 @@ - (BOOL)isSystemScreenLocked {
      return _systemScreenLocked;
  }
  
@@ -128,8 +129,8 @@ diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
      if (!_hid || !_hid.connected) return NO;
      [_hid sendMods:mods key:usage];
      return YES;
-+}
-+
+ }
+ 
 +- (int)voiceKeyMode {
 +    return _voiceKeyMode;
 +}
@@ -140,10 +141,12 @@ diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
 +
 +- (void)sendHidAppleFnDown:(BOOL)down {
 +    if (_hid && _hid.connected) [_hid sendAppleFnDown:down];
- }
- 
++}
++
  - (BOOL)autoPopupEnabled {
-@@ -2642,7 +2745,9 @@
+     return _autoPopupEnabled;
+ }
+@@ -3257,7 +3360,9 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
      }
  
      _hid = [[BaldurHidKbd alloc] init];
@@ -155,12 +158,13 @@ diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
      baldurKeysPrepare(^{
          BaldurOskApp *s = weakSelf;
 diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.h b/tools/baldur-osk/touchkeys/BaldurKeys.h
+index fc87834..c742410 100644
 --- a/tools/baldur-osk/touchkeys/BaldurKeys.h
 +++ b/tools/baldur-osk/touchkeys/BaldurKeys.h
-@@ -11,6 +11,11 @@
- NSString *baldurVoiceModelFolder(void);
+@@ -12,6 +12,11 @@ NSString *baldurVoiceModelFolder(void);
  bool baldurVoiceModelAvailable(void);
  void baldurPromptInstallVoiceModel(void);
+ void baldurOpenOskSettings(void);
 +bool baldurPasteTextZeroTcc(NSString *text);
 +int baldurVoiceKeyMode(void);
 +void baldurVoiceKeyDictationTap(void);
@@ -170,9 +174,10 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.h b/tools/baldur-osk/touchkey
  bool baldurKeysFloating(void);
  bool baldurKeysNine(void);
 diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkeys/BaldurKeys.m
+index 72b0f6a..218381f 100644
 --- a/tools/baldur-osk/touchkeys/BaldurKeys.m
 +++ b/tools/baldur-osk/touchkeys/BaldurKeys.m
-@@ -113,7 +113,10 @@
+@@ -113,7 +113,10 @@ static void click(int kind) {
      void (*down)(void);
  } gSystem = {postEvent, order, asciiLayout, secureInput, screenArea, click, baldurLocked, baldurLockKey, NULL, baldurLiftGive, baldurLiftDown};
  static void feel(int kind) { if (gSystem.click) gSystem.click(kind); }
@@ -184,7 +189,7 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
  static bool dockedAtTop(void) { return NSMinY(gPanel.frame) > NSMidY(gSystem.screen(true)); }
  static double fromTop(double y) { return NSMaxY(gSystem.screen(true)) - y; }
  static double layerScale(void) { return gGlass.width / gSystem.screen(true).size.width; }     // rows of the display per point
-@@ -169,6 +172,14 @@
+@@ -169,6 +172,14 @@ static void stroke(uint16_t code, unsigned mods, const unichar *text, NSUInteger
  }
  void baldurKeysPicture(void) { if (!gSystem.locked()) stroke(0x14, 1u << OskShift | 1u << OskCommand, NULL, 0); }
  static void sendText(NSString *text) {      // any thread
@@ -199,7 +204,7 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
      for (NSUInteger at = 0; at < text.length;) {
          unichar piece[20];
          const unichar first = [text characterAtIndex:at];
-@@ -275,7 +286,81 @@
+@@ -275,7 +286,81 @@ static void symbol(NSString *name, double size, NSColor *color, double x, double
  }
  
  static void clip(OskRect r, double radius, void (^draw)(void));
@@ -281,25 +286,25 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
  static NSString *symbolOf(const OskKey *k) {
      switch (k->kind) {
          case OskDelete: return @"delete.left";
-@@ -439,7 +524,7 @@
+@@ -439,7 +524,7 @@ static void drawMenu(void) {
      [NSGraphicsContext restoreGraphicsState];
      NSString *const names[MenuRows] = {say(@"Pinyin, 26 keys", @"拼音 26键"), say(@"Pinyin, 9 keys", @"拼音 九宫格"),
          @"English",
 -        baldurVoiceModelAvailable() ? say(@"Voice input", @"语音输入") : say(@"Voice (Install)", @"语音(下载模型)"),
 +        baldurVoiceModelAvailable() ? say(@"Voice input", @"语音输入") : say(@"Voice bar", @"语音栏"),
-         say(@"Auto-show", @"自动弹出")};
+         say(@"Auto-show", @"自动弹出"),
+         say(@"Keyboard Settings…", @"键盘与语音设置…")};
      const int now = !gChinese ? 2 : gNine ? 1 : 0;
-     for (int i = 0; i < MenuRows; ++i) {
-@@ -448,7 +533,7 @@
-         [names[i] drawAtPoint:NSMakePoint(m.x + 44, NSMidY(row) - 12) withAttributes:look(18, ink(), 0)];
+@@ -449,7 +534,7 @@ static void drawMenu(void) {
+         [names[i] drawAtPoint:NSMakePoint(m.x + 44, NSMidY(row) - 11) withAttributes:look(17, ink(), 0)];
          if (i == now) symbol(@"checkmark", 15, ink(), m.x + 24, NSMidY(row));
          if(i==MenuVoice || i==MenuAutoPopup){
 -            const bool on=i==MenuVoice ? voiceActive() : juniorAutoPopupEnabled();
 +            const bool on=i==MenuVoice ? voiceRowVisible() : juniorAutoPopupEnabled();
              fill(NSMakeRect(m.x+14,row.origin.y,m.w-28,1),0,shade(0xdcdde2,0x555557));
-             symbol(i==MenuVoice ? @"mic.fill" : @"keyboard",16,ink(),m.x+24,NSMidY(row));
-             double x=NSMaxX(row)-59,y=NSMidY(row);
-@@ -502,7 +587,7 @@
+             symbol(i==MenuVoice ? @"mic.fill" : @"keyboard",15,ink(),m.x+24,NSMidY(row));
+             double x=NSMaxX(row)-56,y=NSMidY(row);
+@@ -507,7 +592,7 @@ - (void)drawRect:(NSRect)dirty {
      if (gExpanded) drawGrid();
      else drawList();
      if (gMenu) drawMenu();
@@ -308,7 +313,7 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
      [NSGraphicsContext restoreGraphicsState];
  }
  
-@@ -529,7 +614,7 @@
+@@ -534,7 +619,7 @@ - (void)mouse:(int)phase {
  }
  - (BOOL)voicePointer:(NSEvent *)event phase:(int)phase {
      static NSUInteger held;
@@ -317,7 +322,7 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
      NSUInteger button=1UL<<event.buttonNumber;
      NSPoint local=[self convertPoint:event.locationInWindow fromView:nil];
      if(!phase){
-@@ -696,6 +781,7 @@
+@@ -701,6 +786,7 @@ static void letGo(int from, bool modifiers) {       // the fingers on the keys f
      }
  }
  static void handsOff(void) {        // the fingers that are down now do nothing until they land again
@@ -325,7 +330,7 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
      if(speech==JKListening || speech==JKPermission || speech==JKStarting)juniorCancelVoice();
      letGo(0, true);
      for (int f = 0; f < OskFingers; ++f) {
-@@ -832,7 +918,7 @@
+@@ -837,7 +923,7 @@ static void windowInstead(void) {           // the display driver does not take
  static void carryAtReference(bool preserve) {
      static unsigned turns;
      const bool lift = gShown && !gMode.nine && !gMode.floating && gGlass.width && !gSystem.locked() && wishes() &&
@@ -334,7 +339,7 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
      const Way was = gWay, to = !gShown ? NotShown : lift ? InLayer : InWindow;
      const bool waited = gWaits;
      ++gPlaces;
-@@ -858,7 +944,7 @@
+@@ -863,7 +949,7 @@ static void carryAtReference(bool preserve) {
  static void refresh(void) {         // after anything the mode depends on
      OskMode m = {.chinese = gChinese && gPinyin.usable && !gSecret, .page = gMode.page, .composing = gReading != nil};
      m.nine = m.chinese && gNine;
@@ -343,7 +348,7 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
      m.floating = (gFloating || gSystem.locked()) && !m.nine;
      m.lifts = gGlass.width && !m.nine && !m.floating;
      if (!m.chinese) m.composing = false;
-@@ -905,7 +991,7 @@
+@@ -910,7 +996,7 @@ static void checkSecret(void) {     // a password: English, no candidates, nothi
      juniorCancelVoice();
      gSecret = secret;
      if(secret)preparedInput=nil;
@@ -352,7 +357,7 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
      [gPinyin forget];
      gReading = nil;
      gMode.page = OskLetters;
-@@ -1252,7 +1338,8 @@
+@@ -1258,7 +1344,8 @@ static void lifted(int f, double x, double y, bool taken) {
              break;
          }
          case RoleVoice:
@@ -362,7 +367,7 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
              else if(speech==JKListening || speech==JKStarting)finishAudio();
              break;
          case RoleDraft: case RoleNone: case RoleIgnored: break;
-@@ -1271,9 +1358,16 @@
+@@ -1277,9 +1364,16 @@ static void contact(int f, CGPoint p, bool down, bool taken) {
      const NSRect frame = gPanel.frame;
      const double x = (p.x - NSMinX(frame)) / gUnit, y = (p.y - fromTop(NSMaxY(frame))) / gUnit;
      if (down && !was) {
@@ -381,7 +386,7 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
              if(x>=osk_voice(&gBoard).x){
                  if(speech==JKReview)commitVoice();
                  else if(speech==JKDenied){
-@@ -1318,7 +1412,7 @@
+@@ -1324,7 +1418,7 @@ static void voiceDisconnected(void *context,IOReturn result,void *sender,IOHIDDe
  static void voiceReport(void *context,IOReturn result,void *sender,IOHIDReportType type,
                          uint32_t rid,uint8_t *report,CFIndex length){
      (void)context;(void)sender;(void)type;(void)rid;
@@ -390,7 +395,7 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
      OskContact points[OskSlots];
      if(result){releaseVoiceTouch(true);return;}
      if(!voiceContacts(points,report,length))return;
-@@ -1328,7 +1422,8 @@
+@@ -1334,7 +1428,8 @@ static void voiceReport(void *context,IOReturn result,void *sender,IOHIDReportTy
          return;
      }
      if(slot<0 || !gShown || gWay!=InWindow || gWaits || !gPanel.visible || gSecret || gMenu ||
@@ -400,7 +405,15 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
         gContact[kMouse].role!=RoleNone || gContact[slot].role!=RoleNone)return;
      CGPoint p=voicePoint(points[slot]);
      NSPoint screen=NSMakePoint(p.x,fromTop(p.y));
-@@ -1458,20 +1553,17 @@
+@@ -1460,6 +1555,7 @@ void baldurKeysRecreatePanel(void) {
+ bool baldurKeysVoicePrefEnabled(void) { return gVoiceEnabled; }
+ 
+ static void teardownVoiceCapture(void) {
++    cancelHidVoice();
+     disableSpeech();
+     voiceDisconnected(NULL, 0, NULL, NULL);
+     if (voiceManager) {
+@@ -1476,30 +1572,34 @@ void baldurKeysPrepareLift(void (*fingers)(const uint8_t *, long), void (^typed)
      gTyped = [typed copy];
  }
  static void enableVoiceInput(void){
@@ -409,36 +422,57 @@ diff --git a/tools/baldur-osk/touchkeys/BaldurKeys.m b/tools/baldur-osk/touchkey
      if(!voiceManager && openVoiceScreen(voiceReport)==kIOReturnSuccess)
          IOHIDManagerRegisterDeviceRemovalCallback(voiceManager,voiceDisconnected,NULL);
 -    warmInput();
--}
--bool juniorVoiceEnabled(void){return voiceActive();}
 +    if(voiceActive())warmInput();
-+}
+ }
+ void baldurKeysSetVoicePrefEnabled(bool enabled) {
+     gVoiceEnabled = enabled;
+     [gStore setBool:gVoiceEnabled forKey:@"VoiceInputEnabled"];
+-    if (!gVoiceEnabled || !baldurVoiceModelAvailable()) {
++    if (!gVoiceEnabled) {
+         teardownVoiceCapture();
++    } else if (!baldurVoiceModelAvailable()) {
++        disableSpeech();
+     }
+     if (gShown) {
+         refresh();
+-        if (voiceActive()) enableVoiceInput();
++        if (voiceRowVisible()) enableVoiceInput();
+     }
+     if (gChanged) gChanged();
+ }
+ void baldurKeysRefreshVoice(void) {
+-    if (!voiceActive()) {
++    if (!voiceRowVisible()) {
+         teardownVoiceCapture();
++    } else if (!voiceActive()) {
++        disableSpeech();
+     }
+     if (gShown) {
+         refresh();
+-        if (voiceActive()) enableVoiceInput();
++        if (voiceRowVisible()) enableVoiceInput();
+     }
+ }
+ double baldurKeysScale(double *minOut, double *maxOut) {
+@@ -1533,12 +1633,8 @@ void baldurKeysResetGeometry(void) {
+     else gView.needsDisplay = YES;
+     if (gChanged) gChanged();
+ }
+-bool juniorVoiceEnabled(void){return voiceActive();}
 +bool juniorVoiceEnabled(void){return voiceRowVisible();}
  void juniorToggleVoice(void){
 -    if(!baldurVoiceModelAvailable()){
 -        baldurPromptInstallVoiceModel();
 -        return;
 -    }
-     gVoiceEnabled=!gVoiceEnabled;
-     [gStore setBool:gVoiceEnabled forKey:@"VoiceInputEnabled"];
-     if(!gVoiceEnabled){
-+        cancelHidVoice();
-         disableSpeech();
-         voiceDisconnected(NULL,0,NULL,NULL);
-         if(voiceManager){
-@@ -1483,7 +1575,7 @@
-     }
-     if(gShown){
-         refresh();
--        if(voiceActive())enableVoiceInput();
-+        if(voiceRowVisible())enableVoiceInput();
-     }
-     if(gChanged)gChanged();
+     baldurKeysSetVoicePrefEnabled(!gVoiceEnabled);
  }
+ void baldurKeysPrepare(void (^closed)(void), void (^changed)(void)) {
 diff --git a/tools/baldur-osk/touchkeys/Dictation.h b/tools/baldur-osk/touchkeys/Dictation.h
+index bfcee99..35840bc 100644
 --- a/tools/baldur-osk/touchkeys/Dictation.h
 +++ b/tools/baldur-osk/touchkeys/Dictation.h
-@@ -69,6 +69,7 @@
+@@ -69,6 +69,7 @@ static void stopAudio(void){
      }
  }
  void juniorCancelVoice(void){
@@ -447,9 +481,10 @@ diff --git a/tools/baldur-osk/touchkeys/Dictation.h b/tools/baldur-osk/touchkeys
      turn++;
      if(speech==JKReview && (gReading || gPinyin.busy))[gPinyin forget];
 diff --git a/tools/baldur-osk/touchkeys/Draft.h b/tools/baldur-osk/touchkeys/Draft.h
+index 1614a31..590c5a5 100644
 --- a/tools/baldur-osk/touchkeys/Draft.h
 +++ b/tools/baldur-osk/touchkeys/Draft.h
-@@ -90,6 +90,27 @@
+@@ -90,6 +90,27 @@ static void drawVoiceRow(void){
      OskRect button=osk_voice(&gBoard);
      CGFloat y=button.y+button.h/2, x=button.x+button.w/2;
      NSColor *blue=shade(0x0066db,0x0a69d8);

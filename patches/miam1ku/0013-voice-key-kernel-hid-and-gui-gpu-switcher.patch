@@ -1,5 +1,5 @@
 diff --git a/tools/baldur-osk/BaldurControlCenter.h b/tools/baldur-osk/BaldurControlCenter.h
-index 6fb4758..ac3f2ad 100644
+index 576e483..ead877c 100644
 --- a/tools/baldur-osk/BaldurControlCenter.h
 +++ b/tools/baldur-osk/BaldurControlCenter.h
 @@ -45,6 +45,9 @@
@@ -12,7 +12,7 @@ index 6fb4758..ac3f2ad 100644
  @end
  
  @implementation BaldurControlCenterState
-@@ -79,6 +82,8 @@
+@@ -80,6 +83,8 @@
  - (void)ccSelectRefreshRateHz:(int)hz;
  - (void)ccSelectScalePercent:(int)pct;
  - (void)ccSelectBypassLimitPct:(int)pct;
@@ -21,7 +21,7 @@ index 6fb4758..ac3f2ad 100644
  - (void)ccRequestRestartToAndroid;
  @end
  
-@@ -152,6 +157,9 @@ typedef enum {
+@@ -154,6 +159,9 @@ typedef enum {
      kCCActRefreshRate,
      kCCActScalePct,
      kCCActBypassLimit,
@@ -31,7 +31,7 @@ index 6fb4758..ac3f2ad 100644
      kCCActLockNowBottom,
      kCCActRestartAndroid,
  } BaldurCCActionId;
-@@ -350,10 +358,10 @@ typedef struct {
+@@ -352,10 +360,10 @@ typedef struct {
  @end
  
  @implementation BaldurCCInteractiveView {
@@ -45,7 +45,7 @@ index 6fb4758..ac3f2ad 100644
      int _cardCount;
      NSRect _trackSliderBar;
      NSRect _scrollSliderBar;
-@@ -370,7 +378,7 @@ typedef struct {
+@@ -372,7 +380,7 @@ typedef struct {
  }
  
  + (CGFloat)preferredWidth { return 344.0; }
@@ -54,7 +54,7 @@ index 6fb4758..ac3f2ad 100644
  
  - (instancetype)initWithFrame:(NSRect)frame {
      self = [super initWithFrame:frame];
-@@ -393,7 +401,7 @@ typedef struct {
+@@ -395,7 +403,7 @@ typedef struct {
  }
  
  - (void)addCard:(NSRect)r radius:(CGFloat)rad {
@@ -63,7 +63,7 @@ index 6fb4758..ac3f2ad 100644
          _cardRects[_cardCount] = r;
          _cardRadii[_cardCount] = rad;
          _cardCount++;
-@@ -401,7 +409,7 @@ typedef struct {
+@@ -403,7 +411,7 @@ typedef struct {
  }
  
  - (void)addZone:(NSRect)r action:(BaldurCCActionId)act param:(int)param {
@@ -72,7 +72,7 @@ index 6fb4758..ac3f2ad 100644
          _zones[_zoneCount++] = (BaldurCCHitZone){ r, act, param };
      }
  }
-@@ -523,7 +531,25 @@ typedef struct {
+@@ -527,7 +535,25 @@ typedef struct {
      }
      y += 56.0 + gap;
  
@@ -99,7 +99,7 @@ index 6fb4758..ac3f2ad 100644
      NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
      NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
      [self addCard:rLockNow radius:18.0];
-@@ -901,6 +927,79 @@ typedef struct {
+@@ -913,6 +939,79 @@ typedef struct {
      }
      y += 56.0 + gap;
  
@@ -179,7 +179,7 @@ index 6fb4758..ac3f2ad 100644
      // Row 9: Lock Now | Restart to Android
      NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
      NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
-@@ -983,6 +1082,9 @@ typedef struct {
+@@ -996,6 +1095,9 @@ typedef struct {
          case kCCActRefreshRate:     [self.delegate ccSelectRefreshRateHz:z.param]; break;
          case kCCActScalePct:        [self.delegate ccSelectScalePercent:z.param]; break;
          case kCCActBypassLimit:     [self.delegate ccSelectBypassLimitPct:z.param]; break;
@@ -190,10 +190,10 @@ index 6fb4758..ac3f2ad 100644
          case kCCActRestartAndroid:  [self.delegate ccRequestRestartToAndroid]; break;
          default: break;
 diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
-index 855424a..d32f216 100644
+index d20dd44..ece6e4e 100644
 --- a/tools/baldur-osk/baldur-osk.m
 +++ b/tools/baldur-osk/baldur-osk.m
-@@ -68,6 +68,8 @@ @interface BaldurHidKbd : NSObject
+@@ -757,6 +757,8 @@ @interface BaldurHidKbd : NSObject
  @property (nonatomic, copy) void (^onConnectionChanged)(BOOL connected);
  - (void)start;
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid;
@@ -202,7 +202,7 @@ index 855424a..d32f216 100644
  @end
  
  @implementation BaldurHidKbd {
-@@ -164,6 +166,33 @@ - (IOReturn)writeReportMods:(uint8_t)mods key:(uint8_t)hid {
+@@ -853,6 +855,33 @@ - (IOReturn)writeReportMods:(uint8_t)mods key:(uint8_t)hid {
      return rc;
  }
  
@@ -236,15 +236,15 @@ index 855424a..d32f216 100644
  - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
      if (!_dev) {
          if (_logCount < 20) {
-@@ -717,6 +746,7 @@ @implementation BaldurOskApp {
+@@ -1421,6 +1450,7 @@ @implementation BaldurOskApp {
+     BOOL _trackpadMode;
      BOOL _rotLocked;
      BOOL _autoPopupEnabled;
-     int _autoPopupMode;                  // 0 = off, 1 = click-gated (default), 2 = always
 +    int _voiceKeyMode;                   // 0 = auto, 1 = dictation (F5), 2 = Fn PTT
-     NSTimeInterval _lastPointerClickAt;  // last global left-click (click-gated auto-popup)
      BOOL _hideOskOnExternalKbd;
      BOOL _dynamicVolumeKeys;
-@@ -894,6 +924,16 @@ - (BaldurControlCenterState *)snapshotControlCenterState {
+     BOOL _rotationFadeAnim;
+@@ -1613,6 +1643,16 @@ - (BaldurControlCenterState *)snapshotControlCenterState {
      st.bypassLimitPct = bpLim;
      st.bypassChargeHeld = bpHeld;
      st.bypassExternalPower = bpExt;
@@ -261,7 +261,7 @@ index 855424a..d32f216 100644
      return st;
  }
  
-@@ -1796,6 +1836,110 @@ static BOOL baldurRestartMenuEnabled(void) {
+@@ -2515,6 +2555,110 @@ static BOOL baldurRestartMenuEnabled(void) {
      return enabled;
  }
  
@@ -372,10 +372,10 @@ index 855424a..d32f216 100644
  - (void)ccRequestRestartToAndroid {
      [_controlCenter hide];
      // Defer modal alert to next main-queue turn so touch/mouse event handling & popover teardown finish cleanly.
-@@ -2374,6 +2518,9 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-     }
-     _autoPopupMode = (int)autoMode;
-     _autoPopupEnabled = (_autoPopupMode != 0);
+@@ -2989,6 +3133,9 @@ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+     _docked = [ud boolForKey:@"BaldurOskDocked"];
+ 
+     _autoPopupEnabled = ([ud objectForKey:@"BaldurOskAutoPopup"] == nil) ? YES : [ud boolForKey:@"BaldurOskAutoPopup"];
 +    NSInteger vMode = ([ud objectForKey:@"BaldurOskVoiceModeV1"] != nil) ? [ud integerForKey:@"BaldurOskVoiceModeV1"] : 0;
 +    if (vMode < 0 || vMode > 2) vMode = 0;
 +    _voiceKeyMode = (int)vMode;

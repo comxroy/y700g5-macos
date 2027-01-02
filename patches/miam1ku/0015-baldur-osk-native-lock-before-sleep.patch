@@ -1,11 +1,11 @@
 diff --git a/tools/baldur-osk/baldur-osk.m b/tools/baldur-osk/baldur-osk.m
-index d32f216..3e966b0 100644
+index ece6e4e..0df50d6 100644
 --- a/tools/baldur-osk/baldur-osk.m
 +++ b/tools/baldur-osk/baldur-osk.m
-@@ -16,6 +16,21 @@
- 
- #import <ApplicationServices/ApplicationServices.h>
- #import <Cocoa/Cocoa.h>
+@@ -705,6 +705,21 @@ int main(int argc, const char *argv[]) {
+     return baldur_osk_fixture_main_entry(argc, argv, baldurRunAuditedFocusFixture);
+ }
+ #else
 +#include <dlfcn.h>
 +
 +// Skip loginwindow's 5-second kLWLockFromDisplayDim delay when macOS native screen lock is immediate.
@@ -24,9 +24,9 @@ index d32f216..3e966b0 100644
  #import <CoreGraphics/CoreGraphics.h>
  #import <CoreServices/CoreServices.h>
  #import <IOKit/IOKitLib.h>
-@@ -2312,9 +2327,17 @@ - (void)screenTurnedOff {
-     }
-     if (kScreenOffSleepSec > 0) _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + kScreenOffSleepSec;
+@@ -2922,9 +2937,17 @@ - (void)screenTurnedOff {
+     baldur_schedule_screen_off_sleep(&_screenOffSleep, NSProcessInfo.processInfo.systemUptime, kScreenOffSleepSec);
+     uint64_t generation = _screenOffSleep.generation;
      BOOL lock = [self updateTouchLockForEvent:kBaldurDisplaySleep] == kBaldurTouchLockArm;
 -    // The lock window's 0.16 s fade ends before the display sleeps, so the desktop does not show at the next press.
 +    BOOL nativeLock = NO;
@@ -37,10 +37,10 @@ index d32f216..3e966b0 100644
 +    }
 +    // Wait for the lock window (pin4 or native loginwindow LUI2Window) to cover the desktop before the display sleeps,
 +    // avoiding loginwindow's 5 s kLWLockFromDisplayDim gap and the wake-before-lock-UI desktop flash.
-+    int64_t delayMs = lock ? 180 : (nativeLock ? 300 : 0);
++    int64_t delayMs = lock ? 250 : (nativeLock ? 300 : 0);
      __weak typeof(self) weakSelf = self;
--    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((lock ? 180 : 0) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((lock ? 250 : 0) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
 +    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
          BaldurOskApp *s = weakSelf;
-         if (s && s->_screenOff && __atomic_load_n(&s->_displayToolGen, __ATOMIC_ACQUIRE) == gen) {
-             [s runDisplayTool:@"/usr/bin/pmset" arguments:@[ @"displaysleepnow" ] forGen:gen];
+         if (!s || !baldur_display_request_current(&s->_screenOffSleep, generation,
+                                                    s->_screenOff, s->_displayAsleep)) return;
