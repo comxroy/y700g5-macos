@@ -351,6 +351,18 @@ jobs:
         run: |
           set -euo pipefail
           cd work
+          # Upstream PR #117 (0036) expanded NmPm4EmitConfig from 64 to 80 bytes (async prof ring)
+          # without updating harness-host's static size_of assertion in smoke_3d.rs.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("nm/rust/harness-host/src/smoke_3d.rs")
+          s = p.read_text(encoding="utf-8")
+          old = "const _: [(); 64] = [(); std::mem::size_of::<NmPm4EmitConfig>()];"
+          new = "const _: [(); 80] = [(); std::mem::size_of::<NmPm4EmitConfig>()];"
+          if old in s:
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+              print("Updated smoke_3d.rs NmPm4EmitConfig size_of assertion 64 -> 80")
+          PY
           cargo "+$RUST" test --manifest-path nm/Cargo.toml --workspace --exclude native-metal-v2-ffi \
             2>&1 | tee artifacts/nm/cargo-test.txt
 
