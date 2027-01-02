@@ -1,4 +1,4 @@
-name: MiaM1ku Baldur Kernel (v12 / v0.3.8+ HEAD + 18 Custom Patches)
+name: MiaM1ku Baldur Kernel (v12 / v0.3.9 + 18 Custom Patches)
 
 on:
   push:
@@ -17,6 +17,10 @@ on:
         description: Apply patches/miam1ku/*.patch
         type: boolean
         default: true
+      build_userspace:
+        description: Cross-compile baldur-osk, baldur-pen-bridge and sm8750-rotated (set false when building locally on macOS)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -28,6 +32,7 @@ concurrency:
 env:
   MIAM1KU_REPO: https://github.com/MiaM1ku/Y700-5th-Gen-macOS.git
   MIAM1KU_REF: ${{ inputs.miam1ku_ref || 'c795f3bd9feb4786cb1cd8abd159c3e1a319e718' }}
+  BUILD_USERSPACE: ${{ github.event_name != 'workflow_dispatch' || inputs.build_userspace }}
 
 jobs:
   build-collection:
@@ -82,7 +87,7 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "Workspace BASE=$BASE, JOBS=$(nproc)"
 
-      - name: Check out MiaM1ku/Y700-5th-Gen-macOS and apply v1..v4 patches
+      - name: Check out MiaM1ku/Y700-5th-Gen-macOS and apply custom patches
         run: |
           set -euo pipefail
           git init -q "$CI_SRC"
@@ -109,128 +114,100 @@ jobs:
           fi
           echo "97ae5a34df87637eb7b68e92dbfedf1930253a1843c0140389d9fb0ae09d1ac7  $ACF" | sha256sum -c -
 
-      - name: Run host unit tests (v1..v4 ASan + UBSan + -Werror)
+      - name: Run host unit tests in parallel (ASan + UBSan + -Werror)
         run: |
           set -euo pipefail
           WIFI="$CI_SRC/xnu-kit/drivers/soc/wifi/Sm8750Wifi"
           WIFI_INC="$CI_SRC/xnu-kit/drivers/soc/wifi/include"
+          TOUCH="$CI_SRC/xnu-kit/drivers/board/baldur/touch"
+          PWR="$CI_SRC/xnu-kit/drivers/soc/power"
+          DISP="$CI_SRC/xnu-kit/drivers/soc/display"
+          UFS="$CI_SRC/xnu-kit/drivers/soc/ufs"
+          BL="$CI_SRC/xnu-kit/drivers/board/baldur/backlight"
+          GPU="$CI_SRC/xnu-kit/drivers/soc/gpu"
+          AUD="$CI_SRC/xnu-kit/drivers/soc/audio"
+          SENS="$CI_SRC/xnu-kit/drivers/soc/sensors"
+          OSK="$CI_SRC/tools/baldur-osk"
+          LOG_DIR=/tmp/baldur-host-tests
           GEN=/tmp/baldur-wifi-gen
-          mkdir -p "$GEN"
+          rm -rf "$LOG_DIR" "$GEN"
+          mkdir -p "$LOG_DIR" "$GEN"
+
           python3 "$CI_SRC/xnu-kit/drivers/soc/wifi/board-header.py" \
             "$CI_SRC/xnu-kit/boards/baldur/board.toml" "$GEN/BaldurWifiBoard.h"
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -I"$GEN" -I"$WIFI" -I"$WIFI_INC" "$WIFI/tests/awdl_bridge_host.cpp" -o /tmp/awdl_bridge_host
-          /tmp/awdl_bridge_host
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -I"$GEN" -I"$WIFI" -I"$WIFI_INC" "$WIFI/tests/awdl_radio_host.cpp" -o /tmp/awdl_radio_host
-          /tmp/awdl_radio_host
-          rm -rf "$GEN" /tmp/awdl_bridge_host /tmp/awdl_radio_host
 
-          TOUCH="$CI_SRC/xnu-kit/drivers/board/baldur/touch"
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -I"$TOUCH" "$TOUCH/tests/wake.cpp" -o /tmp/touch_wake_host
-          /tmp/touch_wake_host
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$TOUCH" "$TOUCH/tests/vkbd_voice_hid_host.cpp" -o /tmp/vkbd_voice_hid_host
-          /tmp/vkbd_voice_hid_host
-          rm -f /tmp/touch_wake_host /tmp/vkbd_voice_hid_host
+          PIDS=()
+          NAMES=()
+          run_test() {
+            local name="$1"
+            shift
+            (
+              set -euo pipefail
+              "$@"
+            ) > "$LOG_DIR/${name}.log" 2>&1 &
+            PIDS+=("$!")
+            NAMES+=("$name")
+          }
 
-          PWR="$CI_SRC/xnu-kit/drivers/soc/power"
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -I"$PWR" -I"$PWR/protocol" -I"$PWR/Sm8750Power" -I"$CI_SRC/xnu-kit/drivers/common/include" \
-            "$PWR/tests/telemetry.cpp" -o /tmp/power_tel_host
-          /tmp/power_tel_host
-          gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -I"$PWR/protocol" -c "$PWR/protocol/BatteryBattmgr.c" -o /tmp/bm.o
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-            -I"$PWR" -I"$PWR/protocol" -I"$PWR/Sm8750Power" -I"$CI_SRC/xnu-kit/drivers/common/include" \
-            "$PWR/tests/baldur_standard_charge.cpp" /tmp/bm.o -o /tmp/power_chg_host
-          /tmp/power_chg_host
-          rm -f /tmp/power_tel_host /tmp/power_chg_host /tmp/bm.o
+          run_test awdl_bridge bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -I'$GEN' -I'$WIFI' -I'$WIFI_INC' '$WIFI/tests/awdl_bridge_host.cpp' -o /tmp/t_awdl_bridge && /tmp/t_awdl_bridge"
+          run_test awdl_radio bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -I'$GEN' -I'$WIFI' -I'$WIFI_INC' '$WIFI/tests/awdl_radio_host.cpp' -o /tmp/t_awdl_radio && /tmp/t_awdl_radio"
+          run_test touch_wake bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -I'$TOUCH' '$TOUCH/tests/wake.cpp' -o /tmp/t_touch_wake && /tmp/t_touch_wake"
+          run_test vkbd_voice bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$TOUCH' '$TOUCH/tests/vkbd_voice_hid_host.cpp' -o /tmp/t_vkbd_voice && /tmp/t_vkbd_voice"
+          run_test vkbd_mouse bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$TOUCH' '$TOUCH/tests/vkbd_mouse_hid_host.cpp' -o /tmp/t_vkbd_mouse && /tmp/t_vkbd_mouse"
+          run_test trackpad_engine bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$TOUCH' '$TOUCH/tests/trackpad_engine_host.cpp' -o /tmp/t_trackpad && /tmp/t_trackpad"
+          run_test power_tel bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -I'$PWR' -I'$PWR/protocol' -I'$PWR/Sm8750Power' -I'$CI_SRC/xnu-kit/drivers/common/include' '$PWR/tests/telemetry.cpp' -o /tmp/t_power_tel && /tmp/t_power_tel"
+          run_test power_chg bash -c "gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -I'$PWR/protocol' -c '$PWR/protocol/BatteryBattmgr.c' -o /tmp/t_bm.o && g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -I'$PWR' -I'$PWR/protocol' -I'$PWR/Sm8750Power' -I'$CI_SRC/xnu-kit/drivers/common/include' '$PWR/tests/baldur_standard_charge.cpp' /tmp/t_bm.o -o /tmp/t_power_chg && /tmp/t_power_chg"
+          run_test swap_timeline bash -c "c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I'$DISP' '$DISP/tests/swap-timeline.cpp' -o /tmp/t_swap && /tmp/t_swap"
+          run_test gop_host bash -c "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$DISP/NativeGopDisplay' -I'$CI_SRC/xnu-kit/drivers/common/include' '$DISP/NativeGopDisplay/tests/gop_host.cpp' -o /tmp/t_gop && /tmp/t_gop"
+          run_test contract_host bash -c "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$PWR/Sm8750Power' -I'$CI_SRC/xnu-kit/drivers/common/include' '$PWR/Sm8750Power/tests/contract_host.cpp' -o /tmp/t_contract && /tmp/t_contract"
+          run_test contract_init bash -c "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$PWR/Sm8750Power' -I'$CI_SRC/xnu-kit/drivers/common/include' '$PWR/Sm8750Power/tests/contract_init_host.cpp' -o /tmp/t_contract_init && /tmp/t_contract_init"
+          run_test root_pub bash -c "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$UFS' '$UFS/tests/root_publication.cpp' -o /tmp/t_root_pub && /tmp/t_root_pub"
+          run_test backlight bash -c "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$BL' '$BL/tests/backlight.cpp' -o /tmp/t_backlight && /tmp/t_backlight"
+          run_test agx_hold bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$GPU' '$GPU/BaldurGpu/tests/agx_display_hold_host.cpp' -o /tmp/t_agx_hold && /tmp/t_agx_hold"
+          run_test gpu_hold bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$GPU' '$GPU/tests/display-hold.cpp' -o /tmp/t_gpu_hold && /tmp/t_gpu_hold"
+          run_test speaker_filter bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$AUD' '$AUD/tests/speaker_filter_host.cpp' -lm -o /tmp/t_speaker && /tmp/t_speaker"
+          run_test als_calm bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$SENS/Sm8750Sensors' '$SENS/tests/als_calm_host.cpp' -o /tmp/t_als && /tmp/t_als"
+          run_test hz_policy bash -c "gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$SENS/Sm8750Rotate' '$SENS/Sm8750Rotate/tests/hz_policy_host.c' -lm -o /tmp/t_hz && /tmp/t_hz"
+          run_test osk_core bash -c "gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$OSK' '$OSK/tests/baldur_osk_core_test.c' -lm -o /tmp/t_osk && /tmp/t_osk"
+          run_test upstream_suite bash "$CI_SRC/tools/run-baldur-host-tests.sh"
 
-          # v3: 0005 swap_wait (display) + 0006 ChargeContract CCI drain + 0007 backlight + 0008 macos_esp whitelist
-          DISP="$CI_SRC/xnu-kit/drivers/soc/display"
-          c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$DISP" "$DISP/tests/swap-timeline.cpp" -o /tmp/swap_timeline_host
-          /tmp/swap_timeline_host
-          c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$DISP/NativeGopDisplay" -I"$CI_SRC/xnu-kit/drivers/common/include" \
-            "$DISP/NativeGopDisplay/tests/gop_host.cpp" -o /tmp/gop_host
-          /tmp/gop_host
-          rm -f /tmp/swap_timeline_host /tmp/gop_host
-
-          c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$PWR/Sm8750Power" -I"$CI_SRC/xnu-kit/drivers/common/include" \
-            "$PWR/Sm8750Power/tests/contract_host.cpp" -o /tmp/contract_host
-          /tmp/contract_host
-          c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$PWR/Sm8750Power" -I"$CI_SRC/xnu-kit/drivers/common/include" \
-            "$PWR/Sm8750Power/tests/contract_init_host.cpp" -o /tmp/contract_init_host
-          /tmp/contract_init_host
-          rm -f /tmp/contract_host /tmp/contract_init_host
-
-          UFS="$CI_SRC/xnu-kit/drivers/soc/ufs"
-          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$UFS" "$UFS/tests/root_publication.cpp" -o /tmp/root_publication_host
-          /tmp/root_publication_host
-          rm -f /tmp/root_publication_host
-
-          BL="$CI_SRC/xnu-kit/drivers/board/baldur/backlight"
-          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$BL" "$BL/tests/backlight.cpp" -o /tmp/backlight_host
-          /tmp/backlight_host
-          rm -f /tmp/backlight_host
-
-          # v4: 0011 GPU 16GB VA & DisplayHold + 0012 Speaker HPF/EQ/Limiter + 0013 ALS Calm + 0014 OSK core
-          GPU="$CI_SRC/xnu-kit/drivers/soc/gpu"
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$GPU" "$GPU/BaldurGpu/tests/agx_display_hold_host.cpp" -o /tmp/agx_display_hold_host
-          /tmp/agx_display_hold_host
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$GPU" "$GPU/tests/display-hold.cpp" -o /tmp/gpu_display_hold_host
-          /tmp/gpu_display_hold_host
-          rm -f /tmp/agx_display_hold_host /tmp/gpu_display_hold_host
-
-          AUD="$CI_SRC/xnu-kit/drivers/soc/audio"
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$AUD" "$AUD/tests/speaker_filter_host.cpp" -lm -o /tmp/speaker_filter_host
-          /tmp/speaker_filter_host
-          rm -f /tmp/speaker_filter_host
-
-          SENS="$CI_SRC/xnu-kit/drivers/soc/sensors"
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$SENS/Sm8750Sensors" "$SENS/tests/als_calm_host.cpp" -o /tmp/als_calm_host
-          /tmp/als_calm_host
-          gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$SENS/Sm8750Rotate" "$SENS/Sm8750Rotate/tests/hz_policy_host.c" -lm -o /tmp/hz_policy_host
-          /tmp/hz_policy_host
-          rm -f /tmp/als_calm_host /tmp/hz_policy_host
-
-          OSK="$CI_SRC/tools/baldur-osk"
-          gcc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$OSK" "$OSK/tests/baldur_osk_core_test.c" -lm -o /tmp/baldur_osk_core_test
-          /tmp/baldur_osk_core_test
-          rm -f /tmp/baldur_osk_core_test
-
-          TOUCH_TEST="$CI_SRC/xnu-kit/drivers/board/baldur/touch"
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$TOUCH_TEST" "$TOUCH_TEST/tests/vkbd_voice_hid_host.cpp" -o /tmp/vkbd_voice_hid_host
-          /tmp/vkbd_voice_hid_host
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$TOUCH_TEST" "$TOUCH_TEST/tests/vkbd_mouse_hid_host.cpp" -o /tmp/vkbd_mouse_hid_host
-          /tmp/vkbd_mouse_hid_host
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$TOUCH_TEST" "$TOUCH_TEST/tests/trackpad_engine_host.cpp" -o /tmp/trackpad_engine_host
-          /tmp/trackpad_engine_host
-          rm -f /tmp/vkbd_voice_hid_host /tmp/vkbd_mouse_hid_host /tmp/trackpad_engine_host
-
-          # v12 (v0.3.8+ HEAD): run full upstream Baldur C++ host unit test suite
-          bash "$CI_SRC/tools/run-baldur-host-tests.sh"
+          FAILED=0
+          for i in "${!PIDS[@]}"; do
+            if wait "${PIDS[$i]}"; then
+              echo "PASS: ${NAMES[$i]}"
+            else
+              echo "FAIL: ${NAMES[$i]}"
+              cat "$LOG_DIR/${NAMES[$i]}.log"
+              FAILED=1
+            fi
+          done
+          rm -rf "$GEN" "$LOG_DIR" /tmp/t_*
+          [ "$FAILED" -eq 0 ]
 
           # Verify static v0.2.26/v0.2.28/v0.2.29 hotfix contracts
           grep -q "baldur_gpu_platform_function(functionName" "$CI_SRC/xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp"
           grep -q "OSObject \*next\[Count\]" "$CI_SRC/xnu-kit/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp"
 
+      # Tier 1 cache: static Apple SDKs + KDK (keyed only on pinned SHA-256 constants -> ~100% hit rate)
+      - name: Restore static Apple SDK & KDK cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.CI_INPUTS }}/MacOSX26.1.sdk
+            ${{ env.CI_INPUTS }}/iPhoneOS26.5.sdk
+            ${{ env.CI_INPUTS }}/Kernel_Debug_Kit_26.5.2_build_25F84.dmg
+          key: baldur-sdks-kdk-v1-mac26.1-beee7212-ios26.5-ad607cb0-kdk25F84-faef4393
+
+      # Tier 2 cache: MiaM1ku shared ccache/sccache (INPUTS/compile-cache, capped <= 2 GiB to fit 10 GB repo limit)
+      - name: Restore MiaM1ku compile cache (ccache/sccache)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CI_INPUTS }}/compile-cache
+          key: miam1ku-ccache-v1-${{ github.run_id }}
+          restore-keys: |
+            miam1ku-ccache-v1-
+
+      # Tier 3 cache: MiaM1ku product cache (trimmed restore-keys: v12/v11 only)
       - name: Restore MiaM1ku product cache
         uses: actions/cache@v4
         with:
@@ -239,65 +216,76 @@ jobs:
           restore-keys: |
             miam1ku-products-v12-c795f3bd-
             miam1ku-products-v11-6976be75-
-            miam1ku-products-v10-6ed3487-
-            miam1ku-products-v9-20e2ea0-
-            miam1ku-products-v8-a9e6b8d-
-            miam1ku-products-v7-ffe3fa7-
-            miam1ku-products-v6-d33823b-
 
-      - name: Stage public Apple SDKs and KDK (SHA-256 verified)
+      - name: Stage public Apple SDKs, KDK, and optional sherpa-onnx (SHA-256 verified)
         run: |
           set -euo pipefail
           mkdir -p "$CI_INPUTS"
 
-          # 1. MacOSX26.1.sdk
-          echo "=== Fetching MacOSX26.1.sdk ==="
-          MAC_TAR="$CI_BASE/MacOSX26.1.sdk.tar.xz"
-          curl -fSL --retry 5 --retry-delay 5 \
-            -o "$MAC_TAR" \
-            "https://github.com/joseluisq/macosx-sdks/releases/download/26.1/MacOSX26.1.sdk.tar.xz"
-          echo "beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa210c784c  $MAC_TAR" | sha256sum -c -
-          tar -xJf "$MAC_TAR" -C "$CI_INPUTS"
-          rm -f "$MAC_TAR"
+          # 1. MacOSX26.1.sdk (skip download on cache hit)
+          if [ ! -f "$CI_INPUTS/MacOSX26.1.sdk/SDKSettings.json" ]; then
+            echo "=== Fetching MacOSX26.1.sdk ==="
+            MAC_TAR="$CI_BASE/MacOSX26.1.sdk.tar.xz"
+            curl -fSL --retry 5 --retry-delay 5 \
+              -o "$MAC_TAR" \
+              "https://github.com/joseluisq/macosx-sdks/releases/download/26.1/MacOSX26.1.sdk.tar.xz"
+            echo "beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa210c784c  $MAC_TAR" | sha256sum -c -
+            tar -xJf "$MAC_TAR" -C "$CI_INPUTS"
+            rm -f "$MAC_TAR"
+          else
+            echo "=== Cache hit: MacOSX26.1.sdk ==="
+          fi
           echo "5129596158c8ed65953feb9f40eac98e74c8e4fcf5acb5629a0642f3f65663ff  $CI_INPUTS/MacOSX26.1.sdk/SDKSettings.json" | sha256sum -c -
 
-          # 2. iPhoneOS26.5.sdk (sparse checkout from xybp888/iOS-SDKs)
-          echo "=== Fetching iPhoneOS26.5.sdk ==="
-          IOS_TMP="$CI_BASE/ios-sdks"
-          git init -q "$IOS_TMP"
-          git -C "$IOS_TMP" remote add origin "https://github.com/xybp888/iOS-SDKs.git"
-          git -C "$IOS_TMP" sparse-checkout init --cone
-          git -C "$IOS_TMP" sparse-checkout set iPhoneOS26.5.sdk
-          git -C "$IOS_TMP" fetch -q --depth 1 --filter=blob:none origin ad607cb07fe4ad1c9b91cf970bd228c2a9253207
-          git -C "$IOS_TMP" checkout -q --detach FETCH_HEAD
-          mv "$IOS_TMP/iPhoneOS26.5.sdk" "$CI_INPUTS/iPhoneOS26.5.sdk"
-          rm -rf "$IOS_TMP"
+          # 2. iPhoneOS26.5.sdk (skip download on cache hit)
+          if [ ! -f "$CI_INPUTS/iPhoneOS26.5.sdk/SDKSettings.json" ]; then
+            echo "=== Fetching iPhoneOS26.5.sdk ==="
+            IOS_TMP="$CI_BASE/ios-sdks"
+            git init -q "$IOS_TMP"
+            git -C "$IOS_TMP" remote add origin "https://github.com/xybp888/iOS-SDKs.git"
+            git -C "$IOS_TMP" sparse-checkout init --cone
+            git -C "$IOS_TMP" sparse-checkout set iPhoneOS26.5.sdk
+            git -C "$IOS_TMP" fetch -q --depth 1 --filter=blob:none origin ad607cb07fe4ad1c9b91cf970bd228c2a9253207
+            git -C "$IOS_TMP" checkout -q --detach FETCH_HEAD
+            mv "$IOS_TMP/iPhoneOS26.5.sdk" "$CI_INPUTS/iPhoneOS26.5.sdk"
+            rm -rf "$IOS_TMP"
+          else
+            echo "=== Cache hit: iPhoneOS26.5.sdk ==="
+          fi
           echo "6d01ffc01efe09ccb1bbaf5e90a96a34b07bfe049ee77e7352303984193f83f0  $CI_INPUTS/iPhoneOS26.5.sdk/SDKSettings.json" | sha256sum -c -
 
-          # 3. Kernel_Debug_Kit_26.5.2_build_25F84.dmg
-          echo "=== Fetching Kernel_Debug_Kit_26.5.2_build_25F84.dmg ==="
+          # 3. Kernel_Debug_Kit_26.5.2_build_25F84.dmg (skip download on cache hit)
           KDK_DMG="$CI_INPUTS/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
-          curl -fSL --retry 5 --retry-delay 5 \
-            -o "$KDK_DMG" \
-            "https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+          if [ ! -f "$KDK_DMG" ]; then
+            echo "=== Fetching Kernel_Debug_Kit_26.5.2_build_25F84.dmg ==="
+            curl -fSL --retry 5 --retry-delay 5 \
+              -o "$KDK_DMG" \
+              "https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+          else
+            echo "=== Cache hit: Kernel_Debug_Kit_26.5.2_build_25F84.dmg ==="
+          fi
           echo "faef4393becf65c88a2791770904909babf1826d23d2ea478bf878a6417851ab  $KDK_DMG" | sha256sum -c -
 
-          # 4. sherpa-onnx v1.12.23 static libs for v0.3.5+ TouchKeys baldur-osk
-          echo "=== Fetching sherpa-onnx v1.12.23 ==="
-          SHERPA_NAME="sherpa-onnx-v1.12.23-osx-universal2-static-no-tts"
-          SHERPA_SHA="6585223c9c1c3bfc8a0a43cac4f2ed23da32edd5097bc9b64bde33a3ab54ddc0"
-          mkdir -p "$CI_INPUTS/sherpa-onnx"
-          SHERPA_TAR="$CI_INPUTS/sherpa-onnx/${SHERPA_NAME}.tar.bz2"
-          curl -fSL --retry 5 --retry-delay 5 \
-            -o "$SHERPA_TAR" \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.23/${SHERPA_NAME}.tar.bz2"
-          echo "${SHERPA_SHA}  $SHERPA_TAR" | sha256sum -c -
-          tar -xjf "$SHERPA_TAR" -C "$CI_INPUTS/sherpa-onnx"
-          rm -f "$SHERPA_TAR"
+          # 4. sherpa-onnx v1.12.23 static libs (only when building userspace in CI)
+          if [ "$BUILD_USERSPACE" = "true" ]; then
+            echo "=== Fetching sherpa-onnx v1.12.23 ==="
+            SHERPA_NAME="sherpa-onnx-v1.12.23-osx-universal2-static-no-tts"
+            SHERPA_SHA="6585223c9c1c3bfc8a0a43cac4f2ed23da32edd5097bc9b64bde33a3ab54ddc0"
+            mkdir -p "$CI_INPUTS/sherpa-onnx"
+            SHERPA_TAR="$CI_INPUTS/sherpa-onnx/${SHERPA_NAME}.tar.bz2"
+            curl -fSL --retry 5 --retry-delay 5 \
+              -o "$SHERPA_TAR" \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.23/${SHERPA_NAME}.tar.bz2"
+            echo "${SHERPA_SHA}  $SHERPA_TAR" | sha256sum -c -
+            tar -xjf "$SHERPA_TAR" -C "$CI_INPUTS/sherpa-onnx"
+            rm -f "$SHERPA_TAR"
+          else
+            echo "=== Skipping sherpa-onnx (build_userspace=false; build locally on tablet) ==="
+          fi
 
           ls -lh "$CI_INPUTS"
 
-      - name: Build MiaM1ku kernelcollection-persistent.bin, baldur-osk, baldur-pen-bridge and sm8750-rotated
+      - name: Build MiaM1ku kernelcollection-persistent.bin (and optional userspace)
         run: |
           set -euo pipefail
           # When XNU is restored from product cache, tools/build skips container_image(); ensure it exists first.
@@ -310,63 +298,73 @@ jobs:
             --inputs "$CI_INPUTS" \
             --output "$CI_OUT"
 
-          # Cross-compile upgraded v12 baldur-osk (TouchKeys + settings panel + embedded Info.plist + sherpa-onnx + voice key + GUI GPU switcher + trackpad)
-          docker run --rm -v "$CI_BASE:/work" "$TAG" bash -lc '
-            set -euo pipefail
-            SDK=/work/inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts
-            clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
-              -O2 -Wall -Wextra -fobjc-arc \
-              -I"$SDK/include" -I/work/src/tools/baldur-osk -I/work/src/tools/baldur-osk/touchkeys \
-              /work/src/tools/baldur-osk/baldur-osk.m \
-              /work/src/tools/baldur-osk/touchkeys/BaldurKeys.m \
-              /work/src/tools/baldur-osk/touchkeys/BaldurPinyin.m \
-              "$SDK"/lib/*.a -lc++ \
-              -framework Cocoa -framework Carbon -framework CoreGraphics -framework CoreServices \
-              -framework ApplicationServices -framework IOKit -framework QuartzCore \
-              -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
-              -framework AudioToolbox -framework CoreText \
-              -Wl,-sectcreate,__TEXT,__info_plist,/work/src/tools/baldur-osk/Info.plist \
-              -Wl,-dead_strip -Wl,-adhoc_codesign \
-              -o /work/out/baldur-osk
-            clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
-              -O2 -Wall -Wextra -Werror \
-              -I/work/src/tools/baldur-pen \
-              /work/src/tools/baldur-pen/baldur-pen-bridge.c \
-              -framework ApplicationServices -framework IOKit -framework CoreFoundation \
-              -Wl,-adhoc_codesign \
-              -o /work/out/baldur-pen-bridge
-          '
-          ls -lh "$CI_OUT/baldur-osk" "$CI_OUT/baldur-pen-bridge"
-
-          # Cross-compile sm8750-rotated
-          python3 "$CI_SRC/xnu-kit/drivers/soc/sensors/board-header.py" \
-            "$CI_SRC/xnu-kit/boards/baldur/board.toml" "$CI_OUT/BaldurSensorsBoard.h"
-          docker run --rm -v "$CI_BASE:/work" "$TAG" bash -lc '
-            set -euo pipefail
-            XK=/work/src/xnu-kit
-            ROT=$XK/drivers/soc/sensors/Sm8750Rotate
-            SENS=$XK/drivers/soc/sensors/Sm8750Sensors
-            OBJ=/tmp/rot-obj
-            rm -rf "$OBJ" && mkdir -p "$OBJ"
-            for s in "$ROT/daemon/sm8750-rotated.m" "$ROT/AutoRotate.c" \
-                     "$SENS/SensorsPolicy.c" "$SENS/SensorsOrient.c" "$SENS/SensorsFixed.c"; do
-              case "$s" in
-                *.m) extra="-fobjc-arc -fblocks" ;;
-                *)   extra="" ;;
-              esac
+          if [ "$BUILD_USERSPACE" = "true" ]; then
+            # Cross-compile upgraded v12 baldur-osk (TouchKeys + settings panel + embedded Info.plist + sherpa-onnx + voice key + GUI GPU switcher + trackpad)
+            docker run --rm -v "$CI_BASE:/work" "$TAG" bash -lc '
+              set -euo pipefail
+              SDK=/work/inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts
               clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
-                -O2 -Wall -Wextra $extra \
-                -I$ROT -I$SENS -I$XK/drivers/common/include -I/work/out \
-                -c "$s" -o "$OBJ/$(basename "$s").o"
-            done
-            clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
-              -O2 -framework Foundation -framework CoreGraphics -framework IOKit -framework CoreFoundation \
-              -Wl,-adhoc_codesign \
-              -o /work/out/sm8750-rotated "$OBJ"/*
-          '
-          ls -lh "$CI_OUT/sm8750-rotated"
+                -O2 -Wall -Wextra -fobjc-arc \
+                -I"$SDK/include" -I/work/src/tools/baldur-osk -I/work/src/tools/baldur-osk/touchkeys \
+                /work/src/tools/baldur-osk/baldur-osk.m \
+                /work/src/tools/baldur-osk/touchkeys/BaldurKeys.m \
+                /work/src/tools/baldur-osk/touchkeys/BaldurPinyin.m \
+                "$SDK"/lib/*.a -lc++ \
+                -framework Cocoa -framework Carbon -framework CoreGraphics -framework CoreServices \
+                -framework ApplicationServices -framework IOKit -framework QuartzCore \
+                -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
+                -framework AudioToolbox -framework CoreText \
+                -Wl,-sectcreate,__TEXT,__info_plist,/work/src/tools/baldur-osk/Info.plist \
+                -Wl,-dead_strip -Wl,-adhoc_codesign \
+                -o /work/out/baldur-osk
+              clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
+                -O2 -Wall -Wextra -Werror \
+                -I/work/src/tools/baldur-pen \
+                /work/src/tools/baldur-pen/baldur-pen-bridge.c \
+                -framework ApplicationServices -framework IOKit -framework CoreFoundation \
+                -Wl,-adhoc_codesign \
+                -o /work/out/baldur-pen-bridge
+            '
+            ls -lh "$CI_OUT/baldur-osk" "$CI_OUT/baldur-pen-bridge"
 
-      - name: Verify and package kernelcollection-persistent.bin, baldur-osk, baldur-pen-bridge and sm8750-rotated
+            # Cross-compile sm8750-rotated
+            python3 "$CI_SRC/xnu-kit/drivers/soc/sensors/board-header.py" \
+              "$CI_SRC/xnu-kit/boards/baldur/board.toml" "$CI_OUT/BaldurSensorsBoard.h"
+            docker run --rm -v "$CI_BASE:/work" "$TAG" bash -lc '
+              set -euo pipefail
+              XK=/work/src/xnu-kit
+              ROT=$XK/drivers/soc/sensors/Sm8750Rotate
+              SENS=$XK/drivers/soc/sensors/Sm8750Sensors
+              OBJ=/tmp/rot-obj
+              rm -rf "$OBJ" && mkdir -p "$OBJ"
+              for s in "$ROT/daemon/sm8750-rotated.m" "$ROT/AutoRotate.c" \
+                       "$SENS/SensorsPolicy.c" "$SENS/SensorsOrient.c" "$SENS/SensorsFixed.c"; do
+                case "$s" in
+                  *.m) extra="-fobjc-arc -fblocks" ;;
+                  *)   extra="" ;;
+                esac
+                clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
+                  -O2 -Wall -Wextra $extra \
+                  -I$ROT -I$SENS -I$XK/drivers/common/include -I/work/out \
+                  -c "$s" -o "$OBJ/$(basename "$s").o"
+              done
+              clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
+                -O2 -framework Foundation -framework CoreGraphics -framework IOKit -framework CoreFoundation \
+                -Wl,-adhoc_codesign \
+                -o /work/out/sm8750-rotated "$OBJ"/*
+            '
+            ls -lh "$CI_OUT/sm8750-rotated"
+          fi
+
+      - name: Trim compile-cache before upload (stay under 10 GB repo limit)
+        if: always()
+        run: |
+          if [ -d "$CI_INPUTS/compile-cache/ccache" ] && command -v ccache >/dev/null 2>&1; then
+            CCACHE_DIR="$CI_INPUTS/compile-cache/ccache" ccache -M 2G -c || true
+          fi
+          du -sh "$CI_INPUTS/compile-cache" "$CI_INPUTS/products" 2>/dev/null || true
+
+      - name: Verify and package artifacts
         run: |
           set -euo pipefail
           KC="$CI_OUT/kernelcollection-persistent.bin"
@@ -380,35 +378,43 @@ jobs:
 
           PKG="$CI_BASE/artifact"
           mkdir -p "$PKG"
-          # Provide gzip as well as zstd so vanilla macOS without Homebrew zstd can unpack natively!
           gzip -6 -c "$KC" > "$PKG/kernelcollection-persistent.bin.gz"
           zstd -9 -T0 "$KC" -o "$PKG/kernelcollection-persistent.bin.zst"
           cp "$CI_OUT/collection-persistent.log" "$PKG/"
           cp "$CI_OUT/kernelcollection-persistent.natives.json" "$PKG/"
-          cp "$CI_OUT/baldur-osk" "$PKG/"
-          cp "$CI_OUT/baldur-pen-bridge" "$PKG/"
-          cp "$CI_OUT/sm8750-rotated" "$PKG/"
-          python3 - "$CI_SRC/xnu-kit/tools/build-support" \
-            "$PKG/baldur-osk" "$PKG/baldur-osk.cdhash" \
-            "$PKG/baldur-pen-bridge" "$PKG/baldur-pen-bridge.cdhash" \
-            "$PKG/sm8750-rotated" "$PKG/sm8750-rotated.cdhash" <<'PY'
-          import sys, pathlib
-          sys.path.insert(0, sys.argv[1])
-          import trustcache
-          pairs = list(zip(sys.argv[2::2], sys.argv[3::2]))
-          for binary, out in pairs:
-              h = trustcache.cdhash(pathlib.Path(binary))
-              pathlib.Path(out).write_text(h.hex() + "\n")
-              print(pathlib.Path(binary).name + " cdhash:", h.hex())
-          PY
+
           (
             cd "$CI_OUT"
             sha256sum kernelcollection-persistent.bin > "$PKG/SHA256SUMS.txt"
           )
           (
             cd "$PKG"
-            sha256sum kernelcollection-persistent.bin.gz kernelcollection-persistent.bin.zst baldur-osk baldur-pen-bridge sm8750-rotated >> SHA256SUMS.txt
+            sha256sum kernelcollection-persistent.bin.gz kernelcollection-persistent.bin.zst >> SHA256SUMS.txt
           )
+
+          if [ "$BUILD_USERSPACE" = "true" ]; then
+            cp "$CI_OUT/baldur-osk" "$PKG/"
+            cp "$CI_OUT/baldur-pen-bridge" "$PKG/"
+            cp "$CI_OUT/sm8750-rotated" "$PKG/"
+            python3 - "$CI_SRC/xnu-kit/tools/build-support" \
+              "$PKG/baldur-osk" "$PKG/baldur-osk.cdhash" \
+              "$PKG/baldur-pen-bridge" "$PKG/baldur-pen-bridge.cdhash" \
+              "$PKG/sm8750-rotated" "$PKG/sm8750-rotated.cdhash" <<'PY'
+            import sys, pathlib
+            sys.path.insert(0, sys.argv[1])
+            import trustcache
+            pairs = list(zip(sys.argv[2::2], sys.argv[3::2]))
+            for binary, out in pairs:
+                h = trustcache.cdhash(pathlib.Path(binary))
+                pathlib.Path(out).write_text(h.hex() + "\n")
+                print(pathlib.Path(binary).name + " cdhash:", h.hex())
+            PY
+            (
+              cd "$PKG"
+              sha256sum baldur-osk baldur-pen-bridge sm8750-rotated >> SHA256SUMS.txt
+            )
+          fi
+
           cat "$PKG/SHA256SUMS.txt"
           ls -lh "$PKG"
 

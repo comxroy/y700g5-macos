@@ -1,12 +1,6 @@
 name: Baldur OSK Hotfix (0018 Pinyin + WeChat Voice)
 
 on:
-  push:
-    branches:
-      - miam1ku/awdl-sta-first
-    paths:
-      - '.github/workflows/baldur-osk-hotfix.yml'
-      - 'patches/miam1ku/0018-*'
   workflow_dispatch:
 
 permissions:
